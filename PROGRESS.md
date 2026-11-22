@@ -1,5 +1,17 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-11-22 模型会话、协议核验与控制入口
+
+- **done-offline** · 模型上下文在每次请求前重读当前目标和 revision、当前身体世代、观察来源与新鲜度、可用技能和少量地点引用。同一身体身份下共享规范历史，切换身份清空历史，旧响应在执行工具前重新校验目标 revision 和身体世代。
+- **done-offline** · compact 按完整工具调用和结果组淘汰历史，优先保留最新请求与最近完整组，预算覆盖上下文及工具定义。预算采用 UTF-8 字节近似，旧事实按需重新查工具；语义摘要、跨进程恢复模型 transcript 和模型级精确 token 计量仍属 **not-done**。
+- **done-offline** · OpenAI Chat Completions 与 Anthropic Messages 的工具历史、流式结束条件及用量格式按官方示例验证。HTTP 请求重试受队列、全程截止时间和滚动预算约束，遵守 Retry-After，处理已核对的瞬时 fetch 错误。取消不会重派发游戏动作。真实模型网络、真实模型质量验证为 **blocked-external**。
+- **done-limited** · 版本化 registry 分别检查协议、知识数据、几何和输入能力。Java 26.3 固定为 777 / 5023。经固定候选文件验证的登录压缩、登录确认、配置结束字节子集仅供离线选用；默认生产 bundle 继续禁用 26.3 解码和控制。观察器以明确的未压缩假设报告低可信帧元数据，framing 失去连续性时双向停读，worker 信用额度和 ACK 进度期限有离线验证。公开 npm 依赖仍缺 26.3，生产 PLAY 投影和真实字节及注册表数据待验证。
+- **done-offline** · 恢复 CLI 只读 `status`、事件读取和单所有者目标修订。Serve 按显式供应商、模型 ID 和网络开关装配。Bridge 分开配置目标与回环地址。HTTP 与 SSE 共用作用域内效果分页，SSE 终止 gap 保留可回放游标。网页构建已验证，浏览器流程未运行。
+
+接口、SDK 示例、上游提交及 SHA-256 存在 [本轮核验记录](docs/research/agent-runtime-context-compat-2026-11-22.md)。源码保存在本地分支 `work/v03-takeover`，使用 Node 22.23.5。定向 158 项通过，另有 framing 与 observer 56 项专项通过，两组有重合。应用构建、网页类型检查与构建、六个离线 demo、simulated doctor 及两个本地桥接回环命令通过。Doctor 如实报告 degraded。Windows CI、真实客户端、真实服务器、真实输入和截图、付费模型 API 以及浏览器未验证。
+
+v0.3 整体仍为 **not-done**。源码提交 `d7f1bc6` 全量离线测试为 724 通过、9 失败、5 个 Windows 条件用例跳过。9 个失败均在 `tests/unit/p24-round5-observer.test.ts`，涉及旧 relay observer supervisor 接口、服务 IPC 发送合同、重同步和恢复回执。包含测试的全仓类型检查也在此文件失败。其余未完成发布项仍按 S01–S09 追踪，包括动作网关故障覆盖、生产 26.3 PLAY 投影和实际身体控制。前期结果保留在下文。
+
 ## 2026-11-22 接手状态
 
 当前可恢复的起点是远端备份 `f32adfa190083fe0aa8e2b96bd4a2e1e9a798608`，其父提交为 `11173a5`。本地修复分支为 `work/v03-takeover`。此前 A–I 交接树 `8acd092` 不在当前工作区或公开仓库历史中，原临时下载返回 HTTP 404，未收到 J 回交。若获得原交接包，按 Git 对照合流。下面原报告只作历史记录。

@@ -46,21 +46,25 @@ npm run doctor -- --profile simulated
 npm run bridge:protocol
 npm run bridge:fixture
 npm run cli -- bridge --mode inspect --config configs/client-offline.example.json
-npm run serve -- --profile simulated
+npm run serve -- --profile simulated --config configs/serve-offline.example.json
 npm run cli -- attach --url http://127.0.0.1:3000
 ```
 
 说明：
 
-- `test:offline` = 全部离线单测（vitest）。`test:v:offline` = integration + soak + diagnostics 三段串行。
+- `test:offline` 运行 Vitest 离线回归，包含单测、集成、soak 和诊断。`test:v:offline` 单独串行运行集成、soak 和诊断。
 - `test:web` 只做前端类型检查与构建（`tsc -p web/tsconfig.json` + `vite build`），不启动浏览器。
 - `test:web:e2e` 会 `build` + `build:web` + `playwright test`；**本轮不运行**。
 - `test:windows:offline` 仅跑 `tests/windows`；Windows CI 前提见 `.github/workflows/offline.yml`。
 - `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/bridge-fixture.example.json` 启动本地字节回环，`bridge:protocol` 用 `configs/simulated.json` 运行本地字节回环。查看配置使用 `bridge --mode inspect`。
 
+## 配置模型供应商
+
+离线模式默认关闭网络。启动模型网络时，在 Serve 配置中显式设置 `allowModelNetwork: true`，再选择 `--provider openai` 或 `--provider anthropic`，并填写 `--model`。模型密钥通过 `MINECRAFT_AGENT_MODEL_API_KEY` 或 `--api-key-file` 提供。自动重试只覆盖模型请求，游戏写动作仍走执行回执与恢复。非交互式启动启用配对时，从环境变量或 `--pair-code-file` 提供本地配对码。
+
 ## 当前进度与验证
 
-唯一当前状态文件是根 `PROGRESS.md`（含本批 v0.2 → v0.3 整合记录）。v0.2 交付报告与旧进度归档在 `docs/history/v0.2-root/`。
+唯一当前状态文件是根 `PROGRESS.md`（含本批 v0.2 → v0.3 整合记录）。v0.2 交付报告与旧进度归档在 `docs/history/v0.2-root/`。接口、SDK 和固定协议来源见 [接口核验记录](docs/research/agent-runtime-context-compat-2026-11-22.md)。
 
 设计文档是合同，不是实现证据。本地 Node 22 离线验证不等于线上/CI/live 兼容。
 

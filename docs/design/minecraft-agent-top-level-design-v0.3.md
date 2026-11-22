@@ -8,6 +8,9 @@ v0.3 · 2026-10-24 · 设计已确定，主体迁移待实施。基线 `17cdf063
 
 目标仍是普通原版Java玩家长期自主活动。唯一原版客户端，无Mod/注入/内存读取/服务端遥测/第二个bot。结构化观察优先，真实截图按需；模型OpenAI Chat Completions与Anthropic Messages；CLI和网页共同控制一个Runtime；Windows输入，Node22 Runtime；当前真实游戏目标26.3，不自动追latest。正版认证、生成代码执行、高级战斗与全地形控制继续留后续。
 
+规划器发请求前重读当前目标 revision、身体世代和观测证据。长期知识与空间记忆由有权限的只读工具按需获取。上下文压缩按完整工具事务淘汰旧消息，让两家供应商可基于同一历史重新组装请求。模型网络重试受共享预算约束，世界动作由执行层和效果账本决定重复派发资格。协议与版本化的数据、几何和输入资格独立校验。接口字段与限制见 [核验记录](../research/agent-runtime-context-compat-2026-11-22.md)。
+
+
 不重建工程、不重写历史。远端main与Round2分支同指17cdf06；P01–P23与P22分支都是祖先恢复点，无待合并分叉。保留现有TypeScript、SQLite、Executor、InputArbiter、MotionController、Provider、Fastify/SSE/React、relay/observer和测试。只重构失效的责任边界，不复制第二套Runtime或动作框架。
 
 本轮预实现已覆盖通用framing、四模块兼容注册/解码合同、BridgeService控制资格以及Runtime异步停机；其余本文标为目标设计。预实现已接现有入口，但不是全部架构迁移。不得凭文档更新宣布61项已修或P24完成。
