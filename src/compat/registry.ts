@@ -65,10 +65,17 @@ export type { AdapterComponent } from './ports.js';
 export type ComponentFactories = { [K in ComponentKind]?: () => ModuleByKind[K] };
 export type SourceLoader = (source: ComponentRef['sources'][number]) => Uint8Array;
 export type CapabilityDecision = { available: boolean; reasons: string[]; capabilities: CapabilityDeclaration[] };
+export type ProtocolDecodeOptions = {
+  allowSynthetic?: boolean;
+  /** Read a supported packet from an explicitly partial adapter. Control still uses assess(). */
+  allowPartialObservation?: boolean;
+};
+const MAX_PACKET_BYTES = 8 * 1024 * 1024;
+
 export type ResolvedBundle = {
   readonly manifest: BundleManifest;
   readonly components: Readonly<Partial<ModuleByKind>>;
-  decode(frame: ProtocolFrame, options?: { allowSynthetic?: boolean }): PacketDecodeResult;
+  decode(frame: ProtocolFrame, options?: ProtocolDecodeOptions): PacketDecodeResult;
   assess(required: readonly string[], options?: { allowSynthetic?: boolean }): CapabilityDecision;
 };
 
@@ -119,11 +126,16 @@ export class AdapterRegistry {
     const bundle: ResolvedBundle = Object.freeze({
       manifest: locked,
       components: Object.freeze(modules),
-      decode(frame: ProtocolFrame, options: { allowSynthetic?: boolean } = {}): PacketDecodeResult {
-        if (frame.gameRelease !== locked.game.release || frame.protocol !== locked.game.protocol) return { status: 'invalid', reason: 'bundle-game-version-mismatch', affectedDomains: ['all'] };
+      decode(frame: ProtocolFrame, options: ProtocolDecodeOptions = {}): PacketDecodeResult {
+        if (frame.gameRelease !== locked.game.release || frame.protocol !== locked.game.protocol || (frame.dataVersion !== undefined && frame.dataVersion !== locked.game.dataVersion)) return { status: 'invalid', reason: 'bundle-game-version-mismatch', affectedDomains: ['all'] };
         if (!frame.sessionId || !frame.connectionEpoch || !frame.registryEpoch || !frame.phase || !(frame.payload instanceof Uint8Array)) return { status: 'invalid', reason: 'frame-context-required', affectedDomains: ['all'] };
+        if (frame.payload.byteLength === 0 || frame.payload.byteLength > MAX_PACKET_BYTES || !['client-to-server', 'server-to-client'].includes(frame.direction)) {
+          return { status: 'invalid', reason: 'frame-payload-or-direction-invalid', affectedDomains: ['all'] };
+        }
         const decision = bundle.assess(['protocol.decode'], options);
-        if (!decision.available || !modules.protocol) return { status: 'unsupported', dependency: decision.reasons.join(','), affectedDomains: ['all'] };
+        const partial = options.allowPartialObservation === true
+          && decision.reasons.length === 1 && decision.reasons[0] === 'capability-coverage-partial:protocol.decode';
+        if ((!decision.available && !partial) || !modules.protocol) return { status: 'unsupported', dependency: decision.reasons.join(','), affectedDomains: ['all'] };
         try {
           const result = modules.protocol.decode({ ...frame, payload: frame.payload.slice() });
           if (result.status === 'decoded') {
@@ -154,9 +166,9 @@ export class AdapterRegistry {
     this.entries.set(manifest.id, bundle);
     return bundle;
   }
-  resolve(id: string, expected?: { release: string; protocol: number }): ResolvedBundle {
+  resolve(id: string, expected?: { release: string; protocol: number; dataVersion?: number }): ResolvedBundle {
     const bundle = this.entries.get(id); if (!bundle) throw new Error(`bundle-not-registered:${id}`);
-    if (expected && (bundle.manifest.game.release !== expected.release || bundle.manifest.game.protocol !== expected.protocol)) throw new Error('bundle-game-version-mismatch');
+    if (expected && (bundle.manifest.game.release !== expected.release || bundle.manifest.game.protocol !== expected.protocol || (expected.dataVersion !== undefined && bundle.manifest.game.dataVersion !== expected.dataVersion))) throw new Error('bundle-game-version-mismatch');
     return bundle;
   }
   list(): BundleManifest[] { return [...this.entries.values()].map(bundle => structuredClone(bundle.manifest)); }

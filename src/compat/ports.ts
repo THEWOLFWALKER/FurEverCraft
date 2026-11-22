@@ -1,7 +1,7 @@
 /** Vendor/OS-neutral interfaces. Identity is checked against the bundle manifest at assembly. */
 export interface AdapterComponent { readonly id: string; readonly version: string; readonly digest: string }
 export type ProtocolFrame = {
-  gameRelease: string; protocol: number;
+  gameRelease: string; protocol: number; dataVersion?: number;
   direction: 'client-to-server' | 'server-to-client'; phase: string;
   sessionId: string; connectionEpoch: string; registryEpoch: string;
   payload: Uint8Array;

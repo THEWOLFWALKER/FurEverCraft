@@ -10,40 +10,37 @@ const toolResultId = (message: ModelMessage) => message.toolCallId ?? message.to
  * pairing/order, not about provider-private blocks: canonical history is the only thing a
  * provider ever sees, so switching providers cannot leak a foreign private payload.
  */
-export function validateCanonicalHistory(messages: readonly CanonicalMessage[], provider?: string): void {
-  const calls = new Map<string, { index: number; resultSeen: boolean }>();
-  for (let index = 0; index < messages.length; index++) {
-    const message = messages[index]!;
-    if (message.role === 'assistant' && message.toolCalls?.length) {
-      for (const call of message.toolCalls) {
-        if (!call || typeof call.id !== 'string' || !call.id || typeof call.name !== 'string' || !call.name) throw new ProviderError('provider-invalid-tool-call', undefined, provider);
-        if (calls.has(call.id)) throw new ProviderError(`provider-duplicate-tool-call-id:${call.id}`, undefined, provider);
-        if (!Number.isInteger(index)) throw new ProviderError('provider-invalid-history', undefined, provider);
-        // The empty string is a valid JSON object only when parsed; reject obviously incomplete args.
-        parseToolArguments(call.arguments ?? '', provider);
-        calls.set(call.id, { index, resultSeen: false });
-      }
-    }
-    if (message.role === 'tool') {
-      const id = toolResultId(message);
-      if (!id) throw new ProviderError('provider-tool-result-without-call', undefined, provider);
-      const call = calls.get(id);
-      if (!call) throw new ProviderError(`provider-tool-result-before-call:${id}`, undefined, provider);
-      if (call.resultSeen) throw new ProviderError(`provider-duplicate-tool-result:${id}`, undefined, provider);
-      call.resultSeen = true;
-    }
-  }
-}
-
-/** True when the final assistant tool calls all have results. */
-export function isToolHistoryComplete(messages: readonly CanonicalMessage[]): boolean {
-  const seen = new Set<string>();
+export function validateCanonicalHistory(messages: readonly CanonicalMessage[], provider?: string, options: { requireComplete?: boolean } = {}): void {
+  const calls = new Set<string>();
   const pending = new Set<string>();
   for (const message of messages) {
-    if (message.role === 'assistant') for (const call of message.toolCalls ?? []) { pending.add(call.id); seen.add(call.id); }
-    if (message.role === 'tool') { const id = toolResultId(message); if (id) pending.delete(id); }
+    if (message.role !== 'tool' && pending.size) {
+      throw new ProviderError('provider-tool-results-must-follow-call', undefined, provider);
+    }
+    if (message.role === 'assistant') {
+      for (const call of message.toolCalls ?? []) {
+        if (!call || typeof call.id !== 'string' || !call.id || typeof call.name !== 'string' || !call.name) {
+          throw new ProviderError('provider-invalid-tool-call', undefined, provider);
+        }
+        if (calls.has(call.id)) throw new ProviderError(`provider-duplicate-tool-call-id:${call.id}`, undefined, provider);
+        parseToolArguments(call.arguments ?? '', provider);
+        calls.add(call.id);
+        pending.add(call.id);
+      }
+    } else if (message.role === 'tool') {
+      const id = toolResultId(message);
+      if (!id) throw new ProviderError('provider-tool-result-without-call', undefined, provider);
+      if (!calls.has(id)) throw new ProviderError(`provider-tool-result-before-call:${id}`, undefined, provider);
+      if (!pending.delete(id)) throw new ProviderError(`provider-duplicate-tool-result:${id}`, undefined, provider);
+    }
   }
-  return pending.size === 0;
+  if (options.requireComplete && pending.size) throw new ProviderError('provider-incomplete-tool-history', undefined, provider);
+}
+
+/** True for a complete transcript that can be sent to either provider. */
+export function isToolHistoryComplete(messages: readonly CanonicalMessage[]): boolean {
+  try { validateCanonicalHistory(messages, undefined, { requireComplete: true }); return true; }
+  catch { return false; }
 }
 
 const imageToOpenAI = (image: CanonicalImagePart) => ({ type: 'image_url', image_url: { url: image.ref, ...(image.detail ? { detail: image.detail } : {}) } });
@@ -54,7 +51,7 @@ const textParts = (message: CanonicalMessage): unknown[] => {
 
 /** OpenAI Chat Completions serialization from canonical history. */
 export function openAIMessages(messages: ModelMessage[]): unknown[] {
-  validateCanonicalHistory(messages, 'openai');
+  validateCanonicalHistory(messages, 'openai', { requireComplete: true });
   return messages.map(message => {
     const content = message.images?.length
       ? [...textParts(message), ...message.images.map(imageToOpenAI)]
@@ -89,7 +86,7 @@ function imageToAnthropic(image: CanonicalImagePart): unknown {
  * user message, which is the only shape Anthropic accepts for parallel tool_use blocks.
  */
 export function anthropicMessages(messages: ModelMessage[]): { system?: string; messages: unknown[] } {
-  validateCanonicalHistory(messages, 'anthropic');
+  validateCanonicalHistory(messages, 'anthropic', { requireComplete: true });
   const system = messages.filter(message => message.role === 'system').map(message => typeof message.content === 'string' ? message.content : (message.content ?? []).map(part => part.text).join('\n')).filter(Boolean).join('\n');
   const mapped: unknown[] = [];
   for (let index = 0; index < messages.length; index++) {
@@ -190,6 +187,12 @@ export type LedgerCheck =
  */
 export class ToolExecutionLedger {
   private readonly entries = new Map<string, ToolExecutionEntry>();
+  constructor(private readonly capacity = 1024) {
+    if (!Number.isSafeInteger(capacity) || capacity <= 0) throw new ProviderError('provider-tool-ledger-budget-invalid');
+  }
+  assertCapacity(additional: number): void {
+    if (this.entries.size + additional > this.capacity) throw new ProviderError('provider-tool-ledger-budget-exceeded');
+  }
   static logicalId(parts: LogicalToolCallId): string {
     return JSON.stringify([parts.sessionId, parts.decisionId, parts.responseAttemptId, parts.toolCallId]);
   }
@@ -203,6 +206,7 @@ export class ToolExecutionLedger {
     return { status: 'replay', result: entry.result };
   }
   record(logicalId: string, call: ToolCall, result: unknown): void {
+    this.assertCapacity(this.entries.has(logicalId) ? 0 : 1);
     this.entries.set(logicalId, { name: call.name, payloadHash: toolArgumentsHash(call), result });
   }
   get size() { return this.entries.size; }
@@ -211,11 +215,15 @@ export class ToolExecutionLedger {
 /** Immutable canonical transcript. Provider-private response data is never stored. */
 export class CanonicalHistory {
   private readonly entries: CanonicalMessage[] = [];
+  private omittedMessages = 0;
+  private omittedToolResults = 0;
+
+  get compaction() { return { omittedMessages: this.omittedMessages, omittedToolResults: this.omittedToolResults }; }
   append(message: CanonicalMessage): void {
     const copy = structuredClone(message) as CanonicalMessage;
     // providerSource is provenance only; both serializers ignore it.
+    validateCanonicalHistory([...this.entries, copy]);
     this.entries.push(copy);
-    validateCanonicalHistory(this.entries);
   }
   appendUser(text: string, images?: CanonicalImagePart[]): void { this.append({ role: 'user', content: text, ...(images?.length ? { images } : {}) }); }
   appendAssistant(response: ModelResponse, providerSource: string): void {
@@ -227,6 +235,15 @@ export class CanonicalHistory {
       const isError = Boolean(result && typeof result === 'object' && (result as { ok?: unknown }).ok === false);
       this.append({ role: 'tool', content: typeof result === 'string' ? result : JSON.stringify(result ?? null), toolResult: { toolCallId: call.id, content: result, ...(isError ? { isError } : {}) } });
     }
+  }
+  clear(): void {
+    this.entries.length = 0;
+    this.omittedMessages = 0;
+    this.omittedToolResults = 0;
+  }
+  replace(messages: readonly CanonicalMessage[]): void {
+    validateCanonicalHistory(messages, undefined, { requireComplete: true });
+    this.entries.splice(0, this.entries.length, ...structuredClone(messages));
   }
   snapshot(): CanonicalMessage[] { return structuredClone(this.entries); }
   get length() { return this.entries.length; }
@@ -246,20 +263,40 @@ export class CanonicalHistory {
    * still over budget is an explicit error: fabricating a truncated tool pair or silently
    * dropping the newest response would corrupt the provider contract (FEC-44).
    */
-  trim(maxEntries = 200, maxBytes = 256 * 1024): void {
+  trim(maxEntries = 200, maxBytes = 256 * 1024, preserveRequest = false): void {
     validateCanonicalHistory(this.entries);
-    while (this.entries.length > maxEntries || this.serializedBytes() > maxBytes) {
-      const units = this.units();
-      if (units.length <= 1) throw new ProviderError('canonical-history-budget-exceeded');
-      const oldest = units[0]!;
-      this.entries.splice(0, oldest.length);
+    const units = this.units();
+    let latestUser = -1;
+    units.forEach((unit, index) => { if (unit[0]?.role === 'user') latestUser = index; });
+    const newest = units.at(-1);
+    const entries = units.flat();
+    // Keep the active user request and system instructions. Remove earlier complete
+    // tool groups without leaving orphaned results or dropping the newest answer.
+    const removable = units.filter((unit, index) =>
+      index !== latestUser && unit !== newest && unit[0]?.role !== 'system');
+    const request = units[latestUser];
+    if (!preserveRequest && request && request !== newest) removable.push(request);
+    let count = entries.length;
+    const bytes = new Map(entries.map(entry => [entry, utf8Bytes(JSON.stringify(entry))] as const));
+    let length = [...bytes.values()].reduce((total, value) => total + value, 0);
+    const removed = new Set<CanonicalMessage>();
+    let index = 0;
+    while (count > maxEntries || length + Math.max(0, count - 1) + 2 > maxBytes) {
+      const unit = removable[index++];
+      if (!unit) throw new ProviderError('canonical-history-budget-exceeded');
+      for (const entry of unit) {
+        removed.add(entry);
+        count--;
+        length -= bytes.get(entry)!;
+      }
     }
-    // A trim that leaves a dangling tool result or duplicate id would be worse than an
-    // explicit error; validate the post-trim transcript before any provider sees it.
-    validateCanonicalHistory(this.entries);
-  }
-  private serializedBytes(): number {
-    return this.entries.reduce((total, entry) => total + utf8Bytes(JSON.stringify(entry)), 0);
+    if (removed.size) {
+      const retained = entries.filter(entry => !removed.has(entry));
+      validateCanonicalHistory(retained);
+      this.entries.splice(0, this.entries.length, ...retained);
+      this.omittedMessages += removed.size;
+      this.omittedToolResults += [...removed].filter(entry => entry.role === 'tool').length;
+    }
   }
   private units(): CanonicalMessage[][] {
     const units: CanonicalMessage[][] = [];

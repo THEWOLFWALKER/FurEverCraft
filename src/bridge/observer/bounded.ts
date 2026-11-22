@@ -38,6 +38,7 @@ export type ObserverDirectionState = {
   phase: ObserverPhaseState;
   compression: ObserverCompressionState;
   compressionThreshold: number | null;
+  assumedCompression?: 'uncompressed';
   payloadKind: ObserverPayloadKind;
   availability: 'degraded' | 'unknown';
   stoppedReason?: string;
@@ -52,6 +53,7 @@ export type ObserverEvent =
       frameSequence: string;
       phase: ObserverPhaseState;
       compression: ObserverCompressionState;
+      compressionAssumed?: 'uncompressed';
       availability: 'degraded';
       payload: {
         kind: ObserverPayloadKind;
@@ -106,6 +108,7 @@ export class BoundedObserver {
   private readonly isolatedListeners = new Set<ObserverListener>();
   private readonly decoders: Record<ObserverDirection, DirectionalFrameDecoder>;
   private readonly pending: PendingFrame[] = [];
+  private readonly generations: Record<ObserverDirection, number> = { 'client-to-server': 0, 'server-to-client': 0 };
   private queuedBytes = 0;
   private stopped = false;
   private draining = false;
@@ -140,11 +143,11 @@ export class BoundedObserver {
     const decoder = this.decoders[direction];
     if (decoder.stopped) return;
     const result = decoder.attach(chunk);
-    for (const frame of result.frames) this.enqueue(frame);
     if (result.failure) {
       this.markUnknownFromDecoder(direction, result.failure.reason);
       return;
     }
+    for (const frame of result.frames) if (!this.enqueue(frame)) return;
     void this.drain();
   }
 
@@ -177,29 +180,29 @@ export class BoundedObserver {
     };
   }
 
-  markUnknown(reason = 'framing-loss', direction?: ObserverDirection): void {
+  markUnknown(reason = 'framing-loss', direction?: ObserverDirection, fromFrame?: string): void {
+    if (this.stopped) return;
     this.healthValue = 'unknown';
-    if (direction) {
-      this.decoders[direction].markUnknown(reason);
-      this.dropPending(direction);
-    } else {
-      for (const key of Object.keys(this.decoders) as ObserverDirection[]) {
-        this.decoders[key].markUnknown(reason);
-        this.dropPending(key);
-      }
+    for (const key of Object.keys(this.decoders) as ObserverDirection[]) {
+      this.decoders[key].markUnknown(reason);
+      this.generations[key]++;
     }
-    this.gap('global', reason, direction);
+    this.dropPending();
+    this.gap('global', reason, direction, fromFrame);
   }
 
+  /** A directional reset establishes one new framing anchor. Its peer stays parked. */
   reset(direction: ObserverDirection): void {
-    // A reset starts a new session/sequence for one direction only. It clears framing
-    // and control state for that direction; the other direction is untouched.
+    if (this.stopped) return;
+    this.generations[direction]++;
     this.decoders[direction].reset();
     this.dropPending(direction);
-    const directions = this.directionStates();
-    if (directions.some(state => state.availability === 'unknown')) this.healthValue = 'unknown';
-    else if (directions.some(state => state.phase === 'UNKNOWN')) this.healthValue = 'degraded';
-    else this.healthValue = 'healthy';
+    this.healthValue = this.directionStates().some(state => state.availability === 'unknown') ? 'unknown' : 'degraded';
+  }
+
+  resetAll(): void {
+    this.reset('client-to-server');
+    this.reset('server-to-client');
   }
 
   private directionStates(): ObserverDirectionState[] {
@@ -212,6 +215,7 @@ export class BoundedObserver {
         phase: decoder.phase,
         compression: decoder.compression,
         compressionThreshold: decoder.compressionThreshold,
+        ...(decoder.compressionAssumed === undefined ? {} : { assumedCompression: decoder.compressionAssumed }),
         payloadKind: PAYLOAD_KIND,
         availability: decoder.stopped ? 'unknown' : 'degraded',
         ...(decoder.stopReason === undefined ? {} : { stoppedReason: decoder.stopReason }),
@@ -220,25 +224,18 @@ export class BoundedObserver {
   }
 
   private markUnknownFromDecoder(direction: ObserverDirection, reason: string): void {
-    this.healthValue = 'unknown';
-    this.dropPending(direction);
-    this.gap('global', reason, direction);
+    this.markUnknown(reason, direction);
   }
 
-  private enqueue(frame: DecodedFrame): void {
+  private enqueue(frame: DecodedFrame): boolean {
     if (this.pending.length >= this.limits.maxQueuedFrames || this.queuedBytes + frame.payloadBytes > this.limits.maxQueuedBytes) {
-      // Without a decoded packet class we cannot prove the dropped frame was not a
-      // control packet, so continuity is lost globally; stop interpreting rather than
-      // skipping frames and pretending later state is authoritative.
-      const decoder = this.decoders[frame.direction];
-      decoder.markUnknown('queue-overflow');
-      this.dropPending(frame.direction);
-      this.healthValue = 'unknown';
-      this.gap('global', 'queue-overflow', frame.direction, frame.frameSequence);
-      return;
+      // The dropped frame may have changed the wire contract in both directions.
+      this.markUnknown('queue-overflow', frame.direction, frame.frameSequence);
+      return false;
     }
     this.pending.push(frame);
     this.queuedBytes += frame.payloadBytes;
+    return true;
   }
 
   private dropPending(direction?: ObserverDirection): void {
@@ -293,6 +290,7 @@ export class BoundedObserver {
       frameSequence: item.frameSequence,
       phase: item.phase,
       compression: item.compression,
+      ...(item.compressionAssumed === undefined ? {} : { compressionAssumed: item.compressionAssumed }),
       availability: 'degraded',
       payload: {
         kind: PAYLOAD_KIND,
@@ -303,13 +301,16 @@ export class BoundedObserver {
         compressed: item.compressed,
       },
     };
+    const generation = this.generations[item.direction];
     this.inflight += 1;
     const outcomes = [...this.listeners]
       .filter(listener => !this.isolatedListeners.has(listener))
       .map(listener => {
         let settled = false;
         const promise = Promise.resolve()
-          .then(() => listener(event))
+          .then(() => {
+            if (!this.stopped && this.generations[item.direction] === generation) return listener(event);
+          })
           .catch(() => undefined)
           .finally(() => { settled = true; });
         return { listener, settled: () => settled, promise };

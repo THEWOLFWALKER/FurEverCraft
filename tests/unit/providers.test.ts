@@ -12,8 +12,11 @@ describe('providers', () => {
     const bytes = new TextEncoder().encode('data: {"text":"雪"}\n\n');
     expect(await collect(chunks([bytes.slice(0, 10), bytes.slice(10, 12), bytes.slice(12)]))).toEqual([{ text: '雪' }]);
   });
+  it('preserves SSE line boundaries when a CRLF is split across chunks', async () => {
+    expect(await collect(chunks(['data: {"n":\r', '\ndata: 1}\r', '\n\r', '\n']))).toEqual([{ n: 1 }]);
+  });
   it('maps generic tools to native OpenAI and Anthropic schemas', async () => {
-    const calls: unknown[] = []; const transport: HttpTransport = { async post(_url, body) { calls.push(body); return transportResponse; } };
+    const calls: unknown[] = []; const transport: HttpTransport = { async post(url, body) { calls.push(body); return url.endsWith('/messages') ? { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } : transportResponse; } };
     await new OpenAIProvider(transport, 'http://offline', 'model').complete([], [{ name: 'lookup', description: 'look up', parameters: { type: 'object', properties: { q: { type: 'string' } } } }]);
     await new AnthropicProvider(transport, 'http://offline', 'model').complete([{ role: 'system', content: 'rules' }, { role: 'user', content: 'hi' }], [{ name: 'lookup', description: 'look up', parameters: { type: 'object', properties: {} } }]);
     expect((calls[0] as any).tools[0]).toEqual({ type: 'function', function: { name: 'lookup', description: 'look up', parameters: { type: 'object', properties: { q: { type: 'string' } } } } });
@@ -54,6 +57,20 @@ describe('providers', () => {
     const provider = new OpenAIProvider(transport, 'http://offline', 'model', undefined, { sleep: async () => {} });
     await provider.complete([], []); expect(attempts).toBe(3);
   });
+  it('includes queue wait in the deadline without canceling another provider', async () => {
+    const { ProviderRequestRunner, SharedProviderRuntime } = await import('../../src/providers/shared.js');
+    const shared = new SharedProviderRuntime({ maxConcurrent: 1 });
+    const first = new ProviderRequestRunner({ shared });
+    const waiting = new ProviderRequestRunner({ shared, timeoutMs: 15 });
+    let finish!: (value: number) => void;
+    const active = first.run(() => new Promise<number>(resolve => { finish = resolve; }));
+    let invoked = false;
+    await expect(waiting.run(async () => { invoked = true; })).rejects.toThrow('provider-request-deadline');
+    expect(invoked).toBe(false);
+    expect(shared.queued).toBe(0);
+    finish(42);
+    await expect(active).resolves.toBe(42);
+  });
   it('cancellation fences an in-flight completion', async () => {
     let finish!: (value: unknown) => void; const transport: HttpTransport = { post() { return new Promise(resolve => { finish = resolve; }); } };
     const provider = new OpenAIProvider(transport, 'http://offline', 'model'); const request = provider.complete([], []); provider.cancel(); finish(transportResponse);
@@ -64,5 +81,63 @@ describe('providers', () => {
     const result = await new OpenAIProvider(transport, 'http://offline', 'model').stream([], []); expect(result.toolCalls).toEqual([{ id: 'a', name: 'one', arguments: '{"x":1}' }, { id: 'b', name: 'two', arguments: '{}' }]);
     const failing: HttpTransport = { async post() { return {}; }, async postStream() { return chunks(['data: {"type":"error","error":{"message":"bad"}}\n\n','event: message_stop\ndata: {"type":"message_stop"}\n\n']); } };
     await expect(new AnthropicProvider(failing, 'http://offline', 'model').stream([], [])).rejects.toThrow('bad');
+  });
+});
+
+it('rejects a user message inserted between a tool call and its results', async () => {
+  const { openAIMessages } = await import('../../src/providers/canonical.js');
+  const assistant: ModelMessage = { role: 'assistant', content: '', toolCalls: [{ id: 't1', name: 'lookup', arguments: '{}' }] };
+  const result: ModelMessage = { role: 'tool', toolCallId: 't1', content: '{}' };
+  expect(() => anthropicMessages([assistant, { role: 'user', content: 'interrupt' }, result])).toThrow('provider-tool-results-must-follow-call');
+  expect(() => openAIMessages([assistant])).toThrow('provider-incomplete-tool-history');
+});
+
+describe('documented streaming response contracts', () => {
+  const sse = (...events: unknown[]) => chunks(events.map(event => `data: ${event === '[DONE]' ? event : JSON.stringify(event)}\n\n`));
+
+  it('accepts OpenAI null usage on ordinary chunks and reads the final empty-choices usage chunk', async () => {
+    const transport: HttpTransport = {
+      async post() { throw new Error('unexpected non-streaming request'); },
+      async postStream(url, body) {
+        expect(url).toBe('https://api.openai.com/v1/chat/completions');
+        expect(body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+        return sse(
+          { choices: [{ index: 0, delta: { role: 'assistant', content: 'ready' }, finish_reason: null }], usage: null },
+          { choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: null },
+          { choices: [], usage: { prompt_tokens: 12, completion_tokens: 3 } },
+          '[DONE]',
+        );
+      },
+    };
+    await expect(new OpenAIProvider(transport, 'https://api.openai.com/v1', 'fixture-model').stream([], []))
+      .resolves.toMatchObject({ text: 'ready', usage: { inputTokens: 12, outputTokens: 3 } });
+  });
+
+  it.each([true, false])('requires Anthropic to close each tool block (closed=%s)', async (closed) => {
+    const transport: HttpTransport = {
+      async post() { throw new Error('unexpected non-streaming request'); },
+      async postStream(url, body, headers) {
+        expect(url).toBe('https://api.anthropic.com/v1/messages');
+        expect(body).toMatchObject({ stream: true, max_tokens: 4096 });
+        expect(headers['anthropic-version']).toBe('2023-06-01');
+        return sse(
+          { type: 'message_start', message: { usage: { input_tokens: 17, output_tokens: 0 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_fixture', name: 'lookup', input: {} } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"target":"stone"}' } },
+          ...(closed ? [{ type: 'content_block_stop', index: 0 }] : []),
+          { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 6 } },
+          { type: 'message_stop' },
+        );
+      },
+    };
+    const response = new AnthropicProvider(transport, 'https://api.anthropic.com/v1', 'fixture-model').stream([{ role: 'user', content: 'inspect' }], []);
+    if (closed) {
+      await expect(response).resolves.toMatchObject({
+        toolCalls: [{ id: 'toolu_fixture', name: 'lookup', arguments: '{"target":"stone"}' }],
+        usage: { inputTokens: 17, outputTokens: 6 },
+      });
+    } else {
+      await expect(response).rejects.toThrow('provider-stream-truncated');
+    }
   });
 });

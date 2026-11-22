@@ -178,7 +178,9 @@ describe('P17 shared bounded request runtime', () => {
     const fixture = createConfiguredProvider({ provider: 'openai', allowModelNetwork: false, transport: injected, model: 'fixture' });
     expect(fixture).toMatchObject({ configured: true, networkEnabled: false });
     expect(fixture.provider).toBeInstanceOf(OpenAIProvider);
-    const live = createConfiguredProvider({ provider: 'anthropic', allowModelNetwork: true, apiKey: 'sk-secret' });
+    const missingModel = createConfiguredProvider({ provider: 'anthropic', allowModelNetwork: true, apiKey: 'sk-secret' });
+    expect(missingModel).toMatchObject({ configured: false, networkEnabled: false, reason: 'model-id-required' });
+    const live = createConfiguredProvider({ provider: 'anthropic', allowModelNetwork: true, apiKey: 'sk-secret', model: 'fixture-model-id' });
     expect(live).toMatchObject({ configured: true, networkEnabled: true });
     expect(live.provider).toBeInstanceOf(AnthropicProvider);
     // No request is issued by construction; the live transport is only ever reached through complete().

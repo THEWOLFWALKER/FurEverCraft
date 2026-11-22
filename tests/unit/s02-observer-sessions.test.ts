@@ -62,7 +62,7 @@ describe('S02 per-connection observer sessions', () => {
     const fresh = registry.attach('relay_new', 'client-to-server', frame([7, 8]))!;
     await tick();
     expect(fresh.state().downstream).toMatchObject({
-      byteOffset: '3', frameSequence: '1', phase: 'UNKNOWN', compression: 'disabled', compressionThreshold: null,
+      byteOffset: '3', frameSequence: '1', phase: 'UNKNOWN', compression: 'unknown', assumedCompression: 'uncompressed', compressionThreshold: null,
     });
     const observed = events.filter(event => event.kind === 'observation' && event.sessionEpoch === 'relay_new');
     expect(observed).toHaveLength(1);

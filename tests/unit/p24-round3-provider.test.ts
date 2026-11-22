@@ -66,15 +66,16 @@ describe('Round 3 — malformed and truncated provider responses are not termina
     await expect(anthropicUnknown.complete([], [])).rejects.toThrow('provider-response-unexpected-stop');
   });
 
-  it('requires real tool-call ids and normalizes blank arguments', async () => {
+  it('requires real tool-call ids and documented empty arguments', async () => {
     const missingId = new OpenAIProvider(new SequenceTransport([openAIToolCalls([{ name: 'lookup', args: '{}' }])]), 'http://offline', 'm');
     await expect(missingId.complete([], [])).rejects.toThrow('provider-invalid-tool-call');
     const missingAnthropicId = new AnthropicProvider(new SequenceTransport([{ content: [{ type: 'tool_use', name: 'lookup', input: {} }], stop_reason: 'tool_use' }]), 'http://offline', 'm');
     await expect(missingAnthropicId.complete([], [])).rejects.toThrow('provider-invalid-tool-call');
 
     const emptyArgs = new OpenAIProvider(new SequenceTransport([openAIToolCalls([{ id: 'call-empty', name: 'lookup', omitArgs: true }])]), 'http://offline', 'm');
-    const openai = await emptyArgs.complete([], []);
-    expect(openai.toolCalls).toEqual([{ id: 'call-empty', name: 'lookup', arguments: '{}' }]);
+    await expect(emptyArgs.complete([], [])).rejects.toThrow('provider-invalid-tool-call');
+    const openai = new OpenAIProvider(new SequenceTransport([openAIToolCalls([{ id: 'call-empty', name: 'lookup', args: '{}' }])]), 'http://offline', 'm');
+    expect((await openai.complete([], [])).toolCalls).toEqual([{ id: 'call-empty', name: 'lookup', arguments: '{}' }]);
     const emptyAnthropic = new AnthropicProvider(new SequenceTransport([{ content: [{ type: 'tool_use', id: 'tool-1', name: 'lookup', input: {} }], stop_reason: 'tool_use' }]), 'http://offline', 'm');
     expect((await emptyAnthropic.complete([], [])).toolCalls).toEqual([{ id: 'tool-1', name: 'lookup', arguments: '{}' }]);
   });
@@ -114,7 +115,8 @@ describe('Round 3 — malformed and truncated provider responses are not termina
       async post() { return {}; },
       async postStream() {
         return chunks([
-          'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"lookup"}}\n\n',
+          'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"lookup","input":{}}}\n\n',
+          'data: {"type":"content_block_stop","index":0}\n\n',
           'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"}}\n\n',
           'data: {"type":"message_stop"}\n\n',
         ]);
@@ -126,7 +128,8 @@ describe('Round 3 — malformed and truncated provider responses are not termina
       async post() { return {}; },
       async postStream() {
         return chunks([
-          'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-2","name":"lookup"}}\n\n',
+          'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-2","name":"lookup","input":{}}}\n\n',
+          'data: {"type":"content_block_stop","index":0}\n\n',
           'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}\n\n',
           'data: {"type":"message_stop"}\n\n',
         ]);

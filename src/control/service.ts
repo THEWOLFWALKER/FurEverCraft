@@ -64,7 +64,7 @@ export class ControlService {
   private committedClaimKey?: string;
   /** Aborts every AgentLoop run admitted through this service; replaced after each pause/stop. */
   private abortController = new AbortController();
-  constructor(runtime?: RuntimeAssembly, private readonly providerMetadata: ProviderMetadata = { provider: 'unknown', configured: true, transport: 'unknown' }) { this.attached = runtime; }
+  constructor(runtime?: RuntimeAssembly, private readonly providerMetadataSource: ProviderMetadata | (() => ProviderMetadata) = { provider: 'unknown', configured: true, transport: 'unknown' }) { this.attached = runtime; }
   attach(runtime: RuntimeAssembly) { this.attached = runtime; }
   private get runtime(): RuntimeAssembly { if (!this.attached) throw new Error('control-not-attached'); return this.attached; }
   get pausedValue() { return this.paused; }
@@ -250,6 +250,9 @@ export class ControlService {
   }
   /** Current event sequence head; SSE snapshots are labelled with it so snapshot and cursor agree. */
   eventsHead() { return this.runtime.session.events.head(); }
+  private get providerMetadata(): ProviderMetadata {
+    return typeof this.providerMetadataSource === 'function' ? this.providerMetadataSource() : this.providerMetadataSource;
+  }
   provider() { return redact(this.providerMetadata); }
   /** Read-only capability report over the same attached Runtime (no start/dispatch). */
   diagnostics(options?: DoctorOptions): DoctorReport { return collectDoctorReport(this.runtime, options); }

@@ -1,3 +1,5 @@
+import { raceAbort } from '../providers/shared.js';
+import type { ModelContextProvider } from './model-context.js';
 import { matchesBridgeScope } from '../bridge/capabilities.js';
 import { z } from 'zod';
 import { nextId, type BodyContext } from '../contracts/index.js';
@@ -200,10 +202,12 @@ export class ToolRouter {
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
             const epoch = leaseContextEpoch(this.bridge.context);
-            const scope = this.memoryScope;
             let observation;
             try { observation = await body.observe(); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
+            if (epoch !== leaseContextEpoch(this.bridge.context) || epoch !== leaseContextEpoch(observation.context)) {
+              return { callId: call.id, name: call.name, ok: false, error: 'observation-context-changed' };
+            }
             const state = bodyStateFromObservation(observation);
             result = {
               ...state,
@@ -570,24 +574,35 @@ import { classifyToolCall, defaultWriteTools as sharedDefaultWriteTools, type To
 /** Write + control-write defaults. Control writes are serialized just like body writes. */
 export const defaultWriteTools: readonly string[] = sharedDefaultWriteTools;
 
+type AgentRunOptions = { goalId?: string; goalRevision?: number; owner?: string; store?: SQLiteStore };
+
 export class AgentLoop {
   private readonly session?: ProviderSession;
   private canonicalQueue: Promise<void> = Promise.resolve();
+  private readonly lifetime = new AbortController();
+  private readonly activeRuns = new Set<Promise<unknown>>();
+  get idle(): boolean { return this.activeRuns.size === 0; }
+  async whenIdle(): Promise<void> { await Promise.allSettled([...this.activeRuns]); }
+  stop(): void {
+    this.lifetime.abort();
+    (this.session?.modelProvider ?? this.provider).cancel();
+  }
   private runContext: { goalId?: string; goalRevision?: number; owner?: string } = {};
   constructor(
     private readonly provider: ModelProvider,
     private readonly router: ToolRouter,
     private readonly maxTurns = 8,
-    options: { canonical?: boolean; providerName?: string; writeTools?: Iterable<string>; sessionId?: string } = {},
+    options: { canonical?: boolean; providerName?: string; providers?: Record<string, ModelProvider>; modelContext?: ModelContextProvider; writeTools?: Iterable<string>; sessionId?: string } = {},
   ) {
     // The canonical provider session is the production path when a real configured provider is
     // used. Scripted/fixture/injected providers keep the legacy loop, which is also the offline
     // test/fixture path. Both drive the same ToolRouter and tool definitions.
     if (options.canonical) {
       this.session = new ProviderSession({
-        providers: { [options.providerName ?? 'provider']: provider },
+        providers: options.providers ?? { [options.providerName ?? 'provider']: provider },
         initialProvider: options.providerName ?? 'provider',
         tools: defaultTools,
+        context: options.modelContext,
         execute: (call, signal) => this.router.invoke(call, { ...this.runContext, ...(signal ? { signal } : {}) }),
         // defaultWriteTools includes control-write tools (revise_goal/cancel_execution); the
         // session classifier additionally resolves start_skill through the skill registry.
@@ -605,7 +620,17 @@ export class AgentLoop {
     this.session.switchProvider(name);
   }
 
-  async run(messages: ModelMessage[], tools: ToolDefinition[] = defaultTools, signal?: AbortSignal, options: { goalId?: string; goalRevision?: number; owner?: string; store?: SQLiteStore } = {}) {
+  async run(messages: ModelMessage[], tools: ToolDefinition[] = defaultTools, signal?: AbortSignal, options: AgentRunOptions = {}) {
+    const runSignal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+    if (runSignal.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+    if (this.activeRuns.size >= 8) throw new Error('agent-loop-queue-full');
+    const run = this.runOnce(messages, tools, runSignal, options);
+    this.activeRuns.add(run);
+    try { return await run; }
+    finally { this.activeRuns.delete(run); }
+  }
+
+  private async runOnce(messages: ModelMessage[], tools: ToolDefinition[], signal: AbortSignal, options: AgentRunOptions) {
     // Goal-revision fencing happens before the provider is called on both paths.
     if (options.goalId && options.store) {
       const goal = options.store.getGoal(options.goalId);
@@ -620,7 +645,7 @@ export class AgentLoop {
         const goal = options.store.getGoal(options.goalId);
         if (!goal || (options.goalRevision !== undefined && goal.revision !== options.goalRevision)) return { response: { stopReason: 'goal-revision-conflict', text: '' }, trace };
       }
-      const response = await this.provider.complete(history, tools, signal); trace.push(response);
+      const response = await raceAbort(this.provider.complete(history, tools, signal), signal); trace.push(response);
       if (!response.toolCalls?.length) return { response, trace };
       if (signal?.aborted) { this.provider.cancel(); throw new DOMException('The operation was aborted', 'AbortError'); }
       const byId = new Map<string, Awaited<ReturnType<ToolRouter['invoke']>>>();
@@ -639,7 +664,7 @@ export class AgentLoop {
    * Canonical production path: one provider-neutral transcript, tool-result pairing,
    * write-tool replay ledger and goal-revision fencing all live in ProviderSession.
    */
-  private async runCanonical(messages: ModelMessage[], signal: AbortSignal | undefined, options: { goalId?: string; goalRevision?: number; owner?: string; store?: SQLiteStore }) {
+  private async runCanonical(messages: ModelMessage[], signal: AbortSignal, options: AgentRunOptions) {
     // One canonical transcript per loop: overlapping control/scheduler runs must not interleave
     // history or tool-result pairs. Each waiter still honors its own abort signal.
     const previous = this.canonicalQueue;
@@ -651,11 +676,12 @@ export class AgentLoop {
       this.runContext = { goalId: options.goalId, goalRevision: options.goalRevision, owner: options.owner };
       // Preserve any earlier messages of this call (usually just the user turn) in canonical
       // history, then run the final message so ProviderSession owns the tool loop.
+      this.session!.prepareContext();
       const input = messages[messages.length - 1] ?? { role: 'user' as const, content: '' };
       for (const message of messages.slice(0, -1)) this.session!.history.append(structuredClone(message));
       // Bound the canonical transcript without separating a tool call from its result.
       this.session!.history.trim(200);
-      const turnsBefore = this.session!.turns.length;
+      const turnsBefore = this.session!.turnCursor;
       const result = await this.session!.run(structuredClone(input), {
         ...(signal ? { signal } : {}),
         ...(options.goalId ? { goalId: options.goalId } : {}),
@@ -663,7 +689,8 @@ export class AgentLoop {
         ...(options.store ? { getGoalRevision: (goalId: string) => options.store!.getGoal(goalId)?.revision } : {}),
       });
       // `turns` is the session-wide log; the trace is only this run's responses plus the final one.
-      const trace = [...result.turns.slice(turnsBefore).map(turn => turn.response), result.response];
+      const count = this.session!.turnCursor - turnsBefore;
+      const trace = [...(count ? result.turns.slice(-count).map(turn => turn.response) : []), result.response];
       return { response: result.response, trace };
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('goal-revision-conflict')) return { response: { stopReason: 'goal-revision-conflict', text: '' }, trace: [] as unknown[] };

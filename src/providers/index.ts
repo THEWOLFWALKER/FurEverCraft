@@ -28,26 +28,19 @@ export type ConfiguredProvider = {
   reason?: string;
 };
 
-/**
- * Single gate from configuration to transport.
- *
- * Wiring contract for the runtime factory (owned by another stream):
- *   createConfiguredProvider({ provider: options.modelProvider, allowModelNetwork: options.allowModelNetwork,
- *     apiKey: options.apiKey, baseUrl: options.baseUrl, model: options.model, transport: options.transport })
- * must replace the direct `new FetchTransport({ allowModelNetwork: true })` construction. The factory must
- * not construct a live FetchTransport itself, and provider metadata must use `networkEnabled`/`configured`
- * from this result rather than `allowModelNetwork ?? false`.
- */
+/** Single gate from runtime configuration to model transport. */
 export function createConfiguredProvider(options: ConfiguredProviderOptions): ConfiguredProvider {
   const provider = options.provider;
   const injected = options.transport;
   if (!injected && !options.allowModelNetwork) return { provider: new UnavailableProvider('model-network-disabled'), name: provider, configured: false, networkEnabled: false, reason: 'model-network-disabled' };
-  if (!options.apiKey && !injected) return { provider: new UnavailableProvider('model-provider-not-configured'), name: provider, configured: false, networkEnabled: false, reason: 'model-provider-not-configured' };
+  if (!options.apiKey?.trim() && !injected) return { provider: new UnavailableProvider('model-provider-not-configured'), name: provider, configured: false, networkEnabled: false, reason: 'model-provider-not-configured' };
+  const model = options.model?.trim();
+  if (!model && !injected) return { provider: new UnavailableProvider('model-id-required'), name: provider, configured: false, networkEnabled: false, reason: 'model-id-required' };
   const transport = injected ?? new FetchTransport({ allowModelNetwork: true });
   const baseUrl = options.baseUrl ?? (provider === 'openai' ? 'https://api.openai.com/v1' : 'https://api.anthropic.com/v1');
-  const model = options.model ?? 'configured-model';
+  const modelId = model || 'offline-fixture';
   const instance = provider === 'openai'
-    ? new OpenAIProvider(transport, baseUrl, model, options.apiKey)
-    : new AnthropicProvider(transport, baseUrl, model, options.apiKey, '2023-06-01', {}, options.maxTokens);
+    ? new OpenAIProvider(transport, baseUrl, modelId, options.apiKey)
+    : new AnthropicProvider(transport, baseUrl, modelId, options.apiKey, '2023-06-01', {}, options.maxTokens);
   return { provider: instance, name: provider, configured: true, networkEnabled: Boolean(options.allowModelNetwork && !injected) };
 }

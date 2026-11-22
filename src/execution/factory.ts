@@ -1,3 +1,4 @@
+import { createModelContextProvider } from '../agent/model-context.js';
 import { createTargetRegistry } from '../compat/target.js';
 import type { AdapterRegistry, ResolvedBundle } from '../compat/registry.js';
 import { FakeClientBridge } from '../bridge/fake/index.js';
@@ -56,6 +57,8 @@ export type RuntimeFactoryOptions = {
   store?: SQLiteStore;
   events?: EventHub;
   provider?: ModelProvider;
+  /** Injected offline providers indexed by the canonical session switch key. */
+  providers?: Record<string, ModelProvider>;
   /** Explicit body adapter. `bridge` is the legacy alias for the same dependency. */
   body?: ClientBridgeCapabilities;
   bridge?: ClientBridgeCapabilities;
@@ -154,13 +157,33 @@ function assertBodyAdapterContext(bridge: ClientBridgeCapabilities, adapter: Bod
   if (actual.dimension !== expected.dimension) throw mismatch('dimension');
 }
 
-type ResolvedProvider = { provider: ModelProvider; metadata: ProviderMetadata; canonical: boolean; providerName: ProviderMetadata['provider'] };
+type ResolvedProvider = { provider: ModelProvider; metadata: ProviderMetadata; canonical: boolean; providerName: string; registry?: Record<string, ModelProvider>; metadataByName?: Record<string, ProviderMetadata> };
 
 /**
  * The only provider gate. A configured network provider is built by createConfiguredProvider;
  * the factory never constructs a FetchTransport directly and metadata comes from that result.
  */
 function resolveProvider(options: RuntimeFactoryOptions): ResolvedProvider {
+  if (options.providers) {
+    const registry = { ...options.providers };
+    if (options.provider) {
+      const name = inferProviderName(options.provider);
+      if (!Object.hasOwn(registry, name)) registry[name] = options.provider;
+    }
+    const providerName = options.modelProvider ?? Object.keys(registry)[0];
+    if (!providerName || !Object.hasOwn(registry, providerName)) throw new Error('provider-registry-initial-provider-unavailable');
+    const metadataByName = Object.fromEntries(Object.entries(registry).map(([name, instance]) => {
+      const configured = !(instance instanceof UnavailableProvider);
+      const metadata: ProviderMetadata = {
+        provider: name === 'openai' || name === 'anthropic' || name === 'scripted' ? name : 'unknown',
+        configured,
+        networkEnabled: false,
+        transport: configured ? 'fixture' : 'unavailable',
+      };
+      return [name, metadata];
+    }));
+    return { provider: registry[providerName]!, metadata: metadataByName[providerName]!, canonical: true, providerName, registry, metadataByName };
+  }
   if (options.provider) {
     // Injected providers are the scripted/fixture path. They are never treated as
     // network-enabled and keep the legacy AgentLoop.
@@ -214,7 +237,7 @@ function resolveProvider(options: RuntimeFactoryOptions): ResolvedProvider {
 
 export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssembly {
   const profile = options.profile ?? 'simulated';
-  const gameBundle = (options.adapterRegistry ?? createTargetRegistry()).resolve(options.gameBundleId ?? 'java-26.3-candidate', { release: '26.3', protocol: 777 });
+  const gameBundle = (options.adapterRegistry ?? createTargetRegistry()).resolve(options.gameBundleId ?? 'java-26.3-candidate', { release: '26.3', protocol: 777, dataVersion: 5023 });
   if (!['simulated', 'simulated-3d', 'client-offline', 'unsupported'].includes(profile)) throw new Error(`unknown-profile:${profile}`);
   if (profile === 'unsupported') throw new Error('unsupported-profile');
   const providedBody = options.body ?? options.bridge;
@@ -281,7 +304,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const admission = new ExecutionAdmission(store, bridge, session.ownerId, () => inputsEnabled, controlOpen);
     const resolvedProvider = resolveProvider(options);
     const provider = resolvedProvider.provider;
-    const memory = new MemoryService(store, [], { now: () => clock.now() });
+    const memory = new MemoryService(store, [], { now: () => clock.now(), utcNow: () => new Date(Date.now()).toISOString() });
     // The runtime's internal stable scope. This is the single place a local/fixture runtime that
     // does not expose account identity derives a *stable* scope: it mirrors the public
     // `resolveStableScope` rule exactly when the identity is complete, and falls back to a
@@ -303,8 +326,17 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const nav: RuntimeNavPort = options.nav ?? { navigate };
     const motor = options.motor;
     const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav, ...(motor ? { motor } : {}) });
-    const loop = new AgentLoop(provider, router, 8, { canonical: resolvedProvider.canonical, providerName: resolvedProvider.providerName });
-    const providerMetadata = resolvedProvider.metadata;
+    const loop = new AgentLoop(provider, router, 8, {
+      canonical: resolvedProvider.canonical,
+      providerName: resolvedProvider.providerName,
+      providers: resolvedProvider.registry,
+      modelContext: createModelContextProvider(bridge, store, memory, () => memoryScopeOf(bridge.context), router),
+    });
+    const currentProvider = () => loop.providerSession?.modelProvider ?? provider;
+    const providerMetadata = () => {
+      const selected = loop.providerSession?.provider;
+      return (selected ? resolvedProvider.metadataByName?.[selected] : undefined) ?? resolvedProvider.metadata;
+    };
     const control = new ControlService(undefined, providerMetadata);
     const goalManager = new GoalManager(store, session.events, () => bridge.context);
     // The scheduler's wake hook really advances one decision turn through the same AgentLoop.
@@ -312,9 +344,9 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       if (control.pausedValue || control.stoppingValue) return;
       // Use the actual active goal (and its revision) so user goals can progress; without one
       // there is nothing to drive and the wake is a no-op.
-      const active = store.listGoals().find(goal => goal.status === 'active');
+      const active = store.listGoalsScoped(runtimeScopeKey(), 'active')[0];
       if (!active) return;
-      await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, undefined, { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId });
+      await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, control.abortSignal, { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId });
     }, 25);
     const sessionSupervisor = new SessionSupervisor(session.events);
     // Wire the scheduler to the event stream so goal/execution/effect/session events coalesce
@@ -331,11 +363,11 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       try { executor.cancelAll(`bridge:${event.type}`); } catch { /* cancellation is best effort */ }
       try { lifecycle.humanControl(`bridge:${event.type}`); } catch { /* lifecycle may already be closed */ }
     });
-    const dependencies: RuntimeDependencies = { gameBundle, clock, store, events: session.events, provider, body: bridge, nav, motor, ...(bodyAdapter ? { bodyAdapter } : {}) };
+    const dependencies: RuntimeDependencies = { gameBundle, clock, store, events: session.events, get provider() { return currentProvider(); }, body: bridge, nav, motor, ...(bodyAdapter ? { bodyAdapter } : {}) };
     let shutdownPromise: Promise<ShutdownReport> | undefined;
     const startBridgeService = bridgeService ? async () => { await bridgeService.start(); } : undefined;
     const assembly = {
-      runtimeProfile: profile, gameBundle, bridge, store, session, router, provider, providerMetadata, loop, clock, control, goalManager, scheduler, sessionSupervisor,
+      runtimeProfile: profile, gameBundle, bridge, store, session, router, get provider() { return currentProvider(); }, get providerMetadata() { return providerMetadata(); }, loop, clock, control, goalManager, scheduler, sessionSupervisor,
       memory, get memoryScope() { return memoryScopeOf(bridge.context); }, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
@@ -353,7 +385,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         scheduler.close();
         attempt('execution-cancel-failed', () => executor.cancelAll('runtime-close'));
         attempt('lifecycle-cancel-failed', () => lifecycle.humanControl('runtime-close'));
-        attempt('provider-cancel-failed', () => provider.cancel());
+        attempt('provider-cancel-failed', () => loop.stop());
         const shutdown = (bridge as { shutdown?: () => Promise<void> }).shutdown;
         const finalize = (): ShutdownReport => {
           try {
@@ -364,7 +396,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         };
         // Fixture-only runtimes have no asynchronous body resources; keep their cleanup
         // synchronous for older callers while returning the same awaitable contract.
-        if (!bridgeService && !shutdown && executor.idle && !uncertain.length) {
+        if (!bridgeService && !shutdown && executor.idle && loop.idle && !uncertain.length) {
           void sessionSupervisor.stop();
           resolveShutdown(finalize());
           return shutdownPromise;
@@ -375,6 +407,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
           };
           const work = Promise.all([
             cleanup('execution-settlement-failed', () => executor.whenIdle()),
+            cleanup('agent-loop-settlement-failed', () => loop.whenIdle()),
             cleanup('session-stop-failed', () => sessionSupervisor.stop()),
             cleanup('bridge-stop-failed', () => bridgeService?.stop('runtime-close')),
             cleanup('body-shutdown-failed', () => shutdown?.call(bridge)),

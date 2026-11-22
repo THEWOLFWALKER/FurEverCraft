@@ -115,3 +115,38 @@ describe('version adapter registry', () => {
   });
 
 });
+
+describe('compatibility boundary', () => {
+  it('converts the installed v1 candidate metadata without granting runtime capability', async () => {
+    const { readFileSync } = await import('node:fs');
+    const { convertLegacyManifest } = await import('../../src/compat/legacy-manifest.js');
+    const v1 = JSON.parse(readFileSync(new URL('../../configs/adapters/target-26.3.candidate.json', import.meta.url), 'utf8'));
+    const v2 = convertLegacyManifest(v1);
+    const registry = new AdapterRegistry();
+    const bundle = registry.register(v2);
+    expect(bundle.manifest.game).toEqual({ edition: 'java', release: '26.3', protocol: 777, dataVersion: 5023 });
+    expect(bundle.assess(['protocol.decode', 'control.motion'], { allowSynthetic: true }).available).toBe(false);
+    expect(() => registry.resolve(v2.id, { release: '26.3', protocol: 777, dataVersion: 5021 })).toThrow('bundle-game-version-mismatch');
+  });
+});
+
+it('can inspect a pinned lifecycle subset offline without authorizing live observation or motion', async () => {
+  const { registerTargetLifecycleCandidate } = await import('../../src/compat/target-lifecycle.js');
+  const bundle = registerTargetLifecycleCandidate(new AdapterRegistry());
+  const frame = {
+    gameRelease: '26.3', protocol: 777, dataVersion: 5023,
+    direction: 'server-to-client' as const, phase: 'LOGIN',
+    sessionId: 'fixture', connectionEpoch: '1', registryEpoch: 'unresolved',
+    payload: Uint8Array.from([0x03, 0x80, 0x02]),
+  };
+  const offline = { allowPartialObservation: true, allowSynthetic: true };
+  expect(bundle.decode(frame)).toMatchObject({ status: 'unsupported' });
+  expect(bundle.decode(frame, offline)).toMatchObject({
+    status: 'decoded', consumedBytes: 3,
+    events: [{ kind: 'lifecycle.set-compression', payload: { threshold: 256 }, source: 'synthetic' }],
+  });
+  expect(bundle.decode({ ...frame, payload: Uint8Array.from([3, 0, 0]) }, offline))
+    .toMatchObject({ status: 'invalid', reason: 'packet-not-fully-consumed' });
+  expect(bundle.decode({ ...frame, phase: 'PLAY' }, offline)).toMatchObject({ status: 'unsupported' });
+  expect(bundle.assess(['control.motion'], offline).available).toBe(false);
+});

@@ -147,6 +147,16 @@ confirmed需新证据支持动作归因，targetSatisfied单独true不够。part
 
 取消填补尚未执行调用为not-executed；已发未明为ambiguous；不能伪造成功历史。按完整user/assistant/tool单元裁剪，默认最多200条且序列化UTF-8总预算256KiB（图片按引用/元信息记账，另有限额），新单元超过预算则拒绝/要求有界结果，不拆工具对。长期摘要带来源、不包含隐藏思维链，原trace有界保存。
 
+### 当前实现与后续边界
+
+- 每次请求由 Runtime 重新生成有界上下文。包含同范围目标及修订、可用技能、观测来源/版本/缺口和少量历史地点引用。过期观测不注入坐标，历史引用不授权动作。注入只用于本次请求，不写入规范历史。
+- 身份发生变化时清空旧身体会话，迟到模型响应在进入工具前拒绝。活动目标和修订由运行时核对。OpenAI/Anthropic 切换沿用同一规范历史和各自序列化协议。
+- Compact 保留活跃用户请求、系统规则、最新完整工具组并先移除旧组。模型会看到省略计数并通过工具重查必要事实。256 KiB 是包含声明与上下文的 JSON 预算，不是模型 token 窗口。当前 compact 没有语义摘要，长期目标及事实由持久服务提供。
+- 自动重试限于交付模型响应前的瞬时 HTTP 故障，默认最多两次额外尝试；工具派发仍按动作身份和持久回执决定。请求期限覆盖排队、传输和退避。不同 Runner 可共享滚动预算，单个 Runner 取消不会终止同域其他 Runner 的请求。
+- 兼容注册同时检查 release、protocol 和 dataVersion。显式允许部分观察只解锁已实现的协议子集，完整能力检查仍会拒绝 partial。v1 元数据可转为 v2 候选档案，转换本身不授权任何能力。
+
+API 选择和 26.3 固定样本见 [调研记录](../research/agent-runtime-context-compat-2026-11-22.md)。
+
 Control API沿用/api/v1，新增字段可加；更改语义必须改DTO contract版本。requestId key包含当前session/scope/clientId，inflight先比payloadHash；持久receipt保存完整ok/code/result和safe error，重放同义。SSE有效cursor按序replay；gap发送reset快照，其cursor=head，之后仅>head。快照与head在同一读事务建立，订阅捕获窗口有界，慢消费者超预算断开显式gap。默认最多8 SSE，总pending 1MiB/连接，SQL分页默认20最多100，trace导出SQL限额默认1000最多10000。
 
 ## 7. 数据库迁移与旧记录

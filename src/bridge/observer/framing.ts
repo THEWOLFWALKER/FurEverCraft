@@ -22,6 +22,7 @@ export type ObserverCompressionState = 'disabled' | 'enabled' | 'unknown';
 export type ControlEvent =
   | { type: 'compression'; enabled: true; threshold: number }
   | { type: 'compression'; enabled: false }
+  | { type: 'compression'; enabled: 'unknown'; reason?: string }
   | { type: 'phase'; phase: ObserverPhase }
   | { type: 'control-unknown'; reason?: string };
 
@@ -71,6 +72,7 @@ export type DecodedFrame = {
   body: Buffer;
   phase: ObserverPhase;
   compression: ObserverCompressionState;
+  compressionAssumed?: 'uncompressed';
 };
 
 export type FrameDecodeResult = {
@@ -113,9 +115,11 @@ export class DirectionalFrameDecoder {
   private byteOffsetValue = 0n;
   private frameSequenceValue = 0n;
   private phaseValue: ObserverPhase | 'unknown' = 'unknown';
-  private compressionValue: ObserverCompressionState = 'disabled';
+  private compressionValue: ObserverCompressionState = 'unknown';
+  private compressionAssumedValue: 'uncompressed' | undefined = 'uncompressed';
   private thresholdValue: number | null = null;
   private stoppedReason?: string;
+  private compressionFailure = false;
   private readonly budget: FrameBudget;
   private readonly now: () => number;
 
@@ -134,6 +138,7 @@ export class DirectionalFrameDecoder {
 
   get phase(): ObserverPhase { return phaseState(this.phaseValue); }
   get compression(): ObserverCompressionState { return this.compressionValue; }
+  get compressionAssumed(): 'uncompressed' | undefined { return this.compressionAssumedValue; }
   get compressionThreshold(): number | null { return this.thresholdValue; }
   get byteOffset(): string { return this.byteOffsetValue.toString(); }
   get frameSequence(): string { return this.frameSequenceValue.toString(); }
@@ -150,6 +155,14 @@ export class DirectionalFrameDecoder {
     if (this.stopped) return;
     if (event.type === 'control-unknown') { this.markUnknown(event.reason ?? 'control-unknown'); return; }
     if (event.type === 'phase') { this.phaseValue = event.phase; return; }
+    this.compressionAssumedValue = undefined;
+    if (event.enabled === 'unknown') {
+      this.compressionValue = 'unknown';
+      this.thresholdValue = null;
+      this.compressionFailure = true;
+      this.markUnknown(event.reason ?? 'compression-unknown');
+      return;
+    }
     if (event.enabled) {
       if (!Number.isInteger(event.threshold) || event.threshold < 0 || event.threshold > this.budget.maxDecompressedBytes) {
         this.markUnknown('compression-control-invalid');
@@ -172,6 +185,10 @@ export class DirectionalFrameDecoder {
   markUnknown(reason: string): void {
     if (this.stopped) return;
     this.stoppedReason = reason;
+    this.phaseValue = 'unknown';
+    this.compressionValue = 'unknown';
+    this.compressionAssumedValue = undefined;
+    this.thresholdValue = null;
     this.buffer = Buffer.alloc(0);
   }
 
@@ -181,13 +198,19 @@ export class DirectionalFrameDecoder {
     this.consumedOffset = 0n;
     this.frameSequenceValue = 0n;
     this.phaseValue = 'unknown';
-    this.compressionValue = 'disabled';
+    this.compressionValue = 'unknown';
+    this.compressionAssumedValue = 'uncompressed';
     this.thresholdValue = null;
     this.stoppedReason = undefined;
+    this.compressionFailure = false;
   }
 
   attach(chunk: Uint8Array): FrameDecodeResult {
-    if (this.stopped) return { frames: [], stopped: true };
+    if (this.stopped) {
+      return this.compressionFailure
+        ? this.failure('compression-unknown', [])
+        : { frames: [], stopped: true };
+    }
     const incoming = Buffer.from(chunk);
     this.byteOffsetValue += BigInt(incoming.length);
     const combined = this.buffer.length === 0 ? incoming : Buffer.concat([this.buffer, incoming]);
@@ -215,13 +238,13 @@ export class DirectionalFrameDecoder {
         this.markUnknown('length-mismatch');
         return this.failure('length-mismatch', frames);
       }
-      if (this.compressionValue === 'unknown') {
+      if (this.compressionValue === 'unknown' && !this.compressionAssumedValue) {
         this.markUnknown('compression-unknown');
         return this.failure('compression-unknown', frames);
       }
       const total = outer.size + packetLength;
 
-      if (this.compressionValue === 'disabled') {
+      if (this.compressionValue !== 'enabled') {
         if (packetLength > this.budget.maxDecompressedBytes) {
           this.markUnknown('decompressed-too-large');
           return this.failure('decompressed-too-large', frames);
@@ -357,6 +380,7 @@ export class DirectionalFrameDecoder {
     const frame: DecodedFrame = {
       direction: this.direction, frameSequence: sequence, offsetStart, offsetEnd, frameBytes, payloadBytes,
       compressed, body, phase: this.phase, compression: this.compression,
+      ...(this.compressionAssumed === undefined ? {} : { compressionAssumed: this.compressionAssumed }),
     };
     frames.push(frame);
     return frame;

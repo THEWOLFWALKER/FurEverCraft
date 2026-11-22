@@ -26,7 +26,8 @@ const budgets = (overrides: Partial<FrameBudget> = {}): Partial<FrameBudget> => 
 const plainFrame = (body: Buffer) => Buffer.concat([encodeBoundedVarInt(body.length), body]);
 const compressedFrame = (body: Buffer) => {
   const data = deflateSync(body);
-  return Buffer.concat([encodeBoundedVarInt(body.length), encodeBoundedVarInt(data.length), data]);
+  const inner = Buffer.concat([encodeBoundedVarInt(body.length), data]);
+  return Buffer.concat([encodeBoundedVarInt(inner.length), inner]);
 };
 
 /**
@@ -250,7 +251,7 @@ describe('Round 3 — bounded observer assumption is observable in state', () =>
     observer.control('server-to-client', { type: 'compression', enabled: true, threshold: 0 });
     expect(observer.state().upstream).toMatchObject({ compression: 'enabled' });
     expect(observer.state().upstream).not.toHaveProperty('assumedCompression');
-    observer.control('server-to-client', { type: 'compression', enabled: 'unknown', reason: 'synthetic-unrecognised-transition' });
+    observer.control('server-to-client', { type: 'compression', enabled: 'unknown' });
     expect(observer.state().upstream).toMatchObject({ compression: 'unknown' });
     expect(observer.state().upstream).not.toHaveProperty('assumedCompression');
   });
