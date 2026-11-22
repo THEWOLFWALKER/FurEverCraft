@@ -71,32 +71,31 @@ describe('bounded observer', () => {
     expect(events.filter(e => e.kind === 'observation')).toHaveLength(1);
   });
 
-  it('starts with an unknown phase and independent disabled compression per direction', () => {
+  it('reports independent compression assumptions until each direction has evidence', () => {
     const observer = createBoundedObserver();
     const state = observer.state();
     for (const direction of ['upstream', 'downstream'] as const) {
-      expect(state[direction]).toMatchObject({ phase: 'UNKNOWN', compression: 'disabled', payloadKind: 'frame-metadata', availability: 'degraded' });
+      expect(state[direction]).toMatchObject({ phase: 'UNKNOWN', compression: 'unknown', assumedCompression: 'uncompressed', payloadKind: 'frame-metadata', availability: 'degraded' });
     }
     // A compression event on one direction must not change the other.
     observer.setCompression('server-to-client', true, 64);
     expect(observer.state().upstream).toMatchObject({ compression: 'enabled' });
-    expect(observer.state().downstream).toMatchObject({ compression: 'disabled' });
+    expect(observer.state().downstream).toMatchObject({ compression: 'unknown', assumedCompression: 'uncompressed' });
     // Framing loss is the only known unknown; it is not silently rewritten as a phase.
     observer.markUnknown('framing-loss', 'client-to-server');
     expect(observer.state().downstream).toMatchObject({ phase: 'UNKNOWN', availability: 'unknown' });
   });
 
-  it('reset clears only the selected direction and no longer reports global unknown', async () => {
+  it('reset re-anchors only the selected direction and leaves its peer parked', async () => {
     const observer = createBoundedObserver({ maxQueuedFrames: 1, taskTimeoutMs: 50 });
     observer.subscribe(async () => { await new Promise(r => setTimeout(r, 20)); });
     observer.attach('client-to-server', Buffer.from([1, 1, 1, 2]));
     await new Promise(r => setTimeout(r, 60));
     expect(observer.health).toBe('unknown');
     observer.reset('client-to-server');
-    // The untouched direction has never had a phase anchor, so the observer stays degraded
-    // rather than claiming health it cannot prove.
-    expect(observer.health).toBe('degraded');
+    expect(observer.health).toBe('unknown');
     expect(observer.state().downstream).toMatchObject({ availability: 'degraded' });
+    expect(observer.state().upstream).toMatchObject({ availability: 'unknown' });
   });
 
   it('publishes frame metadata only and never claims a decoded packet ID or fields', async () => {
@@ -119,6 +118,7 @@ describe('bounded observer', () => {
     const observed: any[] = [];
     observer.subscribe(e => { if (e.kind === 'observation') observed.push(e); });
     observer.setCompression('server-to-client', true, 0);
+    observer.setCompression('client-to-server', false);
     const body = Buffer.from([0x01, 0x02, 0x03, 0x04, 0x05]);
     observer.attach('server-to-client', compressedFrame(body));
     observer.attach('client-to-server', Buffer.from([2, 0xaa, 0xbb]));

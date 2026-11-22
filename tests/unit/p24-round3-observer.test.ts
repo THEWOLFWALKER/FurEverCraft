@@ -159,29 +159,25 @@ describe('Round 3 — bounded observer host accounting and availability', () => 
   it('bounds relay-to-worker unacknowledged chunks and reports a gap/failure on excess', async () => {
     const worker = new FakeWorker();
     const events: ObserverEvent[] = [];
-    const failures: string[] = [];
     const host = new ObserverWorkerHost({
       createWorker: () => worker,
       onEvent: event => events.push(event),
-      onFailure: reason => failures.push(reason),
-      maxUnackedBytes: 4,
-      maxUnackedFrames: 2,
+      limits: { maxInFlightBytes: 4, maxInFlightMessages: 2 },
     });
     host.start();
-    expect(host.attach('client-to-server', new Uint8Array([1]))).toBe(true);
-    expect(host.attach('client-to-server', new Uint8Array([2, 3]))).toBe(true);
-    // Third unacked chunk exceeds both the frame and byte budget.
-    expect(host.attach('client-to-server', new Uint8Array([4, 5]))).toBe(false);
+    const epoch = 'tcp-first';
+    expect(host.attach('client-to-server', new Uint8Array([1]), epoch)).toBe(true);
+    expect(host.attach('client-to-server', new Uint8Array([2, 3]), epoch)).toBe(true);
+    expect(host.attach('client-to-server', new Uint8Array([4, 5]), epoch)).toBe(false);
     expect(worker.chunks()).toHaveLength(2);
-    expect(events.at(-1)).toMatchObject({ kind: 'observer_gap', gap: { scope: 'global', reason: 'observer-attach-backpressure', direction: 'client-to-server' } });
-    expect(failures).toContain('observer-attach-backpressure');
-    expect(host.state().directions['client-to-server']).toMatchObject({ availability: 'unknown', stoppedReason: 'observer-attach-backpressure' });
+    expect(events.at(-1)).toMatchObject({ kind: 'observer_gap', sessionEpoch: epoch, gap: { scope: 'global', reason: 'observer-credit-exhausted' } });
     expect(host.state().availability).toBe('unknown');
-    // The stopped direction stays stopped even after acks free the budget.
-    worker.emit('message', { type: 'ack', direction: 'client-to-server', bytes: 3, frames: 2 });
-    expect(host.attach('client-to-server', new Uint8Array([6]))).toBe(false);
-    host.reset('client-to-server');
-    expect(host.attach('client-to-server', new Uint8Array([6]))).toBe(true);
+    for (const { chunkId } of worker.chunks() as Array<{ chunkId: string }>) {
+      worker.emit('message', { type: 'ack', chunkId });
+    }
+    // Returning credit does not restore a known byte boundary for the dropped TCP session.
+    expect(host.attach('client-to-server', new Uint8Array([6]), epoch)).toBe(false);
+    expect(host.attach('client-to-server', new Uint8Array([6]), 'tcp-reconnected')).toBe(true);
     await host.stop();
   });
 
