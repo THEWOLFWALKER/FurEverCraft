@@ -83,7 +83,7 @@ it('keeps aggregate worker credit charged after a TCP session closes until its c
   const host = new ObserverWorkerHost({
     createWorker: () => worker,
     onEvent: event => events.push(event),
-    limits: { maxInFlightBytes: 2, maxInFlightMessages: 1 },
+    limits: { maxTotalInFlightBytes: 2, maxTotalInFlightMessages: 1 },
   });
   host.start();
   try {

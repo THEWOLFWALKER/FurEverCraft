@@ -40,6 +40,8 @@ export type ObserverHostState = {
 export type ObserverHostLimits = {
   maxInFlightBytes: number;
   maxInFlightMessages: number;
+  maxTotalInFlightBytes: number;
+  maxTotalInFlightMessages: number;
   maxChunkBytes: number;
   maxSessions: number;
   readyTimeoutMs: number;
@@ -58,6 +60,8 @@ const DEFAULT_SESSION_KEY = 'default';
 const defaultHostLimits: ObserverHostLimits = {
   maxInFlightBytes: 8 * 1024 * 1024,
   maxInFlightMessages: 64,
+  maxTotalInFlightBytes: 16 * 1024 * 1024,
+  maxTotalInFlightMessages: 256,
   maxChunkBytes: 256 * 1024,
   maxSessions: 16,
   readyTimeoutMs: 2_000,
@@ -119,9 +123,11 @@ function defaultWorker(): WorkerLike {
 
 type SessionCredit = {
   key: string;
+  inFlightBytes: number;
+  inFlightMessages: number;
   directions: Record<ObserverDirection, ObserverDirectionState>;
 };
-type OutstandingChunk = { bytes: number };
+type OutstandingChunk = { session: SessionCredit; bytes: number };
 type ReadyWaiter = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 
 /**
@@ -239,18 +245,19 @@ export class ObserverWorkerHost {
     const worker = this.worker;
     if (!worker || this.stopped || this.lost) return false;
     const key = sessionEpoch ?? DEFAULT_SESSION_KEY;
-    if (!this.ensureSession(key)) return false;
+    const session = this.ensureSession(key);
+    if (!session) return false;
     if (bytes.length === 0) return true;
     const total = bytes.length;
     for (let offset = 0; offset < total; offset += this.limits.maxChunkBytes) {
       const end = Math.min(total, offset + this.limits.maxChunkBytes);
       const piece = offset === 0 && end === total ? bytes : Uint8Array.prototype.slice.call(bytes, offset, end);
-      if (!this.canPost(piece.length)) {
+      if (!this.reserve(session, piece.length)) {
         this.stopSession(key, 'observer-credit-exhausted');
         return false;
       }
       const chunkId = `chunk_${++this.chunkSequence}`;
-      this.outstanding.set(chunkId, { bytes: piece.length });
+      this.outstanding.set(chunkId, { bytes: piece.length, session });
       this.outstandingBytes += piece.length;
       if (!this.ackDeadline) this.scheduleAckCheck();
       try {
@@ -340,14 +347,19 @@ export class ObserverWorkerHost {
       const oldest = this.sessions.keys().next().value as string;
       this.stopSession(oldest, 'observer-session-eviction');
     }
-    const session: SessionCredit = { key, directions: emptyDirections() };
+    const session: SessionCredit = { key, inFlightBytes: 0, inFlightMessages: 0, directions: emptyDirections() };
     this.sessions.set(key, session);
     return session;
   }
 
-  private canPost(bytes: number): boolean {
-    return this.outstandingBytes + bytes <= this.limits.maxInFlightBytes
-      && this.outstanding.size < this.limits.maxInFlightMessages;
+  private reserve(session: SessionCredit, bytes: number): boolean {
+    if (session.inFlightBytes + bytes > this.limits.maxInFlightBytes
+      || session.inFlightMessages >= this.limits.maxInFlightMessages
+      || this.outstandingBytes + bytes > this.limits.maxTotalInFlightBytes
+      || this.outstanding.size >= this.limits.maxTotalInFlightMessages) return false;
+    session.inFlightMessages++;
+    session.inFlightBytes += bytes;
+    return true;
   }
 
   private acknowledge(chunkId: unknown): void {
@@ -356,6 +368,8 @@ export class ObserverWorkerHost {
     if (!entry) return;
     this.outstanding.delete(chunkId);
     this.outstandingBytes -= entry.bytes;
+    entry.session.inFlightBytes -= entry.bytes;
+    entry.session.inFlightMessages--;
     this.scheduleAckCheck();
   }
 
