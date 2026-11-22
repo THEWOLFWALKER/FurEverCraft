@@ -62,6 +62,15 @@ npm run cli -- attach --url http://127.0.0.1:3000
 
 离线模式默认关闭网络。启动模型网络时，在 Serve 配置中显式设置 `allowModelNetwork: true`，再选择 `--provider openai` 或 `--provider anthropic`，并填写 `--model`。模型密钥通过 `MINECRAFT_AGENT_MODEL_API_KEY` 或 `--api-key-file` 提供。自动重试只覆盖模型请求，游戏写动作仍走执行回执与恢复。非交互式启动启用配对时，从环境变量或 `--pair-code-file` 提供本地配对码。
 
+## 管理离线知识
+
+在本地已有研究清单和样本时，可以先校验，再发布到运行时的 SQLite。校验检查目标版本、路径、原始字节哈希及导入覆盖；发布时需要数据库所有权。重复发布同一来源保留原发布内容，失败不会替换当前激活的 release。
+
+```bash
+npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json
+npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json --db /path/to/runtime.sqlite --publish
+```
+
 ## 当前进度与验证
 
 唯一当前状态文件是根 `PROGRESS.md`（含本批 v0.2 → v0.3 整合记录）。v0.2 交付报告与旧进度归档在 `docs/history/v0.2-root/`。接口、SDK 和固定协议来源见 [接口核验记录](docs/research/agent-runtime-context-compat-2026-11-22.md)。

@@ -1,5 +1,19 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-11-22 观察链复核、动作结算与离线知识入口
+
+- **done-offline** · Round 5 通过当前 relay 和 observer worker 合同验证。回环 TCP 字节透传、并发连接缓冲、重连偏移、全局和单连接额度、ACK 超时及恢复都有回归。断帧或丢失额度时停止解读受影响 TCP 会话。更换 worker 后只从新连接恢复观察，旧窗口没有重新锚定证据。
+- **done-offline** · Node IPC 只交付一次。应用发送队列由 native callback 驱动，丢失消息后发出 gap 并锁住控制准入。队列清空后仍要求接线方基于新完整观测确认当前丢失 revision，之后操作者可显式授权。静默 relay 的心跳超时会撤权。其退出未证实时拒绝启动新 relay，停机也保留不确定结果。
+- **done-offline** · 计划世代失效会取消在途 AgentLoop，晚到工具响应不能派发。运动执行重读当前控制世代、身体世代与目标 revision。三维技能的前置观察、查询和单次 dig 有截止时间；停止信号传递到支持取消的 adapter。
+- **done-offline** · 耐久写入由显式动作边界持久化，进度记录与派发分开。二维和三维 gather 按每次挖掘登记坐标和证据。未完成的后续挖掘不会改写先前已确认的记录。SQLite 屏障失败时不调用身体，派发后的不确定结算保留 ambiguous，执行终态在效果确认写入后才可成功。
+- **done-limited** · `knowledge:import` 支持本地校验及显式发布到现有 SQLite。使用 26.3/777/5023 核对目标，检测路径逃逸和清单/recheck 哈希冲突，同一来源重复发布保留不可变记录。已通过离线夹具验证校验、发布、复用、锁冲突和失败保留激活版本，真实的 18 份样本导入未执行。
+
+源码提交 `4b6b8e7` 在 Node 22.23.5 通过 `typecheck`、应用构建、网页类型检查与静态构建。全量离线回归 82 个测试文件通过、744 个用例通过、5 个 Windows 条件用例未运行。六个离线 demo 通过，simulated doctor 如实报告 degraded，本地 bridge 回环验证原始字节相等。
+
+本轮状态按 [S01–S09 交接表](docs/design/v0.3-implementation-handoff.md) 记录。Node IPC 返回值、回调和自然退场合同已核对 [Node 22.23.5 child_process 文档](https://github.com/nodejs/node/blob/v22.23.5/doc/api/child_process.md#subprocesssendmessage-sendhandle-options-callback) 与 [process 文档](https://github.com/nodejs/node/blob/v22.23.5/doc/api/process.md#processdisconnect)。
+
+v0.3 整体仍为 **not-done**。持久停机 interlock、真实身体接入及 production PLAY 投影仍有工程缺口。真实 26.3 字节和注册表、Windows 原生/CI、真实模型 API 和浏览器验收没有本轮运行证据。
+
 ## 2026-11-22 模型会话、协议核验与控制入口
 
 - **done-offline** · 模型上下文在每次请求前重读当前目标和 revision、当前身体世代、观察来源与新鲜度、可用技能和少量地点引用。同一身体身份下共享规范历史，切换身份清空历史，旧响应在执行工具前重新校验目标 revision 和身体世代。
