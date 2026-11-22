@@ -107,6 +107,21 @@ describe('S04 ActionGateway is the single effect write path', () => {
     expect(runtime.store.listEffects()).toMatchObject([{ status: 'prepared' }]);
   });
 
+  it('keeps execution out of success when settlement fails after an accepted world write', async () => {
+    const bridge = new FakeClientBridge();
+    const runtime = track(createRuntime({ bridge }));
+    const original = runtime.store.transitionEffect.bind(runtime.store);
+    vi.spyOn(runtime.store, 'transitionEffect').mockImplementation((id, status, evidence, options) => {
+      if (status === 'confirmed') throw new Error('fixture-disk-full-after-dispatch');
+      return original(id, status, evidence, options);
+    });
+    const result = await runtime.router.invoke({ id: 'settlement-failure', name: 'start_skill', arguments: JSON.stringify({ skill: 'place_one', x: 1, y: 0 }) });
+    expect(result.ok).toBe(false);
+    expect(bridge.cell(1, 0)).toBe('blocked');
+    expect(runtime.store.listExecutions().map(execution => execution.status)).not.toContain('succeeded');
+    expect(runtime.store.listEffects()).toMatchObject([{ status: 'ambiguous', evidence: { barrier: 'pre-dispatch' } }]);
+  });
+
   it('leaves a timed-out 3D dispatch ambiguous without executing another dig', async () => {
     const { clock, world, adapter } = make3D();
     world.setBlock({ x: 1, y: 0, z: 0 }, 'full_cube', 'coal_ore');

@@ -296,6 +296,8 @@ export async function gatherBody(body: BodyAdapter, clock: Clock, block: string,
   catch (error) { const failure = readFailure(error); return result(failure.status, failure.message); }
   const fresh = usable(beforeDig);
   if (!isReal3DObservation(beforeDig) || !fresh.ok) return result('failed', fresh.reason ?? 'legacy-observation-not-3d');
+  const standing = poseBlock(beforeDig.pose);
+  if (standing.x !== stand.x || standing.y !== stand.y || standing.z !== stand.z) return result('failed', 'standing-position-changed');
   const spot = target;
   const key = `${spot.x},${spot.y},${spot.z}`;
   const targetCell = beforeDig.cells.get(key);

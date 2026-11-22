@@ -106,7 +106,8 @@ describe('P18 skill lifecycle', () => {
     freeAlone.block(1, 0, 'stone');
     (freeAlone as any).digBlock = () => ({ accepted: true, commandId: 'cmd', block: 'stone' });
     (freeAlone as any).adjacentBlock = () => ({ x: 1, y: 0 });
-    expect(gatherBlocks(ctxFor(freeAlone), 'stone', 1)).toMatchObject({ outcome: 'failed', reason: 'gather-count-unmet' });
+    expect(gatherBlocks(ctxFor(freeAlone), 'stone', 1)).toMatchObject({ outcome: 'partial', reason: 'target-not-observed-free' });
+    expect(freeAlone.cell(1, 0)).toBe('blocked');
   });
 
   it('does not treat an entity disappearing as this player picking it up', () => {

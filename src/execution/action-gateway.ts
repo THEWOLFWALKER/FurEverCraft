@@ -13,7 +13,7 @@ import { EffectCoordinator, statusForOutcome, type EffectOutcome, type EffectWri
  * gateway is now the only place that calls `store.addEffect` / `transitionEffect`.
  *
  * Responsibilities:
- *  - prepare the durable barrier before a skill may reach a dispatch report;
+ *  - prepare the durable barrier before a skill calls the body input port;
  *  - support per-dig attribution for `gather_blocks(count>1)` by minting one
  *    effect per dig, keyed on `logical_action_id` / `action_ordinal`;
  *  - funnel every settlement through the EffectCoordinator so an unknown or
@@ -40,7 +40,7 @@ export type ActionGatewayOptions = {
 
 export class ActionGateway {
   private readonly coordinator: EffectCoordinator;
-  readonly effects = new Map<string, ManagedEffect>();
+  private readonly effects = new Map<string, ManagedEffect>();
 
   constructor(
     private readonly store: SQLiteStore,
@@ -126,6 +126,11 @@ export class ActionGateway {
   /** The managed effects for one logical action, ordered by ordinal. */
   effectsFor(logicalActionId: string): ManagedEffect[] {
     return [...this.effects.values()].filter(effect => effect.logicalActionId === logicalActionId).sort((left, right) => left.actionOrdinal - right.actionOrdinal);
+  }
+
+  /** Release the in-memory run index after the router finishes; durable records remain. */
+  forget(effects: readonly ManagedEffect[]): void {
+    for (const effect of effects) this.effects.delete(effect.effectId);
   }
 
   /** Current durable status of a managed effect. */

@@ -11,7 +11,7 @@ import { skillRequiresInput, type AdmissionDecision, type ExecutionAdmission } f
 import { ActionGateway, type ManagedEffect } from '../execution/action-gateway.js';
 import type { EffectOutcome } from '../execution/effect-coordinator.js';
 import { evaluatePreconditions } from '../skills/preconditions.js';
-import { skillImplementations } from '../skills/skills.js';
+import { skillImplementations, type BeginSkillEffect, type SkillResult } from '../skills/skills.js';
 import { findSkill, findSkills, skillManifests } from '../skills/registry.js';
 import type { EventHub } from '../diagnostics/events.js';
 import { redactError } from '../diagnostics/redaction.js';
@@ -497,7 +497,8 @@ export class ToolRouter {
       const unverified = preconditions.unknown.filter(name => name !== deferred);
       if (unverified.length) return { ok: false, outcome: 'failed', reason: `precondition:${unverified.join(',')}` };
       let digOrdinal = 0;
-      const beginEffect = (abortSignal: AbortSignal): import('../skills/skills.js').BeginSkillEffect => position => {
+      let settleSingle: ReturnType<BeginSkillEffect> | undefined;
+      const beginEffect = (abortSignal: AbortSignal): BeginSkillEffect => position => {
         const refusal = watch(abortSignal);
         if (refusal) throw new Error(refusal);
         const effect = perDig ? prepareEffectOnce(lease.owner, digOrdinal++, position) : effects[0]!;
@@ -506,13 +507,15 @@ export class ToolRouter {
         const written = gateway.markDispatched(effect.effectId, evidence, { expectedRevision: effect.revision });
         if (written.status !== 'applied') throw new Error(written.reason);
         const revision = written.effect.revision;
-        return (outcome, verification) => {
+        const settle: ReturnType<BeginSkillEffect> = (outcome, verification) => {
           const current = leaseContextEpoch(this.currentContext()) === admittedEpoch;
           const observedOutcome = current ? outcome : 'ambiguous';
           const settled = gateway.settleEffect(effect.effectId, observedOutcome, { ...evidence, ...verification, outcome: observedOutcome }, { expectedRevision: revision });
           if (settled.status !== 'applied') throw new Error(settled.reason);
           if (!current) throw new Error('action-context-changed');
         };
+        if (!perDig) settleSingle = settle;
+        return settle;
       };
       // Scoped place resolution is authoritative for return_to_place; the resolver checks
       // freshness, status and exact scope before any legacy bridge lookup would be considered.
@@ -528,11 +531,21 @@ export class ToolRouter {
         // Skills that wait on a timer need an event, not just a predicate, so pause/stop can
         // clear their timer immediately instead of leaving the execution pending until it fires.
         const abortSignal = lifeSignal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifeSignal]) : lifeSignal ?? signal;
-        const result = (implementation as (ctx: Parameters<typeof implementation>[0], arg: any) => unknown)(
+        const result = await (implementation as (ctx: Parameters<typeof implementation>[0], arg: any) => SkillResult | Promise<SkillResult>)(
           { bridge: this.bridge, lease, report, watch: () => watch(abortSignal), ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
           executeArgs,
         );
-        return result instanceof Promise ? await result : result;
+        if (settleSingle) {
+          const receipt = result.value as { commandId?: unknown } | undefined;
+          settleSingle(result.outcome, {
+            ...(typeof receipt?.commandId === 'string' ? { commandId: receipt.commandId } : {}),
+            ...(result.reason ? { reason: result.reason } : {}),
+          });
+        }
+        if (sideEffect && result.outcome === 'confirmed' && (!effects.length || effects.some(effect => effect.status !== 'confirmed'))) {
+          return { ok: false, outcome: 'ambiguous', reason: 'effect-not-confirmed' } satisfies SkillResult;
+        }
+        return result;
       };
       if (this.lifecycle) {
         // The lifecycle owns pause/cancel/human-control fencing for the run. The skill still
@@ -550,9 +563,7 @@ export class ToolRouter {
     // Settlement goes through the gateway and coordinator only; an unknown/ambiguous effect is
     // never reported as success and a prepared-but-never-dispatched effect stays distinguishable.
     if (sideEffect && effects.length > 0) {
-      const contextMatches = leaseContextEpoch(this.currentContext()) === admittedEpoch;
-      const outcome: EffectOutcome = perDig || !contextMatches ? 'ambiguous'
-        : execution.outcome === 'confirmed' ? 'confirmed' : execution.outcome === 'partial' ? 'partial' : 'ambiguous';
+      const outcome: EffectOutcome = 'ambiguous';
       for (const managed of effects) {
         const effect = this.store.getEffect(managed.effectId);
         if (!effect || !['prepared', 'may-have-dispatched', 'verifying'].includes(effect.status)) continue;
@@ -570,7 +581,7 @@ export class ToolRouter {
     // effect must itself be confirmed. Partial, ambiguous, failed and canceled outcomes are
     // reported as failures; a partial effect may still have changed the world and must not look
     // complete.
-    for (const effect of effects) gateway.effects.delete(effect.effectId);
+    gateway.forget(effects);
     if (execution.status !== 'succeeded' || execution.outcome !== 'confirmed') {
       return { ok: false, result: execution, error: execution.reason ?? execution.outcome ?? execution.status };
     }
