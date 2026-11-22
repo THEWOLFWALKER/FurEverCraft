@@ -144,7 +144,7 @@ export interface BodyPort {
  * consumers can be type-checked without a write capability.
  */
 export interface BodyWritePort extends InputSink {
-  digBlock?(pos: BlockPos, block: string): Promise<GatherResult>;
+  digBlock?(pos: BlockPos, block: string, options?: ObserveOptions): Promise<GatherResult>;
   collectNearby?(): Promise<{ accepted: boolean; collected: number; items: string[] }>;
 }
 

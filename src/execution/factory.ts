@@ -325,7 +325,10 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const lifecycle = new SkillLifecycle(undefined, { now: () => clock.now() });
     const nav: RuntimeNavPort = options.nav ?? { navigate };
     const motor = options.motor;
-    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav, ...(motor ? { motor } : {}) });
+    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav,
+      ...(motor ? { motor } : {}),
+      ...(options.bridgeService ? { controlGeneration: () => options.bridgeService!.service.status().control.generation } : {}),
+    });
     const loop = new AgentLoop(provider, router, 8, {
       canonical: resolvedProvider.canonical,
       providerName: resolvedProvider.providerName,

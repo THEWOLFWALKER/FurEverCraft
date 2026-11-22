@@ -1,9 +1,10 @@
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
-import { nextId, type Clock } from '../contracts/index.js';
-import type { BodyAdapter, WorldObservation } from '../motor/contracts.js';
+import { nextId, SystemClock, type Clock } from '../contracts/index.js';
+import type { BodyAdapter, ObserveOptions, WorldObservation } from '../motor/contracts.js';
 import { getAttachedBodyAdapter, isReal3DObservation, resolveTarget3D } from '../motor/contracts.js';
 import type { BlockPos } from '../motor/types.js';
 import { MotionController, type ControlBudget, type MotorFactory, type NavigationResult as BodyControllerResult, type TargetRevision } from '../motor/controller.js';
+import type { BeginSkillEffect } from './skills.js';
 import { observationUsable, poseBlock, poseDistance, worldFromObservation } from '../motor/route.js';
 
 export type NavigationResult = { executionId: string; status: 'succeeded' | 'failed'; path: string[]; reason?: string };
@@ -66,15 +67,60 @@ export type BodyNavigationOptions = {
   onProgress?: (stage: 'plan' | 'execute' | 'verify', completed: number, total: number, message: string) => void;
 };
 
+class BodyOperationInterrupted extends Error {
+  constructor(readonly status: 'canceled' | 'failed', message: string) { super(message); }
+}
+
+/** Bound adapter calls even if the implementation ignores the supplied signal. */
+async function bodyOperation<T>(
+  clock: Clock, signal: AbortSignal | undefined, name: string,
+  operation: (options: ObserveOptions) => Promise<T>, timeoutMs = 1_000,
+): Promise<T> {
+  const controller = new AbortController();
+  const deadline = clock.now() + timeoutMs;
+  let timer: string | undefined;
+  let wallTimer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: () => void = () => undefined;
+  const interrupted = new Promise<never>((_, reject) => {
+    const finish = (error: BodyOperationInterrupted) => {
+      reject(error);
+      controller.abort(error);
+    };
+    cancel = () => finish(new BodyOperationInterrupted('canceled', 'canceled'));
+    const timeout = () => finish(new BodyOperationInterrupted('failed', `${name}-timeout`));
+    if (signal?.aborted) { cancel(); return; }
+    signal?.addEventListener('abort', cancel, { once: true });
+    timer = clock.schedule(deadline, timeout);
+    wallTimer = setTimeout(timeout, timeoutMs);
+  });
+  try {
+    const result = await Promise.race([interrupted, Promise.resolve().then(() => {
+      if (controller.signal.aborted) throw controller.signal.reason;
+      return operation({ signal: controller.signal, deadline });
+    })]);
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return result;
+  } finally {
+    if (timer !== undefined) clock.cancel(timer);
+    if (wallTimer !== undefined) clearTimeout(wallTimer);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+function readFailure(error: unknown): BodyOperationInterrupted {
+  return error instanceof BodyOperationInterrupted ? error : new BodyOperationInterrupted('failed', 'body-observation-unavailable');
+}
+
 export type ResolvedNavigationTarget = { target: BlockPos; mapping: 'explicit-xyz' | 'planar-xz-current-y' | 'legacy-2d-xz'; derived: boolean; observation: WorldObservation };
 
 /** Resolve a caller target against one observation, recording how any planar legacy input was mapped. */
 export async function resolveNavigationTarget(
   body: BodyAdapter,
   target: { x: number; y: number; z?: number },
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; clock?: Clock; timeoutMs?: number } = {},
 ): Promise<ResolvedNavigationTarget> {
-  const observation = await body.observe({ ...(options.signal ? { signal: options.signal } : {}) });
+  const clock = options.clock ?? body.clock ?? new SystemClock();
+  const observation = await bodyOperation(clock, options.signal, 'observation', read => body.observe(read), options.timeoutMs);
   const resolved = resolveTarget3D(observation, target);
   return { ...resolved, observation };
 }
@@ -117,8 +163,10 @@ export async function navigateToBody(
   clock: Clock,
   target: { x: number; y: number; z?: number },
   options: BodyNavigationOptions,
-): Promise<BodyControllerResult & { executionId: string; path: string[]; targetMapping: ResolvedNavigationTarget['mapping']; derivedTarget: boolean; target: BlockPos }> {
-  const resolved = await resolveNavigationTarget(body, target, { ...(options.signal ? { signal: options.signal } : {}) });
+): Promise<BodyControllerResult & { executionId: string; path: string[]; targetMapping?: ResolvedNavigationTarget['mapping']; derivedTarget?: boolean; target: BlockPos | null }> {
+  let resolved;
+  try { resolved = await resolveNavigationTarget(body, target, { clock, signal: options.signal, timeoutMs: options.budget?.observeTimeoutMs }); }
+  catch (error) { const failure = readFailure(error); return failedNavigation(failure.message, failure.status); }
   const result = await navigateBody(body, clock, resolved.target, options);
   return { ...result, targetMapping: resolved.mapping, derivedTarget: resolved.derived, target: resolved.target };
 }
@@ -133,7 +181,10 @@ export async function returnToPlaceBody(
   if (!body.findPlace) {
     return { ...failedNavigation('place-navigation-capability-unavailable'), placeId };
   }
-  const place = await body.findPlace(placeId);
+  const findPlace = body.findPlace.bind(body);
+  let place;
+  try { place = await bodyOperation(clock, options.signal, 'place-lookup', () => findPlace(placeId)); }
+  catch (error) { const failure = readFailure(error); return { ...failedNavigation(failure.message, failure.status), placeId }; }
   if (!place) return { ...failedNavigation(`unknown-place:${placeId}`), placeId };
   const result = await navigateBody(body, clock, place, options);
   return { ...result, placeId };
@@ -168,7 +219,9 @@ export async function exploreBody(
   radius: number,
   options: BodyNavigationOptions,
 ): Promise<BodyControllerResult & { executionId: string; path: string[]; exploreTarget?: BlockPos }> {
-  const observation = await body.observe({ ...(options.signal ? { signal: options.signal } : {}) });
+  let observation;
+  try { observation = await bodyOperation(clock, options.signal, 'observation', read => body.observe(read), options.budget?.observeTimeoutMs); }
+  catch (error) { const failure = readFailure(error); return failedNavigation(failure.message, failure.status); }
   const usable = observationUsable(observation, { maxAgeMs: 500, now: clock.now(), context: body.context });
   if (!isReal3DObservation(observation) || !usable.ok) {
     return { ...failedNavigation(usable.reason ?? 'legacy-observation-not-3d') };
@@ -183,7 +236,7 @@ export async function exploreBody(
 
 export type GatherBodyResult = {
   executionId: string;
-  status: 'confirmed' | 'partial' | 'failed' | 'canceled';
+  status: 'confirmed' | 'partial' | 'ambiguous' | 'failed' | 'canceled';
   reason?: string;
   target?: BlockPos;
   navigation?: { executionId: string; status: string; path: string[]; reason?: string };
@@ -194,7 +247,8 @@ export type GatherBodyResult = {
 
 export type GatherBodyOptions = BodyNavigationOptions & {
   /** Called after navigation and immediately before the durable-effect dispatch boundary. */
-  onBeforeDig?: () => void;
+  onBeforeDig?: (target: BlockPos) => void;
+  beginEffect?: BeginSkillEffect;
 };
 
 /**
@@ -205,59 +259,94 @@ export type GatherBodyOptions = BodyNavigationOptions & {
  */
 export async function gatherBody(body: BodyAdapter, clock: Clock, block: string, options: GatherBodyOptions): Promise<GatherBodyResult> {
   const executionId = nextId('exec');
-  if (!body.findBlock || !body.digBlock) return { executionId, status: 'failed', reason: 'gather-capability-unavailable', collected: 0, items: [], observedFree: false };
-  const target = await body.findBlock(block);
-  if (!target) return { executionId, status: 'failed', reason: `no-observed-block:${block}`, collected: 0, items: [], observedFree: false };
-  const observation = await body.observe({ ...(options.signal ? { signal: options.signal } : {}) });
-  const initialUsable = observationUsable(observation, { maxAgeMs: 500, now: clock.now(), context: body.context });
-  if (!isReal3DObservation(observation) || !initialUsable.ok) {
-    return { executionId, status: 'failed', reason: initialUsable.reason ?? 'legacy-observation-not-3d', target, collected: 0, items: [], observedFree: false };
+  let target: BlockPos | undefined;
+  let navigation: GatherBodyResult['navigation'];
+  const result = (
+    status: GatherBodyResult['status'], reason?: string,
+    collected = 0, items: string[] = [], observedFree = false,
+  ): GatherBodyResult => ({ executionId, status, reason, target, navigation, collected, items, observedFree });
+  const look = () => bodyOperation(clock, options.signal, 'observation', read => body.observe(read), options.budget?.observeTimeoutMs);
+  if (!body.findBlock || !body.digBlock) return result('failed', 'gather-capability-unavailable');
+  const findBlock = body.findBlock.bind(body);
+  const digBlock = body.digBlock.bind(body);
+  const context = { ...body.context };
+  const usable = (observation: WorldObservation) => observationUsable(observation, { maxAgeMs: 500, now: clock.now(), context });
+  let observation: WorldObservation;
+  try {
+    target = await bodyOperation(clock, options.signal, 'block-lookup', () => findBlock(block));
+    if (!target) return result('failed', `no-observed-block:${block}`);
+    observation = await look();
+  } catch (error) {
+    const failure = readFailure(error);
+    return result(failure.status, failure.message);
   }
+  const initial = usable(observation);
+  if (!isReal3DObservation(observation) || !initial.ok) return result('failed', initial.reason ?? 'legacy-observation-not-3d');
+
   const stand = standingPosition(observation, target);
-  if (!stand) return { executionId, status: 'failed', reason: 'no-supported-standing-cell', target, collected: 0, items: [], observedFree: false };
+  if (!stand) return result('failed', 'no-supported-standing-cell');
   const current = poseBlock(observation.pose);
-  let navigation;
   if (stand.x !== current.x || stand.y !== current.y || stand.z !== current.z) {
-    navigation = await navigateBody(body, clock, stand, options);
-    if (navigation.status !== 'confirmed') {
-      return { executionId, status: navigation.status === 'canceled' ? 'canceled' : 'failed', reason: navigation.reason ?? 'navigation-failed', target, navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path, ...(navigation.reason ? { reason: navigation.reason } : {}) }, collected: 0, items: [], observedFree: false };
+    const moved = await navigateBody(body, clock, stand, options);
+    navigation = { executionId: moved.executionId, status: moved.status, path: moved.path, reason: moved.reason };
+    if (moved.status !== 'confirmed') return result(moved.status === 'canceled' ? 'canceled' : 'failed', moved.reason ?? 'navigation-failed');
+  }
+  let beforeDig: WorldObservation;
+  try { beforeDig = await look(); }
+  catch (error) { const failure = readFailure(error); return result(failure.status, failure.message); }
+  const fresh = usable(beforeDig);
+  if (!isReal3DObservation(beforeDig) || !fresh.ok) return result('failed', fresh.reason ?? 'legacy-observation-not-3d');
+  const spot = target;
+  const key = `${spot.x},${spot.y},${spot.z}`;
+  const targetCell = beforeDig.cells.get(key);
+  if (targetCell?.cell !== 'blocked' || (targetCell.block !== undefined && targetCell.block !== block)) {
+    return result('failed', 'target-not-observed-blocked');
+  }
+  const inventoryBefore = body.inventory;
+  options.onBeforeDig?.(spot);
+  let settle: ReturnType<BeginSkillEffect> | undefined;
+  let dispatched = false;
+  let outcome: GatherBodyResult;
+  let evidence: Record<string, unknown> = {};
+  try {
+    const receipt = await bodyOperation(clock, options.signal, 'dig-dispatch', request => {
+      settle = options.beginEffect?.(spot);
+      dispatched = true;
+      return digBlock(spot, block, request);
+    });
+    evidence = { commandId: receipt.commandId };
+    if (receipt.ambiguous || (receipt.accepted && !receipt.commandId)) {
+      outcome = result('ambiguous', 'dig-receipt-indeterminate');
+    } else if (!receipt.accepted) {
+      outcome = result('failed', 'dig-rejected');
+    } else {
+      const after = await look();
+      const currentEvidence = usable(after);
+      if (!currentEvidence.ok || !isReal3DObservation(after) || after.revision === beforeDig.revision) {
+        outcome = result('ambiguous', currentEvidence.reason ?? 'dig-verification-not-current');
+      } else {
+        const observedFree = after.cells.get(key)?.cell === 'free';
+        const collected = Number.isInteger(receipt.collected) && receipt.collected > 0 ? receipt.collected : 0;
+        const items = Array.isArray(receipt.items) ? receipt.items : [];
+        const inventoryAfter = body.inventory;
+        const inventoryDelta = Number.isSafeInteger(inventoryAfter) && Number.isSafeInteger(inventoryBefore)
+          ? inventoryAfter! - inventoryBefore! : undefined;
+        evidence = { ...evidence, observedFree, inventoryDelta, beforeRevision: beforeDig.revision, afterRevision: after.revision };
+        if (!observedFree) outcome = result('partial', 'target-not-observed-free', collected, items);
+        else if (collected === 0 || items.length < collected) outcome = result('partial', 'collection-not-observed', collected, items, true);
+        else if (inventoryDelta === undefined || inventoryDelta < collected) outcome = result('partial', 'inventory-delta-unconfirmed', collected, items, true);
+        else outcome = result('confirmed', undefined, collected, items, true);
+      }
     }
+  } catch (error) {
+    if (!dispatched) {
+      if (!(error instanceof BodyOperationInterrupted)) throw error;
+      return result(error.status, error.message);
+    }
+    outcome = result('ambiguous', error instanceof BodyOperationInterrupted ? error.message : 'dig-dispatch-or-verification-failed');
   }
-  // Re-observe after navigation: the dig must be based on fresh evidence that the
-  // target is still present, not on the observation that selected the route.
-  const beforeDigObservation = await body.observe({ ...(options.signal ? { signal: options.signal } : {}) });
-  const freshUsable = observationUsable(beforeDigObservation, { maxAgeMs: 500, now: clock.now(), context: body.context });
-  if (!isReal3DObservation(beforeDigObservation) || !freshUsable.ok) {
-    return { executionId, status: 'failed', reason: freshUsable.reason ?? 'legacy-observation-not-3d', target, ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}), collected: 0, items: [], observedFree: false };
-  }
-  const targetCell = beforeDigObservation.cells.get(`${target.x},${target.y},${target.z}`);
-  if (targetCell?.cell !== 'blocked') {
-    return { executionId, status: 'failed', reason: 'target-not-observed-blocked', target, ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}), collected: 0, items: [], observedFree: false };
-  }
-  // Navigation is not the side effect; the dispatch boundary is immediately
-  // before the dig so the caller can persist its barrier while all preconditions
-  // (position, observed target) are already satisfied.
-  options.onBeforeDig?.();
-  const dig = await body.digBlock(target, block);
-  const after = await body.observe({ ...(options.signal ? { signal: options.signal } : {}) });
-  const observed = after.cells.get(`${target.x},${target.y},${target.z}`);
-  const observedFree = observed?.cell === 'free';
-  if (!dig.accepted) return { executionId, status: dig.ambiguous ? 'partial' : 'failed', reason: dig.ambiguous ? 'dig-ambiguous' : 'dig-rejected', target, ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}), collected: dig.collected, items: dig.items, observedFree };
-  // An accepted dig and a now-free cell describe the block, not this body's pickup.
-  // Require positive, internally consistent collection evidence before claiming success.
-  const collected = Number.isInteger(dig.collected) && dig.collected > 0 ? dig.collected : 0;
-  const items = Array.isArray(dig.items) ? dig.items : [];
-  if (!observedFree) return { executionId, status: 'partial', reason: 'target-not-observed-free', target, ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}), collected, items, observedFree };
-  if (collected === 0 || items.length < collected) {
-    return { executionId, status: 'partial', reason: 'collection-not-observed', target, ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}), collected, items, observedFree };
-  }
-  return {
-    executionId,
-    status: 'confirmed',
-    target,
-    ...(navigation ? { navigation: { executionId: navigation.executionId, status: navigation.status, path: navigation.path } } : {}),
-    collected, items, observedFree,
-  };
+  settle?.(outcome.status, { ...evidence, reason: outcome.reason });
+  return outcome;
 }
 
 function standingPosition(observation: WorldObservation, target: BlockPos): BlockPos | undefined {
@@ -289,6 +378,8 @@ export type BodySkillContext = {
   bridge: object;
   lease: { leaseId: string; owner: string };
   report: (progress: { stage: 'prepare' | 'dispatch' | 'verify' | 'complete'; completed: number; total?: number; message?: string }) => void;
+  beginEffect?: BeginSkillEffect;
+  watch?: () => string | undefined;
   isCanceled?: () => boolean;
   isPaused?: () => boolean;
   /** Executor/lifecycle abort signal; forwarded to every 3D observe and controller run. */
@@ -317,6 +408,7 @@ export async function navigateToSkill(ctx: BodySkillContext, target: { x: number
     maxReplans: budget,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
     ...(ctx.motor ? { motor: ctx.motor } : {}),
+    watch: ctx.watch,
     ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}),
     onProgress: (stage, completed, total, message) => ctx.report({ stage: stage === 'plan' ? 'dispatch' : 'verify', completed, total, message }),
   });
@@ -328,7 +420,7 @@ export async function returnToPlaceSkill(ctx: BodySkillContext, placeId: string,
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await returnToPlaceBody(body, clock, placeId, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
+  const result = await returnToPlaceBody(body, clock, placeId, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
   return toSkillResult(result);
 }
 
@@ -337,7 +429,7 @@ export async function exploreAreaSkill(ctx: BodySkillContext, radius: number, bu
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await exploreBody(body, clock, radius, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
+  const result = await exploreBody(body, clock, radius, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
   return toSkillResult(result);
 }
 
@@ -346,8 +438,8 @@ export async function gatherBlocksSkill(ctx: BodySkillContext, block: string, bu
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await gatherBody(body, clock, block, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}), onBeforeDig: () => ctx.report({ stage: 'dispatch', completed: 0, total: 1, message: 'dig' }) });
-  const outcome = result.status === 'confirmed' ? 'confirmed' : result.status === 'partial' ? 'partial' : result.status === 'canceled' ? 'canceled' : 'failed';
+  const result = await gatherBody(body, clock, block, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}), beginEffect: ctx.beginEffect, onBeforeDig: () => ctx.report({ stage: 'dispatch', completed: 0, total: 1, message: 'dig' }) });
+  const outcome = result.status;
   return outcome === 'confirmed'
     ? { ok: true, outcome, value: result }
     : { ok: false, outcome, value: result, ...(result.reason ? { reason: result.reason } : {}) };
@@ -358,9 +450,9 @@ export function targetDistance(observation: WorldObservation, target: BlockPos):
   return poseDistance(observation.pose, { x: target.x + 0.5, y: target.y, z: target.z + 0.5, yaw: 0, pitch: 0 });
 }
 
-function failedNavigation(reason: string): BodyControllerResult & { executionId: string; path: string[] } {
+function failedNavigation(reason: string, status: 'failed' | 'canceled' = 'failed'): BodyControllerResult & { executionId: string; path: string[] } {
   return {
-    executionId: nextId('exec'), status: 'failed', outcome: 'failed', reason, reasonCode: reason,
+    executionId: nextId('exec'), status, outcome: status, reason, reasonCode: reason,
     pose: null, ticks: 0, replans: 0, released: true,
     target: null,
     evidence: 'simulated-control-loop', temporaryFailures: [], path: [],

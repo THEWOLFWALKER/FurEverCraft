@@ -20,6 +20,8 @@ export type SkillRunSnapshot = {
 };
 export type SkillLifecycleOptions = {
   preconditions?: Readonly<Record<string, boolean | undefined>>;
+  /** Unresolved evidence that this specific program verifies before any input. */
+  deferredPreconditions?: ReadonlySet<string>;
   /** Generation of the plan that requested this run. A human control action advances it. */
   generation?: number;
   now?: () => number;
@@ -118,7 +120,8 @@ export class SkillLifecycle {
     this.runs.set(runId, run);
     if (!manifest) { base.state = 'failed'; base.reason = 'unknown-skill'; base.updatedAt = this.now(); return structuredClone(base); }
     if (options.generation !== undefined && options.generation !== this.generation) { base.state = 'failed'; base.reason = 'stale-generation'; base.updatedAt = this.now(); return structuredClone(base); }
-    const missing = missingPreconditions(manifest, options.preconditions);
+    const missing = missingPreconditions(manifest, options.preconditions).filter(name =>
+      options.preconditions?.[name] === false || !options.deferredPreconditions?.has(name));
     if (missing.length) { base.state = 'failed'; base.reason = `precondition:${missing.join(',')}`; base.updatedAt = this.now(); return structuredClone(base); }
     base.state = 'running'; base.updatedAt = this.now();
     const report = (progress: Omit<SkillProgress, 'at'>) => {

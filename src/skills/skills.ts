@@ -5,11 +5,15 @@ import { navigate, navigateToSkill, returnToPlaceSkill, exploreAreaSkill, gather
 import type { MotorFactory } from '../motor/controller.js';
 
 export type PlaceResolution = { ok: true; target: { x: number; y: number; z?: number } } | { ok: false; reason: string };
+export type BeginSkillEffect = (target?: { x: number; y: number; z?: number }) =>
+  (outcome: SkillResult['outcome'], evidence?: Record<string, unknown>) => void;
 export type SkillContext = {
   bridge: ClientBridgeCapabilities;
   lease: Lease;
   report: (progress: Omit<Progress, 'at'>) => void;
+  beginEffect?: BeginSkillEffect;
   isCanceled?: () => boolean;
+  watch?: () => string | undefined;
   /** Abort signal covering executor cancel/watchdog and lifecycle pause/stop, when available. */
   signal?: AbortSignal;
   clock?: import('../contracts/index.js').Clock;
@@ -77,12 +81,13 @@ export function sendChat(ctx: SkillContext, text: string): SkillResult {
   if (!text) return { ok: false, outcome: 'failed', reason: 'text-required' };
   if (canceled(ctx)) return { ok: false, outcome: 'canceled' };
   // Remember the mode the player was in so the UI is restored, not forced to gameplay.
+  if (!ctx.bridge.dispatchChat) return { ok: false, outcome: 'failed', reason: 'chat-dispatch-unavailable' };
   const previousUi = ctx.bridge.snapshot().ui;
   ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
+  ctx.beginEffect?.();
   let enteredChat = false;
   try {
     // Without a real dispatch path the text is never sent; switching the UI alone is not a send.
-    if (!ctx.bridge.dispatchChat) return { ok: false, outcome: 'failed', reason: 'chat-dispatch-unavailable' };
     const receipt: { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number; text?: string } = ctx.bridge.dispatchChat(text);
     enteredChat = true;
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
@@ -98,6 +103,7 @@ export function placeOne(ctx: SkillContext, target: { x: number; y: number }): S
   if (ctx.bridge.inventory < 1) return { ok: false, outcome: 'failed', reason: 'empty-inventory' };
   if (ctx.bridge.cell(target.x, target.y) !== 'free') return { ok: false, outcome: 'failed', reason: 'target-not-free' };
   ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
+  ctx.beginEffect?.();
   try {
     const receipt = ctx.bridge.place(target.x, target.y);
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
@@ -179,6 +185,7 @@ export function digOne(ctx: SkillContext, target: { x: number; y: number }): Ski
   if (ctx.bridge.cell(target.x, target.y) !== 'blocked') return { ok: false, outcome: 'failed', reason: 'target-not-observed-blocked' };
   if (!ctx.bridge.dig) return { ok: false, outcome: 'failed', reason: 'dig-capability-unavailable' };
   ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
+  ctx.beginEffect?.();
   try {
     const result = ctx.bridge.dig(target.x, target.y);
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
@@ -193,6 +200,7 @@ export function collectNearby(ctx: SkillContext): SkillResult {
   if (!ctx.bridge.collectNearby) return { ok: false, outcome: 'failed', reason: 'collection-capability-unavailable' };
   const inventoryBefore = ctx.bridge.inventory;
   ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
+  ctx.beginEffect?.();
   try {
     const result = ctx.bridge.collectNearby();
     const inventoryAfter = ctx.bridge.inventory;
@@ -232,7 +240,8 @@ async function gatherBlocks3D(ctx: SkillContext, block: string, requested: numbe
         ok: false,
         // A partial 3D dig means the block may have been removed without proof of
         // pickup; preserve that partial effect even when zero items were gathered.
-        outcome: gathered > 0 || result.outcome === 'partial' ? 'partial' : 'failed',
+        outcome: result.outcome === 'ambiguous' || result.outcome === 'canceled' ? result.outcome
+          : gathered > 0 || result.outcome === 'partial' ? 'partial' : 'failed',
         reason: result.reason ?? 'gather-not-confirmed',
         value: { gathered, requested, items, ...(value?.collected === undefined ? {} : { collected: value.collected }) },
       };
@@ -251,8 +260,6 @@ function gatherBlocksLegacy(ctx: SkillContext, block: string, count: number): Sk
   if (!ctx.bridge.digBlock || !ctx.bridge.adjacentBlock) return { ok: false, outcome: 'failed', reason: 'gather-capability-unavailable' };
   ctx.report({ stage: 'dispatch', completed: 0, total: count });
   let gathered = 0;
-  let consecutiveFailures = 0;
-  const inventoryBefore = ctx.bridge.inventory;
   for (let index = 0; index < count; index++) {
     if (canceled(ctx)) return { ok: false, outcome: 'canceled', value: { gathered, requested: count } };
     const target = ctx.bridge.adjacentBlock(block);
@@ -260,38 +267,36 @@ function gatherBlocksLegacy(ctx: SkillContext, block: string, count: number): Sk
       if (gathered > 0) break;
       return { ok: false, outcome: 'failed', reason: `no-adjacent-block:${block}` };
     }
-    const wasBlocked = ctx.bridge.cell(target.x, target.y) === 'blocked';
-    if (!wasBlocked) { consecutiveFailures++; if (consecutiveFailures >= 3) return { ok: false, outcome: 'failed', reason: 'gather-budget-exhausted', value: { gathered, requested: count } }; continue; }
+    if (ctx.bridge.cell(target.x, target.y) !== 'blocked') break;
+    const before = ctx.bridge.inventory;
+    const settle = ctx.beginEffect?.(target);
+    let evidence: Record<string, unknown>;
+    let outcome: SkillResult['outcome'];
+    let reason: string | undefined;
     try {
       const result = ctx.bridge.digBlock(target.x, target.y, block);
-      const cleared = ctx.bridge.cell(target.x, target.y) === 'free';
-      // An indeterminate receipt may mean the dig already reached the world. Continuing to mine
-      // would pile up unaccounted physical actions, so the gather halts immediately with an
-      // ambiguous result instead of retrying (FEC-34). The pre-state must also have been
-      // observed blocked for the dig to be valid at all.
+      const observedFree = ctx.bridge.cell(target.x, target.y) === 'free';
+      const inventoryDelta = ctx.bridge.inventory - before;
+      evidence = { commandId: result?.commandId, observedFree, inventoryDelta };
       if (indeterminateReceipt(result)) {
-        return { ok: false, outcome: 'ambiguous', reason: 'dig-receipt-indeterminate', value: { gathered, requested: count, target: { ...target } } };
+        outcome = 'ambiguous'; reason = 'dig-receipt-indeterminate';
+      } else if (!acceptedReceipt(result)) {
+        outcome = 'failed'; reason = 'dig-rejected';
+      } else if (!observedFree || inventoryDelta < 1) {
+        outcome = 'partial'; reason = !observedFree ? 'target-not-observed-free' : 'inventory-delta-unconfirmed';
+      } else {
+        outcome = 'confirmed';
       }
-      // A free cell alone is not causal evidence. The receipt must identify an accepted command;
-      // the pre-state must have been observed blocked; the post-state must be observed free.
-      if (!acceptedReceipt(result) || !cleared) {
-        consecutiveFailures++;
-        if (consecutiveFailures >= 3) return { ok: false, outcome: 'failed', reason: 'gather-budget-exhausted', value: { gathered, requested: count } };
-        continue;
-      }
-      gathered++;
-      ctx.report({ stage: 'verify', completed: gathered, total: count });
-    } catch (error) {
-      consecutiveFailures++;
-      if (consecutiveFailures >= 3) return { ok: false, outcome: 'ambiguous', reason: 'gather-budget-exhausted', value: { gathered, requested: count, error: error instanceof Error ? error.message : String(error) } };
+    } catch {
+      evidence = {};
+      outcome = 'ambiguous'; reason = 'dig-dispatch-or-verification-failed';
     }
+    settle?.(outcome, { ...evidence, reason });
+    if (outcome !== 'confirmed') return { ok: false, outcome: outcome === 'failed' && gathered ? 'partial' : outcome, reason, value: { gathered, requested: count, target } };
+    gathered++;
+    ctx.report({ stage: 'verify', completed: gathered, total: count });
   }
-  if (gathered === count) {
-    // The inventory delta is secondary evidence that the material reached this body.
-    const delta = ctx.bridge.inventory - inventoryBefore;
-    if (delta < gathered) return { ok: false, outcome: 'ambiguous', reason: 'inventory-delta-unconfirmed', value: { gathered, requested: count } };
-    return { ok: true, outcome: 'confirmed', value: { gathered, requested: count } };
-  }
+  if (gathered === count) return { ok: true, outcome: 'confirmed', value: { gathered, requested: count } };
   if (gathered > 0) return { ok: false, outcome: 'partial', reason: 'gather-count-incomplete', value: { gathered, requested: count } };
   return { ok: false, outcome: 'failed', reason: 'gather-count-unmet', value: { gathered, requested: count } };
 }

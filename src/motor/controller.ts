@@ -549,9 +549,12 @@ export class MotionController {
     const startedAt = this.clock.now();
     const deadline = startedAt + this.budget.observeTimeoutMs;
     let timerId: string | undefined;
+    let wallTimer: ReturnType<typeof setTimeout> | undefined;
     const options: ObserveOptions = { signal: callController.signal, deadline };
     const timeout = new Promise<'timeout'>(resolve => {
-      timerId = this.clock.schedule(deadline, () => resolve('timeout'));
+      const expire = () => resolve('timeout');
+      timerId = this.clock.schedule(deadline, expire);
+      wallTimer = setTimeout(expire, this.budget.observeTimeoutMs);
     });
     let onAbortResolve: (() => void) | undefined;
     const aborted = new Promise<'aborted'>(resolve => {
@@ -580,6 +583,7 @@ export class MotionController {
       return { observation: result.observation };
     } finally {
       if (timerId !== undefined) this.clock.cancel(timerId);
+      if (wallTimer !== undefined) clearTimeout(wallTimer);
       runSignal?.removeEventListener('abort', onRunAbort);
       if (onAbortResolve) callController.signal.removeEventListener('abort', onAbortResolve);
     }

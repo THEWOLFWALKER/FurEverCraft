@@ -154,6 +154,7 @@ function evaluateOne(name: string, facts: PreconditionFacts): PreconditionEvalua
     case 'known-target': {
       const block = typeof args?.block === 'string' ? args.block : undefined;
       if (!block) return unknown(name, 'block-not-supplied');
+      if (body) return unknown(name, 'requires-fresh-block-search', 'body');
       if (bridge && typeof bridge.adjacentBlock === 'function') {
         return bridge.adjacentBlock(block) ? satisfied(name, 'adjacent-block-known', 'bridge') : unsatisfied(name, 'no-adjacent-block', 'bridge');
       }

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { ManualClock, type BodyContext } from '../../src/contracts/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
@@ -72,6 +72,80 @@ describe('S04 ActionGateway is the single effect write path', () => {
     expect(effects.every(effect => effect.status === 'confirmed')).toBe(true);
   });
 
+  it('commits each legacy dig before calling the body and preserves an earlier confirmation after failure', async () => {
+    const bridge = new FakeClientBridge();
+    bridge.block(1, 0); bridge.block(0, 1);
+    const runtime = track(createRuntime({ bridge }));
+    const original = bridge.digBlock.bind(bridge);
+    let digs = 0;
+    vi.spyOn(bridge, 'digBlock').mockImplementation((x, y, material) => {
+      const effect = runtime.store.listEffects().find(item => item.status === 'may-have-dispatched');
+      expect(effect).toMatchObject({ intent: { x, y, block: material, ordinal: digs } });
+      if (++digs === 2) throw new Error('dispatch-uncertain');
+      return original(x, y, material);
+    });
+    const result = await runtime.router.invoke({ id: 'legacy-two', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'stone', count: 2 }) });
+    expect(result.ok).toBe(false);
+    expect(digs).toBe(2);
+    const effects = runtime.store.listEffects().sort((a, b) => a.actionOrdinal - b.actionOrdinal);
+    expect(effects).toMatchObject([
+      { status: 'confirmed', actionOrdinal: 0, evidence: { inventoryDelta: 1, observedFree: true } },
+      { status: 'ambiguous', actionOrdinal: 1, evidence: { reason: 'dig-dispatch-or-verification-failed' } },
+    ]);
+  });
+
+  it('does not dispatch when SQLite rejects the pre-dispatch write', async () => {
+    const bridge = new FakeClientBridge();
+    bridge.block(1, 0);
+    const runtime = track(createRuntime({ bridge }));
+    const dig = vi.spyOn(bridge, 'digBlock');
+    vi.spyOn(runtime.store, 'transitionEffect').mockImplementationOnce(() => { throw new Error('fixture-disk-full'); });
+    const result = await runtime.router.invoke({ id: 'barrier-failure', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'stone' }) });
+    expect(result.ok).toBe(false);
+    expect(dig).not.toHaveBeenCalled();
+    expect(bridge.cell(1, 0)).toBe('blocked');
+    expect(runtime.store.listEffects()).toMatchObject([{ status: 'prepared' }]);
+  });
+
+  it('leaves a timed-out 3D dispatch ambiguous without executing another dig', async () => {
+    const { clock, world, adapter } = make3D();
+    world.setBlock({ x: 1, y: 0, z: 0 }, 'full_cube', 'coal_ore');
+    const runtime = track(createRuntime({ bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
+    let reachedDispatch!: () => void;
+    const atDispatch = new Promise<void>(resolve => { reachedDispatch = resolve; });
+    const dig = vi.spyOn(adapter, 'digBlock').mockImplementation(() => {
+      reachedDispatch();
+      return new Promise(() => undefined);
+    });
+    const running = runtime.router.invoke({ id: 'timed-dig', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'coal_ore', count: 2 }) });
+    await atDispatch;
+    expect(runtime.store.listEffects()).toMatchObject([{ status: 'may-have-dispatched' }]);
+    clock.advance(1_100);
+    const result = await running;
+    expect(result.ok).toBe(false);
+    expect(dig).toHaveBeenCalledTimes(1);
+    expect(runtime.store.listEffects()).toMatchObject([{ status: 'ambiguous', evidence: { reason: 'dig-dispatch-timeout' } }]);
+  });
+
+  it('bounds the initial 3D observation before the motion controller submits input', async () => {
+    const { clock, adapter } = make3D();
+    const runtime = track(createRuntime({ bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
+    let reachedRead!: () => void;
+    const atRead = new Promise<void>(resolve => { reachedRead = resolve; });
+    vi.spyOn(adapter, 'observe').mockImplementation(() => {
+      reachedRead();
+      return new Promise(() => undefined);
+    });
+    const submit = vi.spyOn(adapter, 'submit');
+    const running = runtime.router.invoke({ id: 'timed-read', name: 'start_skill', arguments: JSON.stringify({ skill: 'navigate_to', x: 1, y: 0, z: 0 }) });
+    await atRead;
+    clock.advance(1_100);
+    const result = await running;
+    expect(result).toMatchObject({ ok: false, error: 'observation-timeout' });
+    expect(submit).not.toHaveBeenCalled();
+    expect(runtime.store.listEffects()).toHaveLength(0);
+  });
+
   it('keeps a single-effect write to one effect row with ordinal 0', async () => {
     const { clock, world, adapter } = make3D();
     world.setBlock({ x: 1, y: 0, z: 0 }, 'full_cube', 'coal_ore');
@@ -124,9 +198,9 @@ describe('S04 ActionGateway settlement semantics', () => {
     const gateway = new ActionGateway(store, () => context);
     const managed = gateway.prepareEffect({ effectId: 'e-1', executionId: 'exec-1', intent: { kind: 'dig' }, logicalActionId: 'action-1', actionOrdinal: 0 });
     expect('effectId' in managed).toBe(true);
-    // Settling with a non-confirmed outcome leaves it prepared (may not have been dispatched).
-    const settled = gateway.settleEffect('e-1', 'ambiguous', { reason: 'no-proof' });
-    expect(settled.status).toBe('applied');
+    // Even an incorrectly optimistic outcome cannot promote a row without a dispatch barrier.
+    const settled = gateway.settleEffect('e-1', 'confirmed', { reason: 'no-proof' });
+    expect(settled).toMatchObject({ status: 'invalid', reason: 'effect-dispatch-unproven' });
     expect(gateway.status('e-1')).toBe('prepared');
     store.close();
   });

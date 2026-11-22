@@ -54,11 +54,12 @@ export function statusForOutcome(
   outcome: EffectOutcome,
   currentStatus: string | undefined,
 ): 'confirmed' | 'partial' | 'ambiguous' | 'prepared' | 'not-dispatched' {
+  if (currentStatus === 'prepared') return 'prepared';
   if (outcome === 'confirmed') return 'confirmed';
   if (outcome === 'partial') return 'partial';
   // Ambiguous/failed/canceled never become success. A still-`prepared` effect keeps the
   // truthful "prepared but never dispatched" status; anything past the barrier stays ambiguous.
-  return currentStatus === 'prepared' ? 'prepared' : 'ambiguous';
+  return 'ambiguous';
 }
 
 export type EffectCoordinatorOptions = {
@@ -116,6 +117,9 @@ export class EffectCoordinator {
   settle(effectId: string, outcome: EffectOutcome, evidence: unknown, options: { expectedRevision?: number } = {}): EffectWriteResult {
     const current = this.store.getEffect(effectId);
     if (!current) return { status: 'not-found', reason: 'effect-not-found' };
+    if (current.status === 'prepared' && (outcome === 'confirmed' || outcome === 'partial')) {
+      return { status: 'invalid', reason: 'effect-dispatch-unproven', effect: current };
+    }
     const target = statusForOutcome(outcome, current.status);
     return this.transition(effectId, target, evidence, options);
   }

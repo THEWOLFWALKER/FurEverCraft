@@ -102,6 +102,7 @@ export type ToolRouterExtras = {
   nav?: { navigate: typeof import('../skills/navigation.js').navigate };
   /** Injected Motor writer factory used by the 3D control loop. */
   motor?: MotorFactory;
+  controlGeneration?: () => number;
 };
 
 export class ToolRouter {
@@ -113,6 +114,7 @@ export class ToolRouter {
   private get memoryScope(): MemoryScope { return this.explicitMemoryScope ?? memoryScopeOf(this.bridge.context); }
   private readonly nav?: ToolRouterExtras['nav'];
   private readonly motor?: MotorFactory;
+  private readonly controlGeneration?: () => number;
   /** The single write entry point every skill registers effects through (S04). */
   private readonly gateway?: ActionGateway;
   constructor(private readonly bridge: ClientBridgeCapabilities, private readonly store?: SQLiteStore, private readonly events?: EventHub, executor?: Executor, memory?: MemoryService, private readonly clockNow: () => number = () => Date.now(), private readonly admission?: ExecutionAdmission, extras: ToolRouterExtras = {}) {
@@ -126,6 +128,7 @@ export class ToolRouter {
     this.lifecycle = extras.lifecycle;
     this.nav = extras.nav;
     this.motor = extras.motor;
+    this.controlGeneration = extras.controlGeneration;
     this.explicitMemoryScope = extras.memoryScope;
   }
   /** One shared classifier: read | write | control-write, including dynamic start_skill. */
@@ -312,7 +315,7 @@ export class ToolRouter {
           // execution exists. Prepared intent is persisted before dispatch; only a confirmed outcome settles it.
           // collect_nearby mutates inventory and therefore needs the same durable barrier as dig/chat/place.
           const sideEffect = skill === 'place_one' || skill === 'send_chat' || skill === 'dig_one' || skill === 'gather_blocks' || skill === 'collect_nearby';
-          const run = await this.runWriteSkill(call, skill, args, executeArgs, sideEffect, admissionContext);
+          const run = await this.runWriteSkill(skill, args, executeArgs, sideEffect, admissionContext);
           if (!run.ok) {
             this.events?.publish(`tool.${call.name}`, { callId: call.id, result: run.result }, false);
             return { callId: call.id, name: call.name, ok: false, result: run.result, error: run.error };
@@ -322,7 +325,7 @@ export class ToolRouter {
         }
         case 'send_chat': {
           if (!this.executor || !this.store) return { callId: call.id, name: call.name, ok: false, error: 'executor-unavailable' };
-          const run = await this.runWriteSkill(call, 'send_chat', args, String(args.text), true, admissionContext);
+          const run = await this.runWriteSkill('send_chat', args, String(args.text), true, admissionContext);
           if (!run.ok) {
             this.events?.publish(`tool.${call.name}`, { callId: call.id, result: run.result }, false);
             return { callId: call.id, name: call.name, ok: false, result: run.result, error: run.error };
@@ -374,7 +377,7 @@ export class ToolRouter {
     // prerequisite becomes positively satisfied without a fresh observation.
     const observations: Record<string, boolean | undefined> = {};
     if (body) {
-      const peeked = body.peek?.();
+      const peeked = (() => { try { return body.peek?.(); } catch { return undefined; } })();
       if (peeked && !peeked.gap && peeked.freshness === 'current') {
         // known-target: a current local observation that actually contains the requested block
         // is positive evidence the target exists. Its absence is NOT proof of absence (the
@@ -385,6 +388,10 @@ export class ToolRouter {
           if (present) observations['known-target'] = true;
         }
       }
+    }
+    // The planar simulation's dig primitive has no tool slot or equipment requirement.
+    if (!body && this.bridge.context.serverProfileId === 'simulated' && typeof bridge.dig === 'function') {
+      try { if (bridge.snapshot?.().source === 'simulated') observations.tool = true; } catch { /* evidence unavailable */ }
     }
     return {
       ...(body ? { body } : {}),
@@ -414,28 +421,20 @@ export class ToolRouter {
     const manifest = findSkill(skill);
     if (!manifest) return { observed: {}, unmet: [], unknown: [] };
     const result = evaluatePreconditions(manifest, this.preconditionFacts(args));
-    // Only a positively unsatisfied prerequisite is a hard, fail-closed rejection at the router.
-    // `unknown` is preserved (and reported) but does not masquerade as satisfied. A genuinely
-    // unknown fact is passed through to the lifecycle as "not blocked here" because the skill
-    // itself re-verifies it with real evidence (e.g. `remembered-place` is re-resolved with
-    // scope + freshness, `known-target` with a fresh block search) and fails closed on its own.
-    const observed: Record<string, boolean | undefined> = { ...result.observed };
-    for (const name of result.unknown) observed[name] = true;
-    return { observed, unmet: result.unsatisfied, unknown: result.unknown };
+    return { observed: result.observed, unmet: result.unsatisfied, unknown: result.unknown };
   }
 
   /**
    * Run a body-input skill through the executor with per-write admission and a durable
    * prepared -> may-have-dispatched barrier, registering every effect through the
-   * ActionGateway (S04). The skill function is not invoked until the prepared effect is
-   * persisted; the barrier is persisted before any dispatch report is forwarded to the body.
+   * ActionGateway (S04). The skill calls a dedicated boundary immediately before a durable write.
+   * Progress reporting is independent from dispatch.
    * A failed barrier write aborts before the skill can act.
    *
    * `gather_blocks(count>1)` registers one effect per dig (FEC-35) keyed on the logical action
    * id and ordinal, instead of a single aggregated effect that loses per-dig attribution.
    */
   private async runWriteSkill(
-    call: ToolCall,
     skill: string,
     args: Record<string, unknown>,
     executeArgs: unknown,
@@ -448,6 +447,15 @@ export class ToolRouter {
     // epoch change between admission and the write must reject the stale plan. Copy the object
     // because a bridge may mutate its context in place instead of replacing it.
     const admittedContext = { ...this.currentContext() };
+    const admittedEpoch = leaseContextEpoch(admittedContext);
+    const admittedGeneration = this.controlGeneration?.();
+    const watch = (signal: AbortSignal) => {
+      if (signal.aborted || admissionContext.signal?.aborted) return 'action-canceled';
+      if (this.controlGeneration?.() !== admittedGeneration) return 'control-generation-changed';
+      if (leaseContextEpoch(this.currentContext()) !== admittedEpoch) return 'action-context-changed';
+      const admission = this.checkAdmission(skill, { ...admissionContext, signal }, admittedContext);
+      return admission && !admission.ok ? admission.code : undefined;
+    };
     const rejected = this.checkAdmission(skill, admissionContext, admittedContext);
     if (rejected && !rejected.ok) return { ok: false, error: rejected.code, result: { code: rejected.code, message: rejected.message } };
     const gateway = this.gateway;
@@ -456,53 +464,55 @@ export class ToolRouter {
     const logicalActionId = nextId('action');
     const perDig = skill === 'gather_blocks';
     const effects: ManagedEffect[] = [];
-    const intentFor = (ordinal: number) => ({
+    const intentFor = (ordinal: number, target?: { x: number; y: number; z?: number }) => ({
       kind: skill === 'place_one' ? 'place' : skill === 'send_chat' ? 'chat' : skill === 'collect_nearby' ? 'collect' : 'dig',
       x: typeof executeArgs === 'object' && executeArgs !== null ? (executeArgs as { x?: number }).x : undefined,
       y: typeof executeArgs === 'object' && executeArgs !== null ? (executeArgs as { y?: number }).y : undefined,
       text: skill === 'send_chat' ? String(executeArgs) : undefined,
       block: skill === 'gather_blocks' ? String(args.block) : undefined,
-      ...(perDig ? { ordinal } : {}),
+      ...(perDig ? { ordinal, ...(target ? { x: target.x, y: target.y, z: target.z } : {}) } : {}),
     });
     // A single bound effect id is reused for non-gather writes; gather mints one per dig.
     let singleEffectId: string | undefined;
     let singlePrepared = false;
 
-    const prepareEffectOnce = (executionId: string, ordinal: number): ManagedEffect | undefined => {
+    const prepareEffectOnce = (executionId: string, ordinal: number, target?: { x: number; y: number; z?: number }): ManagedEffect => {
       const effectId = perDig ? nextId('effect') : (singleEffectId ??= nextId('effect'));
-      const prepared = gateway.prepareEffect({ effectId, executionId, intent: intentFor(ordinal), logicalActionId, actionOrdinal: perDig ? ordinal : 0 });
+      const prepared = gateway.prepareEffect({ effectId, executionId, intent: intentFor(ordinal, target), logicalActionId, actionOrdinal: perDig ? ordinal : 0 });
       if ('effectId' in prepared) { effects.push(prepared); if (!perDig) singlePrepared = true; return prepared; }
       if (prepared.status === 'invalid') throw new Error(prepared.reason);
       throw new Error(`effect-prepare-${prepared.status}`);
     };
     const execution = await this.executor.start(admissionContext.goalId ?? 'agent', skill, args, async (lease, report, signal) => {
-      const early = this.checkAdmission(skill, admissionContext, admittedContext);
-      if (early && !early.ok) return { ok: false, outcome: 'failed', reason: early.code };
-      if (!perDig && !singlePrepared) prepareEffectOnce(lease.owner, 0);
+      const early = watch(signal);
+      if (early) return { ok: false, outcome: 'failed', reason: early };
+      if (sideEffect && !perDig && !singlePrepared) prepareEffectOnce(lease.owner, 0);
       // Real, non-blocking prerequisite evaluation (FEC-36). A demonstrably unmet prerequisite
       // fails closed here, before any dispatch report (and therefore before any body input) is
       // produced. The effect was already prepared above, so a rejection still leaves the truthful
       // "prepared but never dispatched" durable row instead of a phantom confirmed one.
       const preconditions = this.evaluateSkillPreconditions(skill, args);
       if (preconditions.unmet.length > 0) return { ok: false, outcome: 'failed', reason: `precondition:${preconditions.unmet.join(',')}` };
+      const deferred = skill === 'gather_blocks' ? 'known-target' : skill === 'return_to_place' ? 'remembered-place' : undefined;
+      const unverified = preconditions.unknown.filter(name => name !== deferred);
+      if (unverified.length) return { ok: false, outcome: 'failed', reason: `precondition:${unverified.join(',')}` };
       let digOrdinal = 0;
-      const guardedReport = (progress: Omit<Progress, 'at'>) => {
-        if (sideEffect && progress.stage === 'dispatch') {
-          // Every dispatch report is the last synchronous boundary before the skill body
-          // performs input. Admission is re-evaluated, then the durable barrier is written.
-          const barrier = this.checkAdmission(skill, { ...admissionContext, signal }, admittedContext);
-          if (barrier && !barrier.ok) throw new Error(barrier.code);
-          // gather registers one effect per dig, so the barrier is written per dig rather than
-          // one aggregated effect (FEC-35). Every other write crosses one barrier.
-          const target = perDig ? prepareEffectOnce(lease.owner, digOrdinal++) : effects[0]!;
-          if (!target) throw new Error('effect-not-prepared');
-          const written = gateway.markDispatched(target.effectId, { barrier: 'pre-dispatch', goalId: admissionContext.goalId, goalRevision: admissionContext.goalRevision });
-          // A conflict (a recovery rewrote this barrier) or invalid transition aborts before the
-          // skill can perform input. The exhaustive union is handled, never swallowed (FEC-24).
-          if (written.status !== 'applied') throw new Error(written.reason);
-
-        }
-        report(progress);
+      const beginEffect = (abortSignal: AbortSignal): import('../skills/skills.js').BeginSkillEffect => position => {
+        const refusal = watch(abortSignal);
+        if (refusal) throw new Error(refusal);
+        const effect = perDig ? prepareEffectOnce(lease.owner, digOrdinal++, position) : effects[0]!;
+        if (effect.status !== 'prepared') throw new Error('effect-already-dispatched');
+        const evidence = { barrier: 'pre-dispatch', goalId: admissionContext.goalId, goalRevision: admissionContext.goalRevision };
+        const written = gateway.markDispatched(effect.effectId, evidence, { expectedRevision: effect.revision });
+        if (written.status !== 'applied') throw new Error(written.reason);
+        const revision = written.effect.revision;
+        return (outcome, verification) => {
+          const current = leaseContextEpoch(this.currentContext()) === admittedEpoch;
+          const observedOutcome = current ? outcome : 'ambiguous';
+          const settled = gateway.settleEffect(effect.effectId, observedOutcome, { ...evidence, ...verification, outcome: observedOutcome }, { expectedRevision: revision });
+          if (settled.status !== 'applied') throw new Error(settled.reason);
+          if (!current) throw new Error('action-context-changed');
+        };
       };
       // Scoped place resolution is authoritative for return_to_place; the resolver checks
       // freshness, status and exact scope before any legacy bridge lookup would be considered.
@@ -519,7 +529,7 @@ export class ToolRouter {
         // clear their timer immediately instead of leaving the execution pending until it fires.
         const abortSignal = lifeSignal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifeSignal]) : lifeSignal ?? signal;
         const result = (implementation as (ctx: Parameters<typeof implementation>[0], arg: any) => unknown)(
-          { bridge: this.bridge, lease, report: guardedReport, isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
+          { bridge: this.bridge, lease, report, watch: () => watch(abortSignal), ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
           executeArgs,
         );
         return result instanceof Promise ? await result : result;
@@ -529,7 +539,7 @@ export class ToolRouter {
         // performs its own evidence checks; the prerequisites are the REAL evaluations from
         // `evaluatePreconditions` (FEC-36), not a blanket `true` map. An unmet prerequisite is
         // already rejected above, so every entry here is satisfied or explicitly false/unknown.
-        const snapshot = await this.lifecycle.run(skill, lifeSignal => invokeSkill(lifeSignal), { generation: this.lifecycle.generationValue, preconditions: preconditions.observed });
+        const snapshot = await this.lifecycle.run(skill, lifeSignal => invokeSkill(lifeSignal), { generation: this.lifecycle.generationValue, preconditions: preconditions.observed, deferredPreconditions: deferred ? new Set([deferred]) : undefined });
         if (snapshot.state === 'suspended' && snapshot.outcome === 'paused') return { ok: false, outcome: 'canceled', reason: 'paused' };
         if (snapshot.state === 'canceled') return { ok: false, outcome: 'canceled', reason: snapshot.reason };
         if (snapshot.state === 'failed') return { ok: false, outcome: 'failed', reason: snapshot.reason };
@@ -540,28 +550,31 @@ export class ToolRouter {
     // Settlement goes through the gateway and coordinator only; an unknown/ambiguous effect is
     // never reported as success and a prepared-but-never-dispatched effect stays distinguishable.
     if (sideEffect && effects.length > 0) {
-      const outcome: EffectOutcome = execution.outcome === 'confirmed' ? 'confirmed' : execution.outcome === 'partial' ? 'partial' : 'ambiguous';
+      const contextMatches = leaseContextEpoch(this.currentContext()) === admittedEpoch;
+      const outcome: EffectOutcome = perDig || !contextMatches ? 'ambiguous'
+        : execution.outcome === 'confirmed' ? 'confirmed' : execution.outcome === 'partial' ? 'partial' : 'ambiguous';
       for (const managed of effects) {
         const effect = this.store.getEffect(managed.effectId);
-        if (!effect) continue;
+        if (!effect || !['prepared', 'may-have-dispatched', 'verifying'].includes(effect.status)) continue;
         // Keep the pre-dispatch barrier evidence on the settled row so the audit trail that the
         // barrier was crossed before any world action survives settlement.
         const evidence = { ...(effect.evidence as Record<string, unknown> | undefined), executionId: execution.executionId, outcome: execution.outcome, ...(execution.reason ? { reason: execution.reason } : {}) };
         // A prepared effect that never crossed the barrier is recorded as not dispatched; the
         // coordinator maps it to `prepared` (or `ambiguous`) and never to confirmed (FEC-25).
-        const settled = gateway.settleEffect(managed.effectId, outcome, effect.status === 'prepared' ? { ...evidence, dispatched: false } : evidence);
+        const settled = gateway.settleEffect(managed.effectId, outcome, effect.status === 'prepared' ? { ...evidence, dispatched: false } : evidence, { expectedRevision: managed.revision });
         // A CAS conflict (for example a recovery rewrote the barrier) is reported, not swallowed.
-        if (settled.status === 'conflict') this.events?.publish('effect.settle-conflict', { effectId: managed.effectId, reason: settled.reason }, false);
+        if (settled.status !== 'applied') this.events?.publish('effect.settle-conflict', { effectId: managed.effectId, reason: settled.reason }, false);
       }
     }
     // Only an explicitly confirmed execution is a successful tool call, and every registered
     // effect must itself be confirmed. Partial, ambiguous, failed and canceled outcomes are
     // reported as failures; a partial effect may still have changed the world and must not look
     // complete.
+    for (const effect of effects) gateway.effects.delete(effect.effectId);
     if (execution.status !== 'succeeded' || execution.outcome !== 'confirmed') {
       return { ok: false, result: execution, error: execution.reason ?? execution.outcome ?? execution.status };
     }
-    if (sideEffect && effects.some(effect => this.store!.getEffect(effect.effectId)?.status !== 'confirmed')) {
+    if (sideEffect && (effects.length === 0 || effects.some(effect => this.store!.getEffect(effect.effectId)?.status !== 'confirmed'))) {
       return { ok: false, result: execution, error: 'effect-not-confirmed' };
     }
     return { ok: true, result: execution };
