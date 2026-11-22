@@ -17,3 +17,5 @@ Minecraft Java 26.3 继续固定 **777 / 5023**。本次实际核对 GitHub API�
 Node 子进程 IPC 的 `send()` 返回 false 可能只是原生发送队列积压。Supervisor 仍等待对应响应，并按发送回调错误或请求期限结算，避免把已经入队的请求报成失败再引发重复派发。真实队列拒绝、丢观察证据和开关权限继续分别报告。参考 [Node.js child_process.send](https://nodejs.org/api/child_process.html#subprocesssendmessage-sendhandle-options-callback)。
 
 运行时识别 Node 内置 fetch 可携带的部分 Undici 瞬时错误码，如连接超时和 socket 断开。它们与可重试 HTTP 错误共用预算，TLS 证书错误不重试。夹具通过替换 fetch 校验恢复与拒绝分支，无外部网络调用。参考 [Undici 错误合同](https://github.com/nodejs/undici/blob/main/docs/docs/api/Errors.md)。
+
+多模态字段也按官方合同核对。Chat Completions 用 `image_url.url` 携带图片 URL 或 data URL。Messages 用 `image` block，data URL 拆成 `base64` source 的 `media_type` 与 `data`，普通 URL 用 `url` source。两个 serializer 共用无截图的输入夹具。参考 [OpenAI Chat Completions 图片字段](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Anthropic TypeScript SDK 图片类型](https://raw.githubusercontent.com/anthropics/anthropic-sdk-typescript/main/src/resources/messages/messages.ts)。

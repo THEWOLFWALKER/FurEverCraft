@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { FetchTransport, OpenAIProvider, parseSSE, type HttpTransport, ProviderError, MAX_SSE_RECORD_BYTES, MAX_SSE_RESPONSE_BYTES } from '../../src/providers/openai/index.js';
+import { FetchTransport, OpenAIProvider, openAIMessages, parseSSE, type HttpTransport, ProviderError, MAX_SSE_RECORD_BYTES, MAX_SSE_RESPONSE_BYTES } from '../../src/providers/openai/index.js';
 import { AnthropicProvider, anthropicMessages } from '../../src/providers/anthropic/index.js';
 import type { ModelMessage } from '../../src/providers/scripted/index.js';
 
@@ -35,6 +35,10 @@ describe('providers', () => {
   it('serializes image references in provider-native formats and keeps system loss out of Anthropic messages', () => {
     const history: ModelMessage[] = [{ role: 'system', content: 'policy' }, { role: 'user', content: 'inspect', images: [{ type: 'image', ref: 'data:image/png;base64,iVBORw0KGgo=', mediaType: 'image/png' }] }];
     expect(anthropicMessages(history)).toEqual({ system: 'policy', messages: [{ role: 'user', content: [{ type: 'text', text: 'inspect' }, { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } }] }] });
+    expect(openAIMessages(history)).toEqual([
+      { role: 'system', content: 'policy' },
+      { role: 'user', content: [{ type: 'text', text: 'inspect' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,iVBORw0KGgo=' } }] },
+    ]);
   });
   it('rejects incomplete streams and half JSON tool arguments', async () => {
     const noDone: HttpTransport = { async post() { return {}; }, async postStream() { return chunks(['data: {"choices":[{"delta":{"content":"partial"}}]}\n\n']); } };
