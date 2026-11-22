@@ -104,6 +104,10 @@ function candidateFor(root: string, urlPath: string): string | undefined {
 const contentTypes: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon' };
 function contentType(path: string) { const dot = path.lastIndexOf('.'); const ext = (dot >= 0 ? path.slice(dot) : '').toLowerCase(); return contentTypes[ext] ?? 'application/octet-stream'; }
 
+export function generatePairingCode(): string {
+  return randomBytes(16).toString('hex');
+}
+
 export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlService, options: ControlServerOptions = {}): FastifyInstance {
   const runtime = 'control' in runtimeOrControl && 'store' in runtimeOrControl ? runtimeOrControl as RuntimeAssembly : undefined;
   const control = runtime?.control ?? runtimeOrControl as ControlService;
@@ -111,7 +115,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
   void app.register(fastifyCookie);
   const now = options.now ?? (() => Date.now());
   const pairing: PairingState | undefined = options.pairing ? {
-    codeHash: hash(options.pairingCode ?? randomBytes(4).toString('hex')).toString('hex'),
+    codeHash: hash(options.pairingCode ?? generatePairingCode()).toString('hex'),
     expiresAt: now() + (options.pairingTtlMs ?? 5 * 60_000),
     used: false,
     sessions: new Map(),

@@ -21,9 +21,9 @@ npm run build
 npm run test:offline -- --maxWorkers=1 --minWorkers=1
 ```
 
-## 已预实现与待完成
+## 当前实现与待完成
 
-- 已预实现：版本兼容 registry/port、候选 bundle 装配、控制资格及撤权、异步停机所有权保护、压缩帧修复、蓝白控制台调整。
+- 已有框架：版本兼容 registry/port、候选 bundle、撤权和停机、模型上下文注入与 compact、工具结果配对、模型请求重试及控制台。验证以 [当前进度](PROGRESS.md) 为准。
 - 待完成：S01–S09 剩余迁移及 61 项处置——ActionGateway/EffectCoordinator 全链、数据库迁移 5–7、动态 scope/时间、helper 独立 watchdog、真实 26.3 codec/projector、知识 importer、Motor 实机适配及部分 provider/SSE 问题。
 
 现有界面语言为英文，保持一致，不另造营销首页。按用户 frontend-design-style 保留蓝白克制视觉、信息层级、未知计数、状态色、焦点与 reduced-motion。前端已类型检查/构建与展示逻辑验证，**未做浏览器视觉验收**。
@@ -56,7 +56,7 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - `test:web` 只做前端类型检查与构建（`tsc -p web/tsconfig.json` + `vite build`），不启动浏览器。
 - `test:web:e2e` 会 `build` + `build:web` + `playwright test`；**本轮不运行**。
 - `test:windows:offline` 仅跑 `tests/windows`；Windows CI 前提见 `.github/workflows/offline.yml`。
-- `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/client-offline.example.json`，`bridge:protocol` 用 `configs/simulated.json`。
+- `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/bridge-fixture.example.json` 启动本地字节回环，`bridge:protocol` 用 `configs/simulated.json` 查看协议配置而不打开网络。
 
 ## 当前进度与验证
 

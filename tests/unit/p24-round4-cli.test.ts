@@ -178,10 +178,12 @@ describe('Round 4 — serve model-network gate is never inert', () => {
     // With explicit provider selection the gate yields a real configured provider. No model
     // call is made; the startup document reports the factory's effective metadata.
     const db = join(dir, 'provider.sqlite');
+    const keyFile = join(dir, 'key.txt');
+    writeFileSync(keyFile, 'round4-secret-key', { mode: 0o600 });
     const configured = startServe([], [
       '--config', configPath, '--db', db, '--port', '0', '--no-pairing',
       '--provider', 'openai', '--model', 'offline-model',
-      '--base-url', 'http://127.0.0.1:9/v1', '--api-key', 'round4-secret-key',
+      '--base-url', 'http://127.0.0.1:9/v1', '--api-key-file', keyFile,
     ]);
     const ready = await configured.ready;
     expect(ready.provider).toMatchObject({

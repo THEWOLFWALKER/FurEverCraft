@@ -10,13 +10,13 @@ import { createRawTcpRelay } from '../bridge/relay/raw.js';
 import net from 'node:net';
 import { createRuntime } from '../execution/factory.js';
 import { redact } from '../diagnostics/redaction.js';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { randomBytes } from 'node:crypto';
 import type { Server } from 'node:http';
+import { loadProfileConfig } from '../config/profile.js';
 import { getGameVersionProfile, versionProfileSummary } from '../bridge/version-profile.js';
-import { createControlServer } from '../server/index.js';
+import { createControlServer, generatePairingCode } from '../server/index.js';
 import { replayTrace, exportTraceFromStore, readTraceFile, TRACE_REPLAY_LIMITS, type ReplayLimits } from '../diagnostics/trace.js';
 import { collectDoctorReport, unavailableDoctorReport, type DoctorReport } from '../diagnostics/doctor.js';
 import { ProcessSupervisor } from '../bridge/supervisor.js';
@@ -27,7 +27,7 @@ import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
  * Credentials must never arrive as argv values: they are visible in process listings and shell
  * history. Env/file inputs are the only supported sources (FEC-20).
  */
-export const REMOVED_CREDENTIAL_FLAGS = ['--pairing-code', '--cli-bearer', '--token', '--pair-code'] as const;
+export const REMOVED_CREDENTIAL_FLAGS = ['--pairing-code', '--cli-bearer', '--token', '--pair-code', '--api-key'] as const;
 
 /** Returns the first removed credential flag present in argv (including `--flag=value`). */
 export function removedCredentialFlag(argv: string[]): string | undefined {
@@ -57,6 +57,51 @@ function acquireUtilityOwnership(db: string): RuntimeOwnershipLock {
   const ownership = new RuntimeOwnershipLock(db);
   try { ownership.acquire(); } catch (error) { ownershipFailure(db, error); }
   return ownership;
+}
+
+/** Utilities share the serving runtime's ownership lock. Reads use SQLite query_only. */
+function withUtilityStore<T>(db: string | undefined, readonly: boolean, fn: (store: SQLiteStore) => T): T {
+  if (!db || db === ':memory:') throw new Error('runtime-database-required');
+  if (!existsSync(db)) throw new Error(`runtime-database-not-found:${db}`);
+  const ownership = acquireUtilityOwnership(db);
+  let store: SQLiteStore | undefined;
+  try {
+    store = new SQLiteStore(db, { readonly });
+    return fn(store);
+  } finally {
+    try { store?.close(); } finally { ownership.release(); }
+  }
+}
+
+export function runStatusCommand(options: { db?: string }) {
+  return withUtilityStore(options.db, true, store => {
+    const ids = store.db.prepare('SELECT goal_id FROM goals ORDER BY goal_id LIMIT 100').all() as { goal_id: string }[];
+    const executionIds = store.db.prepare('SELECT execution_id FROM executions ORDER BY execution_id LIMIT 100').all() as { execution_id: string }[];
+    const active = store.db.prepare("SELECT 1 FROM goals WHERE status='active' LIMIT 1").get();
+    return {
+      source: 'sqlite', mode: 'read-only', liveSession: false, state: active ? 'active' : 'idle',
+      goals: ids.map(({ goal_id }) => store.getGoal(goal_id)),
+      executions: executionIds.map(({ execution_id }) => store.getExecution(execution_id)),
+    };
+  });
+}
+
+export function runEventsCommand(options: { db?: string; cursor?: string; limit?: number }) {
+  const cursor = options.cursor ?? '0';
+  const limit = options.limit ?? 100;
+  if (!/^\d+$/.test(cursor)) throw new Error('invalid-event-cursor');
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10_000) throw new Error('invalid-event-limit');
+  return withUtilityStore(options.db, true, store => {
+    const events = store.getCriticalEvents(cursor, limit);
+    const availableFrom = String(events[0]?.seq ?? cursor);
+    return { source: 'sqlite', mode: 'read-only', liveSession: false, retainedLiveEvents: false,
+      events, gap: BigInt(availableFrom) > BigInt(cursor) + 1n, availableFrom, next: events.at(-1)?.seq ?? cursor };
+  });
+}
+
+export function runGoalReviseCommand(options: { db?: string; id: string; revision: number; change: string }) {
+  if (!Number.isSafeInteger(options.revision) || options.revision < 0) throw new Error('invalid-goal-revision');
+  return withUtilityStore(options.db, false, store => store.reviseGoal(options.id, options.revision, options.change));
 }
 
 export async function runDemo(db = process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent-phase2-demo.sqlite', scenario?: string) {
@@ -398,22 +443,113 @@ async function listenServer(server: import('fastify').FastifyInstance, host: str
   await server.listen({ port, host });
   const address = server.server.address(); if (!address || typeof address === 'string') throw new Error('server-address-unavailable'); return `http://${host}:${address.port}`;
 }
-export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string }) {
+export type ServePairingResolution = { pairingCode?: string; generated: boolean };
+
+/**
+ * Resolve the pairing code before a serving Runtime takes the storage lock. A generated code is
+ * only usable when it can be shown to the owning terminal; non-interactive stdout therefore
+ * requires an explicit code instead of silently starting an unpaired, unreachable daemon.
+ */
+export function resolveServePairingCode(input: { pairing: boolean; explicit?: string; isTty: boolean; generate?: () => string }): ServePairingResolution {
+  if (!input.pairing) return { generated: false };
+  if (input.explicit !== undefined) {
+    if (!input.explicit.trim()) throw new Error('pairing-code-invalid');
+    return { pairingCode: input.explicit, generated: false };
+  }
+  if (!input.isTty) throw new Error('pairing-code-required:non-tty');
+  return { pairingCode: (input.generate ?? generatePairingCode)(), generated: true };
+}
+
+export type ServeProviderReport = {
+  requested: 'openai' | 'anthropic';
+  model?: string;
+  configured: boolean;
+  networkEnabled: boolean;
+  transport: string;
+};
+
+export type ServeStartupFields = {
+  url: string;
+  profile: string;
+  db: string;
+  pairing: boolean;
+  cliBearer?: string;
+  webRoot?: string;
+  config?: { path: string; profile: string | null; allowModelNetwork: boolean };
+  provider?: ServeProviderReport;
+};
+
+/** Startup JSON. A generated pairing code is disclosed only to an interactive TTY. */
+export function buildServeStartupDocument(fields: ServeStartupFields, options: { generatedPairingCode?: string; isTty: boolean }): string {
+  const emitGeneratedCode = Boolean(options.generatedPairingCode) && options.isTty;
+  const document = {
+    listening: fields.url,
+    profile: fields.profile,
+    db: fields.db,
+    pairing: fields.pairing,
+    ...(emitGeneratedCode ? { pairingCode: options.generatedPairingCode } : {}),
+    cliAccess: fields.cliBearer ? 'bearer-configured' : fields.pairing ? 'pair-with-code' : 'loopback-open',
+    webRoot: fields.webRoot ?? './dist/web',
+    ...(fields.config ? { config: fields.config } : {}),
+    ...(fields.provider ? { provider: fields.provider } : {}),
+  };
+  const redacted = redact(document) as Record<string, unknown>;
+  // `pairingCode` is a redaction key by design; restore only the intentional TTY disclosure.
+  if (emitGeneratedCode) redacted.pairingCode = options.generatedPairingCode;
+  return JSON.stringify(redacted);
+}
+
+export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string }) {
+  const configPath = options.config ? resolve(options.config) : undefined;
+  const profileConfig = configPath ? loadProfileConfig(configPath, 'serve') : undefined;
   const db = options.db ?? process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent.sqlite';
-  const runtime = createRuntime({ profile: (options.profile ?? 'simulated') as 'simulated' | 'simulated-3d' | 'client-offline', db });
   const host = options.host ?? '127.0.0.1';
+  const profile = options.profile ?? profileConfig?.profile ?? 'simulated';
   const pairing = options.pairing ?? true;
-  const explicitPairingCode = options.pairingCode ?? process.env.MINECRAFT_AGENT_PAIRING_CODE;
-  const pairingCode = explicitPairingCode ?? randomBytes(4).toString('hex');
+  const isTty = process.stdout.isTTY === true;
+  const codes = resolveServePairingCode({ pairing, isTty, explicit: options.pairingCode ?? process.env.MINECRAFT_AGENT_PAIRING_CODE });
   const cliBearer = options.cliBearer ?? process.env.MINECRAFT_AGENT_CLI_TOKEN;
-  const server = createControlServer(runtime, { host, pairing, pairingCode, cliBearer, webRoot: options.webRoot, allowedOrigin: options.allowedOrigin });
-  const url = await listenServer(server, host, Number(options.port ?? 3000)); runtime.session.start();
-  // A generated one-time pairing code is printed once to the owning terminal; an explicitly
-  // configured code is not repeated. The CLI bearer and any API key are never logged.
-  console.log(JSON.stringify({ listening: url, profile: options.profile ?? 'simulated', db, pairing, ...(pairing && !explicitPairingCode ? { pairingCode } : {}), cliAccess: cliBearer ? 'bearer-configured' : pairing ? 'pair-with-code' : 'loopback-open', webRoot: options.webRoot ?? './dist/web' }));
-  let closing = false;
-  const close = async () => { if (closing) return; closing = true; await server.close(); await runtime.close(); };
-  process.once('SIGINT', close); process.once('SIGTERM', close); await new Promise<void>(resolve => { const timer = setInterval(() => { if (closing || runtime.control.status().stopping) { clearInterval(timer); void close().then(resolve); } }, 25); });
+  const allowModelNetwork = profileConfig?.allowModelNetwork === true;
+  const provider = options.provider;
+  if (provider !== undefined && provider !== 'openai' && provider !== 'anthropic') throw new Error('config-invalid:provider');
+  if (provider && !allowModelNetwork) throw new Error('model-network-gate-disabled');
+  if (!provider && allowModelNetwork) throw new Error('model-provider-required');
+  const apiKey = options.apiKey ?? process.env.MINECRAFT_AGENT_MODEL_API_KEY;
+  if (provider && !apiKey?.trim()) throw new Error('model-provider-not-configured');
+  if (provider && !options.model?.trim()) throw new Error('model-id-required');
+  const runtime = createRuntime({
+    profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', db,
+    allowModelNetwork, modelProvider: provider, model: options.model, baseUrl: options.baseUrl, apiKey,
+  });
+  let server: ReturnType<typeof createControlServer> | undefined;
+  try {
+    if (provider && (!runtime.providerMetadata.configured || !runtime.providerMetadata.networkEnabled)) {
+      throw new Error('model-provider-not-configured');
+    }
+    server = createControlServer(runtime, { host, pairing, pairingCode: codes.pairingCode, cliBearer, webRoot: options.webRoot, allowedOrigin: options.allowedOrigin });
+    const url = await listenServer(server, host, Number(options.port ?? 3000));
+    runtime.session.start();
+    console.log(buildServeStartupDocument({
+      url, profile, db, pairing, cliBearer, webRoot: options.webRoot,
+      config: configPath ? { path: configPath, profile: profileConfig?.profile ?? null, allowModelNetwork } : undefined,
+      provider: provider ? { requested: provider, ...runtime.providerMetadata, networkEnabled: runtime.providerMetadata.networkEnabled === true } : undefined,
+    }, {
+      isTty, generatedPairingCode: codes.generated ? codes.pairingCode : undefined,
+    }));
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearInterval(timer);
+        process.off('SIGINT', finish);
+        process.off('SIGTERM', finish);
+        resolve();
+      };
+      const timer = setInterval(() => { if (runtime.control.status().stopping) finish(); }, 25);
+      process.once('SIGINT', finish);
+      process.once('SIGTERM', finish);
+    });
+  } finally {
+    try { await server?.close(); } finally { await runtime.close(); }
+  }
 }
 
 /**
@@ -530,7 +666,7 @@ export function main(argv = process.argv) {
     console.error(JSON.stringify(redact({
       error: 'credential-flag-removed',
       flag: removed,
-      message: `The ${removed} flag is no longer accepted because secrets in argv are visible to other processes. Use MINECRAFT_AGENT_PAIRING_CODE / MINECRAFT_AGENT_CLI_TOKEN or --token-file/--pair-code-file.`,
+      message: `The ${removed} flag is no longer accepted because secrets in argv are visible to other processes. Use the corresponding environment variable or --token-file, --pair-code-file, or --api-key-file.`,
     })));
     process.exitCode = 2;
     return Promise.resolve();
@@ -538,16 +674,23 @@ export function main(argv = process.argv) {
   const program = new Command();
   program.name('minecraft-agent').option('--profile <profile>', 'profile', 'simulated').option('--db <path>', 'SQLite path');
   program.command('demo').option('--db <path>').option('--scenario <scenario>').action((options) => { void runDemo(options.db, options.scenario); });
-  program.command('serve').option('--db <path>').option('--host <host>', 'bind host', '127.0.0.1').option('--port <port>', 'bind port', '3000')
+  program.command('serve').option('--db <path>').option('--config <path>', 'strict serve profile config').option('--host <host>', 'bind host', '127.0.0.1').option('--port <port>', 'bind port', '3000')
     .option('--no-pairing', 'disable local pairing (loopback-open development mode)')
     .option('--pair-code-file <path>', 'read the fixed pairing code from a file (never argv)')
     .option('--token-file <path>', 'read the CLI bearer token from a file (never argv)')
     .option('--web-root <path>', 'static build directory', './dist/web')
     .option('--allowed-origin <origin>', 'extra development origin allowed for the web UI')
-    .action((options, command) => {
+    .option('--provider <id>', 'openai or anthropic')
+    .option('--model <model>', 'provider model identifier')
+    .option('--base-url <url>', 'provider API root')
+    .option('--api-key-file <path>', 'read the model API key from a file')
+    .action((_options, command) => {
+      const options = command.optsWithGlobals();
+      if (command.parent?.getOptionValueSource('profile') === 'default') delete options.profile;
       const pairingCode = options.pairCodeFile ? readSecretFile(options.pairCodeFile, 'pairing-code') : process.env.MINECRAFT_AGENT_PAIRING_CODE;
       const cliBearer = options.tokenFile ? readSecretFile(options.tokenFile, 'cli-token') : process.env.MINECRAFT_AGENT_CLI_TOKEN;
-      return runServe({ ...options, pairingCode, cliBearer, profile: command.parent?.opts().profile });
+      const apiKey = options.apiKeyFile ? readSecretFile(options.apiKeyFile, 'model-api-key') : undefined;
+      return runServe({ ...options, pairingCode, cliBearer, apiKey });
     });
   program.command('attach').requiredOption('--url <url>')
     .option('--token-file <path>', 'read the CLI bearer token from a file (defaults to MINECRAFT_AGENT_CLI_TOKEN)')
@@ -559,16 +702,22 @@ export function main(argv = process.argv) {
       const pairCode = options.pairCodeFile ? readSecretFile(options.pairCodeFile, 'pairing-code') : process.env.MINECRAFT_AGENT_PAIRING_CODE;
       return runAttach(options.url, {}, { token, pairCode, subscribe: options.subscribe, cursor: options.cursor });
     });
-  program.command('status').option('--db <path>').action((options, command) => { const db = options.db ?? command.parent?.opts().db ?? process.env.MINECRAFT_AGENT_DB ?? ':memory:'; const runtime = new SessionRuntime(new FakeClientBridge(), new SQLiteStore(db)); try { console.log(JSON.stringify(redact({ simulated: true, status: runtime.store.listGoals().some(g => g.status === 'active') ? 'active' : 'idle', goals: runtime.store.listGoals(), executions: runtime.store.listExecutions() }))); } finally { runtime.store.close(); } });
+  program.command('status').option('--db <path>').action((options, command) => {
+    const db = options.db ?? command.optsWithGlobals().db ?? process.env.MINECRAFT_AGENT_DB;
+    console.log(JSON.stringify(redact(runStatusCommand({ db }))));
+  });
   program.command('doctor').option('--db <path>').action((options, command) => {
     const profile = command.parent?.opts().profile ?? 'simulated';
     const db = options.db ?? command.parent?.opts().db;
     console.log(JSON.stringify(redact(runDoctorCommand({ profile, ...(db ? { db } : {}) }))));
   });
-  program.command('bridge').option('--config <path>', 'profile config').option('--mode <mode>', 'fixture|inspect|service|live', 'fixture').action(async (options) => { const file = resolve(options.config ?? 'configs/client-offline.example.json'); const config = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; const mode = options.mode as string; if (!['fixture', 'inspect', 'service', 'live'].includes(mode)) throw new Error('invalid-bridge-mode'); if (mode === 'live') { if (config.allowMinecraftUpstream !== true) throw new Error('live-mode-requires-explicit-upstream-gate'); throw new Error('live-mode-requires-real-client-environment'); } const profile=getGameVersionProfile(); if (mode === 'inspect') { console.log(JSON.stringify(redact({ mode, source: 'fixture', network: 'disabled', profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile }, config }))); return; }
+  program.command('bridge').option('--config <path>', 'profile config').option('--mode <mode>', 'fixture|inspect|service|live', 'fixture').action(async (options) => { const mode = options.mode as string;
+    const file = resolve(options.config ?? (mode === 'fixture' ? 'configs/bridge-fixture.example.json' : 'configs/client-offline.example.json'));
+    const config = mode === 'fixture' ? loadProfileConfig(file, 'bridge') : JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; if (!['fixture', 'inspect', 'service', 'live'].includes(mode)) throw new Error('invalid-bridge-mode'); if (mode === 'live') { if (config.allowMinecraftUpstream !== true) throw new Error('live-mode-requires-explicit-upstream-gate'); throw new Error('live-mode-requires-real-client-environment'); } const profile=getGameVersionProfile(); if (mode === 'inspect') { console.log(JSON.stringify(redact({ mode, source: 'fixture', network: 'disabled', profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile }, config }))); return; }
+    if (mode === 'fixture' && config.allowMinecraftUpstream !== true) throw new Error('fixture-mode-requires-explicit-upstream-gate');
+    if (mode === 'service' && config.allowMinecraftUpstream !== true) throw new Error('service-mode-requires-explicit-upstream-gate');
     const upstream=net.createServer(socket=>{socket.on('data',chunk=>socket.write(chunk));}); await new Promise<void>((resolve,reject)=>{upstream.once('error',reject);upstream.listen(0,'127.0.0.1',resolve);}); const targetPort=(upstream.address() as import('node:net').AddressInfo).port;
     if (mode === 'service') {
-      if (config.allowMinecraftUpstream !== true) throw new Error('service-mode-requires-explicit-upstream-gate');
       try {
         // The service child owns the relay child + observer; the Runtime/CLI only sees IPC.
         const result = await runBridgeServiceCommand({
@@ -580,10 +729,16 @@ export function main(argv = process.argv) {
       return;
     }
     const relay=createRawTcpRelay({listenHost:'127.0.0.1',listenPort:0,targetHost:'127.0.0.1',targetPort,allowMinecraftUpstream:true});
-    try { await relay.start(); const client=net.createConnection(relay.address.port,'127.0.0.1'); await new Promise<void>((resolve,reject)=>{client.once('connect',resolve);client.once('error',reject);}); const payload=Buffer.from('furevercraft-relay-fixture'); const response=new Promise<Buffer>((resolve,reject)=>{const chunks:Buffer[]=[];client.on('data',chunk=>{chunks.push(Buffer.from(chunk));if(Buffer.concat(chunks).length>=payload.length)resolve(Buffer.concat(chunks));});client.once('error',reject);}); client.write(payload); const echoed=await response; client.end(); if(!echoed.equals(payload)) throw new Error('relay-fixture-byte-mismatch'); console.log(JSON.stringify(redact({mode,source:'fixture',network:'loopback-only',profile:versionProfileSummary(profile),protocol:{legacyCodecFixture:minecraftDataSummary(),target:profile},scenario:{transport:'raw-tcp',echoBytes:echoed.length,byteEquality:true,termination:'none'},sessions:relay.sessions().length}))); } finally { await relay.stop(); await new Promise<void>(resolve=>upstream.close(()=>resolve())); }
+    try { await relay.start(); const client=net.createConnection(relay.address.port,'127.0.0.1'); await new Promise<void>((resolve,reject)=>{client.once('connect',resolve);client.once('error',reject);}); const payload=Buffer.from('furevercraft-relay-fixture'); const response=new Promise<Buffer>((resolve,reject)=>{const chunks:Buffer[]=[];client.on('data',chunk=>{chunks.push(Buffer.from(chunk));if(Buffer.concat(chunks).length>=payload.length)resolve(Buffer.concat(chunks));});client.once('error',reject);}); client.write(payload); const echoed=await response; client.end(); if(!echoed.equals(payload)) throw new Error('relay-fixture-byte-mismatch'); console.log(JSON.stringify(redact({mode,source:'fixture',network:'loopback-only',profile:versionProfileSummary(profile),protocol:{legacyCodecFixture:minecraftDataSummary(),target:profile},config:{path:file,profile:config.profile,allowMinecraftUpstream:config.allowMinecraftUpstream},scenario:{transport:'raw-tcp',echoBytes:echoed.length,byteEquality:true,termination:'none'},sessions:relay.sessions().length}))); } finally { await relay.stop(); await new Promise<void>(resolve=>upstream.close(()=>resolve())); }
   });
-  program.command('goal:revise').requiredOption('--id <goalId>').requiredOption('--revision <revision>').requiredOption('--change <change>').option('--db <path>').action((options) => { const store = new SQLiteStore(options.db ?? process.env.MINECRAFT_AGENT_DB ?? ':memory:'); try { console.log(JSON.stringify(redact(store.reviseGoal(options.id, Number(options.revision), options.change)))); } finally { store.close(); } });
-  program.command('events').option('--cursor <cursor>', 'cursor', '0').option('--limit <limit>', '100').option('--db <path>').action((options) => { const store = new SQLiteStore(options.db ?? process.env.MINECRAFT_AGENT_DB ?? ':memory:'); try { console.log(JSON.stringify(new SessionRuntime(new FakeClientBridge(), store).events.read(options.cursor, Number(options.limit)))); } finally { store.close(); } });
+  program.command('goal:revise').requiredOption('--id <goalId>').requiredOption('--revision <revision>').requiredOption('--change <change>').option('--db <path>').action((options, command) => {
+    const db = options.db ?? command.optsWithGlobals().db ?? process.env.MINECRAFT_AGENT_DB;
+    console.log(JSON.stringify(redact(runGoalReviseCommand({ db, id: options.id, revision: Number(options.revision), change: options.change }))));
+  });
+  program.command('events').option('--cursor <cursor>', 'cursor', '0').option('--limit <limit>', 'limit', '100').option('--db <path>').action((options, command) => {
+    const db = options.db ?? command.optsWithGlobals().db ?? process.env.MINECRAFT_AGENT_DB;
+    console.log(JSON.stringify(redact(runEventsCommand({ db, cursor: options.cursor, limit: Number(options.limit) }))));
+  });
   program.command('trace:export')
     .option('--db <path>')
     .option('--out <path>')
