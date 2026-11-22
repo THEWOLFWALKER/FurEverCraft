@@ -36,6 +36,7 @@ describe('B06 process supervisor', () => {
   it('detects owner loss after the configured heartbeat window', async () => {
     let now = 0;
     const child = new FakeChild();
+    child.exitOnShutdown = true;
     const supervisor = new ProcessSupervisor({ spawn: () => child, now: () => now, ownerLossMs: 1_000 });
     void supervisor.start();
     child.emit('message', { type: 'hello', protocolVersion: 1, process: 'relay', sessionEpoch: 'c', bootEpoch: 'b', capabilities: [] });
@@ -43,6 +44,25 @@ describe('B06 process supervisor', () => {
     now = 999; expect(supervisor.checkOwner()).toMatchObject({ ownerLost: false });
     now = 1_001; expect(supervisor.checkOwner()).toMatchObject({ ownerLost: true, revoked: true });
     expect(supervisor.state).toBe('paused');
+  });
+
+  it('keeps ownership closed when a silent child does not exit after escalation', async () => {
+    let now = 0;
+    const child = new FakeChild();
+    const spawn = () => child;
+    const supervisor = new ProcessSupervisor({ spawn, now: () => now, ownerLossMs: 10, childExitGraceMs: 5 });
+    await supervisor.start();
+    child.emit('message', { type: 'hello', protocolVersion: 1, process: 'relay', sessionEpoch: 'silent', bootEpoch: 'b', capabilities: [] });
+    await new Promise(resolve => setImmediate(resolve));
+    now = 11;
+    const loss = supervisor.checkOwner();
+    expect(loss.ownerLost).toBe(true);
+    await expect(loss.stopped).rejects.toThrow('supervisor-child-exit-unconfirmed');
+    expect(child.killed).toBe(true);
+    await expect(supervisor.start()).rejects.toThrow('supervisor-previous-child-not-retired');
+    await expect(supervisor.stop()).rejects.toThrow('supervisor-child-exit-unconfirmed');
+    child.emit('exit', 0);
+    await supervisor.stop();
   });
 
   it('pauses instead of looping after exceeding the restart budget', async () => {

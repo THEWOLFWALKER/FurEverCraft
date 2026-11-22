@@ -9,6 +9,7 @@ import type { IpcMessage, IpcRequest } from './ipc/protocol.js';
 export type ChildProcessLike = {
   send(message: unknown, callback?: (error: Error | null) => void): boolean;
   on(event: 'message' | 'exit' | 'error', listener: (value?: unknown) => void): unknown;
+  off?(event: 'message' | 'exit' | 'error', listener: (value?: unknown) => void): unknown;
   kill(signal?: string): boolean;
   readonly pid?: number;
 };
@@ -49,6 +50,7 @@ export class ProcessSupervisor {
   private readonly helloWaiters = new Set<(epoch: string) => void>();
   private readonly exitListeners = new Set<(reason: string) => void>();
   private readonly messageListeners = new Set<(message: unknown) => void>();
+  private readonly exitProofRequired = new WeakSet<ChildProcessLike>();
   private readonly expectedExits = new WeakSet<ChildProcessLike>();
   private readonly notifiedExits = new WeakSet<ChildProcessLike>();
   private lastExitReasonValue?: string;
@@ -85,6 +87,7 @@ export class ProcessSupervisor {
     if (this.ownerLossStop) await this.ownerLossStop;
     if (this.stateValue === 'running' || this.stateValue === 'starting') return;
     if (this.stateValue === 'stopped' || this.stateValue === 'stopping') throw new Error('supervisor-stopped');
+    if (this.child) throw new Error('supervisor-previous-child-not-retired');
     this.stateValue = 'starting';
     this.childEpoch = undefined;
     this.childBootEpoch = undefined;
@@ -195,7 +198,8 @@ export class ProcessSupervisor {
     if (this.stateValue !== 'running') return { ownerLost: false, revoked: false };
     if (now - this.lastHeartbeat <= this.ownerLossMs) return { ownerLost: false, revoked: false };
     this.stateValue = 'paused';
-    this.ownerLossStop = this.stopChild('owner-loss').finally(() => { this.ownerLossStop = undefined; });
+    this.ownerLossStop = this.stopChild('owner-loss', true).finally(() => { this.ownerLossStop = undefined; });
+    void this.ownerLossStop.catch(() => undefined);
     return { ownerLost: true, revoked: true, reason: 'owner-heartbeat-expired', stopped: this.ownerLossStop };
   }
 
@@ -243,9 +247,13 @@ export class ProcessSupervisor {
     }
   }
 
-  private async stopChild(reason: string): Promise<void> {
+  private async stopChild(reason: string, requireExit = false): Promise<void> {
     const child = this.child;
-    if (child) this.expectedExits.add(child);
+    if (child) {
+      this.expectedExits.add(child);
+      if (requireExit) this.exitProofRequired.add(child);
+      requireExit = this.exitProofRequired.has(child);
+    }
     const epoch = this.childEpoch;
     this.childEpoch = undefined;
     this.childBootEpoch = undefined;
@@ -255,7 +263,8 @@ export class ProcessSupervisor {
     // nothing graceful to wait for. Otherwise give the child a bounded window to flush and exit
     // before falling back to kill (the relay entry also treats SIGTERM as a graceful stop).
     if (!epoch) {
-      try { child.kill(); } catch { /* best effort */ }
+      if (requireExit) await this.killAndVerifyExit(child);
+      else { try { child.kill(); } catch { /* best effort */ } }
       if (this.child === child) this.child = undefined;
       return;
     }
@@ -267,9 +276,29 @@ export class ProcessSupervisor {
       child.on('error', () => finish(true));
     });
     try { child.send({ type: 'request', protocolVersion: 1, requestId: `stop-${reason}`, sessionEpoch: epoch, command: 'shutdown', payload: {}, timeoutMs: 1_000 } satisfies IpcMessage, () => undefined); } catch { /* fall through to kill */ }
-    if (!await exited) { try { child.kill(); } catch { /* best effort */ } }
+    if (!await exited || this.child === child) {
+      if (requireExit && this.child === child) {
+        await this.killAndVerifyExit(child);
+      } else if (this.child === child) {
+        try { child.kill(); } catch { /* best effort */ }
+      }
+    }
     if (this.child === child) this.child = undefined;
   }
+
+  private killAndVerifyExit(child: ChildProcessLike): Promise<void> {
+    const forced = new Promise<void>((resolve, reject) => {
+      const onExit = () => { clearTimeout(timeout); resolve(); };
+      const timeout = setTimeout(() => {
+        child.off?.('exit', onExit);
+        reject(new Error('supervisor-child-exit-unconfirmed'));
+      }, Math.max(50, this.childExitGraceMs));
+      child.on('exit', onExit);
+    });
+    try { child.kill('SIGKILL'); } catch { /* Only an observed exit settles retirement. */ }
+    return forced;
+  }
+
 }
 
 function isHello(value: unknown): value is { type: 'hello'; sessionEpoch: string; bootEpoch?: string } {
