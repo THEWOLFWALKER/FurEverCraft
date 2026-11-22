@@ -1,5 +1,6 @@
 import { ControlAuthority, type ControlDecision, type ControlReadiness } from '../../execution/control-authority.js';
 import { redact } from '../../diagnostics/redaction.js';
+import type { OwnerLossResult } from '../supervisor.js';
 import { BoundedIpcOutbox, type IpcMessageLike } from './ipc-outbox.js';
 
 /**
@@ -19,6 +20,8 @@ export type RelayMonitor = {
   readonly pid?: number;
   onExit(listener: (reason: string) => void): () => void;
   waitForHello?(timeoutMs?: number): Promise<string>;
+  checkOwner?(): OwnerLossResult;
+  readonly heartbeatIntervalMs?: number;
 };
 
 export type ObserverMonitor = {
@@ -92,6 +95,8 @@ export class BridgeService {
   private stateValue: BridgeServiceState = 'idle';
   private readonly authority: ControlAuthority;
   private stopPromise?: Promise<void>;
+  private startPromise?: Promise<void>;
+  private ownerWatch?: ReturnType<typeof setInterval>;
   private releasePromise?: Promise<void>;
   private readonly restarts: number[] = [];
   private lastDelayMs?: number;
@@ -138,26 +143,56 @@ export class BridgeService {
     return () => this.eventListeners.delete(listener);
   }
 
-  async start(): Promise<void> {
-    if (this.stateValue === 'running' || this.stateValue === 'starting') return;
-    if (this.stateValue === 'stopped' || this.stateValue === 'stopping') throw new Error('bridge-service-stopped');
+  start(): Promise<void> {
+    if (this.isStopping()) return Promise.reject(new Error('bridge-service-stopped'));
+    if (this.startPromise) return this.startPromise;
+    if (this.stateValue === 'running') return Promise.resolve();
+    this.startPromise = this.startOwned().finally(() => { this.startPromise = undefined; });
+    return this.startPromise;
+  }
+
+  private async startOwned(): Promise<void> {
     this.stateValue = 'starting';
     this.emitState();
     try {
       await Promise.resolve(this.options.observer?.start());
+      if (this.isStopping()) throw new Error('bridge-service-stopped');
       if (this.options.relay) {
         await this.options.relay.start();
         if (this.options.relay.waitForHello) await this.options.relay.waitForHello(this.options.helloTimeoutMs ?? 5_000);
       }
+      if (this.isStopping()) throw new Error('bridge-service-stopped');
       this.stateValue = 'running';
+      this.startOwnerWatch();
       this.log('info', 'service-started', { relay: this.options.relay?.state });
       this.emitState();
     } catch (error) {
-      this.stateValue = 'failed';
-      this.log('error', 'service-start-failed', { error: errorText(error) });
-      this.emitState();
+      if (!this.isStopping()) {
+        this.stateValue = 'failed';
+        this.log('error', 'service-start-failed', { error: errorText(error) });
+        this.emitState();
+      }
       throw error;
     }
+  }
+
+  /** A silent live child must lose admission even if the process never exits by itself. */
+  private startOwnerWatch(): void {
+    const relay = this.options.relay;
+    if (!relay?.checkOwner || this.ownerWatch) return;
+    this.ownerWatch = setInterval(() => {
+      if (this.stateValue !== 'running' && this.stateValue !== 'degraded') return;
+      const loss = relay.checkOwner!();
+      if (!loss.ownerLost) return;
+      const reason = loss.reason ?? 'owner-heartbeat-expired';
+      this.stateValue = 'degraded';
+      void this.revokeControl(reason);
+      this.emitState();
+      void (loss.stopped ?? Promise.resolve()).then(() => {
+        if (!this.isStopping()) void this.scheduleRestart();
+      }, () => { if (!this.isStopping()) this.onObserverFailure('relay-retirement-failed'); });
+    }, relay.heartbeatIntervalMs ?? 250);
+    this.ownerWatch.unref?.();
   }
 
   /** Re-evaluate trusted evidence; a reason string is not an authorization credential. */
@@ -248,6 +283,8 @@ export class BridgeService {
   private async stopOwned(reason: string): Promise<void> {
     if (this.stateValue === 'stopped') return;
     this.stateValue = 'stopping';
+    if (this.ownerWatch) clearInterval(this.ownerWatch);
+    this.ownerWatch = undefined;
     this.emitState();
     const release = this.revokeControl(`stop:${reason}`);
     const graceMs = this.options.shutdownGraceMs ?? 3_000;
@@ -385,6 +422,7 @@ export class BridgeService {
     try {
       await this.options.relay?.start();
       if (this.options.relay?.waitForHello) await this.options.relay.waitForHello(this.options.helloTimeoutMs ?? 5_000);
+      if (this.isStopping()) return false;
       this.stateValue = 'running';
       this.log('info', 'relay-restarted', { attempt, delayMs });
       this.emitState();
@@ -392,7 +430,7 @@ export class BridgeService {
     } catch (error) {
       this.log('error', 'relay-restart-failed', { attempt, error: errorText(error) });
       // A failed explicit start is itself an unexpected child failure; try again within budget.
-      return this.doRestart();
+      return this.isStopping() ? false : this.doRestart();
     }
   }
 

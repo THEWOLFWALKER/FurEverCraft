@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { BridgeService, type HelperMonitor, type ObserverMonitor, type RelayMonitor } from '../../src/bridge/service/orchestrator.js';
 import { BoundedIpcOutbox } from '../../src/bridge/service/ipc-outbox.js';
 
@@ -109,6 +109,40 @@ describe('P09 process orchestration', () => {
     relay.emitExit('unexpected-exit');
     await flush();
     expect(service.status()).toMatchObject({ admissionOpen: false, controlRevoked: true });
+  });
+
+  it('revokes control when a live relay goes silent and awaits retirement before restarting', async () => {
+    vi.useFakeTimers();
+    const relay = new FakeRelay();
+    const helper = new FakeHelper();
+    let retire!: () => void;
+    const stopped = new Promise<void>(resolve => { retire = resolve; });
+    const monitored = Object.assign(relay, {
+      heartbeatIntervalMs: 20,
+      checkOwner: vi.fn().mockReturnValueOnce({ ownerLost: true, revoked: true, reason: 'owner-heartbeat-expired', stopped })
+        .mockReturnValue({ ownerLost: false, revoked: false }),
+    });
+    const service = new BridgeService({ relay: monitored, helper, backoffBaseMs: 1, controlReadiness: () => ({ ready: true, reasons: [] }) });
+    try {
+      await service.start();
+      expect(service.armControl().allowed).toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(relay.starts).toBe(1);
+      expect(helper.releases).toBe(1);
+      expect(service.status()).toMatchObject({ state: 'degraded', admissionOpen: false });
+      retire();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(relay.starts).toBe(2);
+      expect(service.status()).toMatchObject({ state: 'running', admissionOpen: false });
+      await service.stop();
+      const checks = monitored.checkOwner.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(monitored.checkOwner).toHaveBeenCalledTimes(checks);
+    } finally {
+      retire();
+      await service.stop();
+      vi.useRealTimers();
+    }
   });
 
   it('keeps a bounded IPC queue, reports overflow and drains in order', async () => {

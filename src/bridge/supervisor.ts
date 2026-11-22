@@ -26,12 +26,13 @@ export type SupervisorOptions = {
   childExitGraceMs?: number;
 };
 
-export type OwnerLossResult = { ownerLost: boolean; revoked: boolean; reason?: string };
+export type OwnerLossResult = { ownerLost: boolean; revoked: boolean; reason?: string; stopped?: Promise<void> };
 type PendingRequest = { timer: ReturnType<typeof setTimeout>; resolve: (value: unknown) => void; reject: (error: Error) => void; epoch?: string };
 
 export class ProcessSupervisor {
   readonly ownerEpoch = `owner_${randomUUID()}`;
   private child?: ChildProcessLike;
+  private ownerLossStop?: Promise<void>;
   private childEpoch?: string;
   private childBootEpoch?: string;
   private stateValue: SupervisorState = 'idle';
@@ -53,7 +54,7 @@ export class ProcessSupervisor {
   private lastExitReasonValue?: string;
 
   constructor(private readonly options: SupervisorOptions) {
-    this.now = options.now ?? (() => Date.now());
+    this.now = options.now ?? (() => performance.now());
     this.maxRestarts = options.maxRestarts ?? 3;
     this.restartWindowMs = options.restartWindowMs ?? 60_000;
     this.ownerLossMs = options.ownerLossMs ?? 1_000;
@@ -81,6 +82,7 @@ export class ProcessSupervisor {
   }
 
   async start(): Promise<void> {
+    if (this.ownerLossStop) await this.ownerLossStop;
     if (this.stateValue === 'running' || this.stateValue === 'starting') return;
     if (this.stateValue === 'stopped' || this.stateValue === 'stopping') throw new Error('supervisor-stopped');
     this.stateValue = 'starting';
@@ -110,7 +112,8 @@ export class ProcessSupervisor {
           message.ok ? waiter.resolve(message.result) : waiter.reject(new Error(message.error?.code ?? 'ipc-request-failed'));
         }
       }
-      this.lastHeartbeat = this.now();
+      if (message && typeof message === 'object' && 'sessionEpoch' in message && this.childEpoch
+        && message.sessionEpoch === this.childEpoch) this.lastHeartbeat = this.now();
     });
     child.on('exit', () => {
       if (this.child === child) { this.child = undefined; if (this.stateValue !== 'stopping' && this.stateValue !== 'stopped') this.stateValue = 'failed'; }
@@ -192,8 +195,8 @@ export class ProcessSupervisor {
     if (this.stateValue !== 'running') return { ownerLost: false, revoked: false };
     if (now - this.lastHeartbeat <= this.ownerLossMs) return { ownerLost: false, revoked: false };
     this.stateValue = 'paused';
-    void this.stopChild('owner-loss');
-    return { ownerLost: true, revoked: true, reason: 'owner-heartbeat-expired' };
+    this.ownerLossStop = this.stopChild('owner-loss').finally(() => { this.ownerLossStop = undefined; });
+    return { ownerLost: true, revoked: true, reason: 'owner-heartbeat-expired', stopped: this.ownerLossStop };
   }
 
   /** Restart with a 3-per-60s budget; exceeding it pauses instead of looping. */
@@ -212,7 +215,7 @@ export class ProcessSupervisor {
   async stop(reason = 'quit'): Promise<void> {
     if (this.stateValue === 'stopped') return;
     this.stateValue = 'stopping';
-    await this.stopChild(reason);
+    await (this.ownerLossStop ?? this.stopChild(reason));
     this.stateValue = 'stopped';
   }
 
