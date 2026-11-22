@@ -78,7 +78,11 @@ describe('S08 FEC-58: trace:export is read-only and lock-free', () => {
     try {
       // The exporter never calls listEffects(); it pages the table and respects maxEffects.
       let wholeTableReads = 0;
-      const paged = { ...store, listEffects: () => { wholeTableReads += 1; return store.listEffects(); } };
+      const paged = {
+        getCriticalEvents: store.getCriticalEvents.bind(store),
+        listEffectsPage: store.listEffectsPage.bind(store),
+        listEffects: () => { wholeTableReads += 1; return store.listEffects(); },
+      };
       const document = exportTraceFromStore(paged, { maxEffects: 25, maxRecords: 10 });
       expect(document.effects).toHaveLength(25);
       expect(wholeTableReads).toBe(0);
@@ -133,10 +137,13 @@ describe('S08 FEC-20: CLI refuses plaintext credentials in argv', () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
     const exit = process.exitCode;
     const secret = 'super-secret-pairing-value';
-    await main(['node', 'main.js', 'serve', '--pairing-code', secret]);
-    errorLog.mockRestore();
-    process.exitCode = exit;
-    expect(process.exitCode).toBe(2);
+    try {
+      await main(['node', 'main.js', 'serve', '--pairing-code', secret]);
+      expect(process.exitCode).toBe(2);
+    } finally {
+      errorLog.mockRestore();
+      process.exitCode = exit;
+    }
     const output = logged.join('\n');
     expect(output).toContain('credential-flag-removed');
     expect(output).toContain('--pairing-code');

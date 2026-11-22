@@ -261,7 +261,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
   // The P21 doctor report is a read-only view over the same attached Runtime. It goes through
   // the same pairing/bearer/Origin policy as every other read and is redacted before transmission.
   app.get('/api/v1/doctor', async (request, reply) => { if (!authorizeRequest(request, reply)) return reply; return redact(control.diagnostics()); });
-  app.get('/api/v1/config', async (request, reply) => { if (!authorizeRequest(request, reply)) return reply; return redact({ provider: control.provider(), profile: control.capabilities().profile, pairing: Boolean(pairing), cliAccess: options.cliBearer ? 'configured' : 'not-configured' }); });
+  app.get('/api/v1/config', async (request, reply) => { if (!authorizeRequest(request, reply)) return reply; const { profile, serverProfileId, runtimeProfile } = control.capabilities(); return redact({ provider: control.provider(), profile, serverProfileId, runtimeProfile, pairing: Boolean(pairing), cliAccess: options.cliBearer ? 'configured' : 'not-configured' }); });
   app.get('/api/v1/events', async (request, reply) => {
     if (!authorizeRequest(request, reply)) return reply;
     const query = request.query as { cursor?: string; limit?: string; filter?: string };
@@ -521,6 +521,9 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
           }
           return;
         }
+        // The read may have scanned records outside the current body scope. Advance
+        // past them only after every visible frame in this page has been written.
+        position = read.scannedCursor;
       } catch { finish(); }
     }, options.pollMs ?? 250);
     heartbeat = setInterval(() => {

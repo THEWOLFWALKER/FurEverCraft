@@ -6,7 +6,7 @@ import { createRuntime } from '../../src/execution/factory.js';
 import { SQLiteStore } from '../../src/persistence/store.js';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { ManualClock, type BodyContext } from '../../src/contracts/index.js';
-import { commandScopeOf } from '../../src/control/service.js';
+import { commandScopeFor } from '../../src/control/service.js';
 import { createControlServer } from '../../src/server/index.js';
 import { collectDoctorReport } from '../../src/diagnostics/doctor.js';
 import { exportTraceFromStore } from '../../src/diagnostics/trace.js';
@@ -171,6 +171,21 @@ describe('Round 3 — control reads and SSE snapshots are stable-scope filtered'
   });
 });
 
+it('filters live and durable event payloads against the current body scope', async () => {
+  const bridge = new FakeClientBridge(12, { context: bodyA });
+  const runtime = createRuntime({ bridge });
+  try {
+    const a = runtime.session.events.publish('scope.fixture', { world: 'A' }, true, bodyA);
+    const b = runtime.session.events.publish('scope.fixture', { world: 'B' }, false, bodyB);
+    expect(runtime.control.events('0', 10, 'scope.fixture').events.map(event => event.eventId)).toEqual([a.eventId]);
+    Object.assign(bridge.context, bodyB);
+    const tool = await runtime.router.invoke({ id: 'read-scope', name: 'read_events', arguments: JSON.stringify({ filter: 'scope.fixture' }) });
+    expect(tool).toMatchObject({ ok: true, result: { events: [{ eventId: b.eventId }] } });
+  } finally {
+    await runtime.close();
+  }
+});
+
 describe('Round 3 — command receipt scope includes world and dimension', () => {
   it('executes the same requestId again in another dimension with a distinct durable receipt', async () => {
     const { dir, db } = tempDb();
@@ -181,13 +196,14 @@ describe('Round 3 — command receipt scope includes world and dimension', () =>
       const requestA = { requestId: 'reused-request', command: 'goal.set' as const, payload: { goalId: 'goal-receipt-a', text: 'one' } };
       const first = await runtime.control.command(requestA);
       expect(first.state).toBe('terminal');
-      const scopeA = commandScopeOf(bridge.context);
+      const scopeA = commandScopeFor(bridge.context);
       const receiptA = runtime.store.getActionReceipt(scopeA, 'reused-request');
       expect(receiptA).toMatchObject({ status: 'completed' });
-      expect(runtime.store.getGoal('goal-receipt-a')?.revision).toBe(1);
+      const firstGoal = runtime.store.getGoal('goal-receipt-a');
+      expect(firstGoal).toMatchObject({ revision: 1, context: { dimensionId: 'overworld' } });
 
       bridge.context.dimension = 'the_nether';
-      const scopeB = commandScopeOf(bridge.context);
+      const scopeB = commandScopeFor(bridge.context);
       expect(scopeB).not.toBe(scopeA);
       // Control reads follow the current body scope immediately after the dimension change.
       expect(runtime.control.goals().map(goal => goal.goal_id)).toEqual([]);
@@ -204,14 +220,14 @@ describe('Round 3 — command receipt scope includes world and dimension', () =>
       const hijack = await runtime.control.command({ requestId: 'hijack-scope', command: 'goal.set', payload: { goalId: 'goal-receipt-a', text: 'overwrite' } });
       expect(hijack.state).toBe('rejected');
       expect(hijack.code).toContain('goal-scope-mismatch');
-      expect(runtime.store.getGoal('goal-receipt-a')).toMatchObject({ revision: 1, context: { dimension: 'overworld' } });
+      expect(runtime.store.getGoal('goal-receipt-a')).toEqual(firstGoal);
 
       // The new dimension's receipt replays only in the new dimension.
       const replayB = await runtime.control.command({ ...requestA, payload: { goalId: 'goal-receipt-b', text: 'one' } });
       expect(replayB.state).toBe('terminal');
       expect(runtime.store.getGoal('goal-receipt-b')?.revision).toBe(1);
       // The foreign-scope goal from dimension A was never overwritten by the new scope.
-      expect(runtime.store.getGoal('goal-receipt-a')?.context).toMatchObject({ dimension: 'overworld' });
+      expect(runtime.store.getGoal('goal-receipt-a')).toEqual(firstGoal);
     } finally {
       runtime.close();
       rmSync(dir, { recursive: true, force: true });

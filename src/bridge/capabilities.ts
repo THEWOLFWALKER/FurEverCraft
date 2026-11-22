@@ -1,3 +1,5 @@
+import { sameStableScope } from '../contracts/context.js';
+import { FakeClientBridge } from './fake/index.js';
 import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
 
 export type PlaceReceipt = { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number };
@@ -25,4 +27,19 @@ export interface ClientBridgeCapabilities {
   collectNearby?(): { accepted: boolean; commandId: string; collected: number; items: string[] };
   /** Optional remembered-place lookup for return_to_place. */
   findPlace?(placeId: string): { x: number; y: number } | undefined;
+}
+
+/** The in-process fixture has an explicit local account when older fixture rows omit it. */
+export function matchesBridgeScope(context: unknown, bridge: ClientBridgeCapabilities): boolean {
+  if (!context || typeof context !== 'object' || Array.isArray(context)) return false;
+  const scoped = context as Record<string, unknown>;
+  if (typeof scoped.serverProfileId !== 'string' || typeof scoped.worldGenerationId !== 'string'
+    || (typeof scoped.dimension !== 'string' && typeof scoped.dimensionId !== 'string')
+    || (scoped.accountId !== undefined && typeof scoped.accountId !== 'string')) return false;
+  const identity = scoped as Partial<BodyContext>;
+  if (!(bridge instanceof FakeClientBridge)) return sameStableScope(identity, bridge.context);
+  return sameStableScope(
+    { ...identity, accountId: identity.accountId ?? 'local' },
+    { ...bridge.context, accountId: bridge.context.accountId ?? 'local' },
+  );
 }

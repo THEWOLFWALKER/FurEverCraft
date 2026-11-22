@@ -93,7 +93,7 @@ export function createScopedGoalSelector<T extends ScopedGoalRow>(goalsSource: (
 }
 
 export class GoalManager {
-  constructor(private readonly store: SQLiteStore, private readonly events: EventHub) {}
+  constructor(private readonly store: SQLiteStore, private readonly events: EventHub, private readonly currentContext?: () => unknown) {}
   propose(input: { goalId?: string; text: string; nodes?: TaskNode[]; priority?: number; completion?: string; context?: unknown }) {
     const goalId = input.goalId ?? nextId('goal'); const nodes = input.nodes ?? [];
     if (nodes.length > 32) throw new Error('task-budget-exceeded');
@@ -104,7 +104,7 @@ export class GoalManager {
     const goal: GoalSpec = { goalId, text: input.text, revision: 0, nodes, priority: input.priority ?? 0, budget: { maxNodes: 32, used: 0 }, completion: input.completion };
     // A scope is saved as provided; an unresolved/absent identity is persisted as unresolved and
     // therefore can never be selected by a scoped wake.
-    this.store.saveGoal({ goalId, revision: 0, status: 'active', text: input.text, context: input.context ?? 'simulated' });
+    this.store.saveGoal({ goalId, revision: 0, status: 'active', text: input.text, context: input.context ?? this.currentContext?.() });
     this.events.publish('goal.proposed', goal, true); return goal;
   }
   revise(goalId: string, expectedRevision: number, text: string) { const result = this.store.reviseGoal(goalId, expectedRevision, text); this.events.publish('goal.revised', { goalId, revision: result?.revision }, true); return result; }

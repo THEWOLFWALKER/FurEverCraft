@@ -28,17 +28,18 @@ export class EventHub {
   subscribe(listener: (event: Event) => void) { this.subscribers.add(listener); return () => this.subscribers.delete(listener); }
   /** Highest sequence assigned so far, including non-durable events. Used to build SSE snapshots. */
   head(): string { return this.seq.toString(); }
-  read(after = '0', limit = 100, filter?: string): EventRead {
+  read(after = '0', limit = 100, filter?: string, visible?: (event: Event) => boolean): EventRead {
     if (!/^\d+$/.test(after)) throw new Error('invalid-event-cursor');
     if (!Number.isInteger(limit) || limit < 1 || limit > 10000) throw new Error('invalid-event-limit');
     const cursor = BigInt(after);
-    const durable = this.store?.getCriticalEvents(after, Number(this.seq - cursor > BigInt(this.capacity) ? this.capacity : this.seq - cursor)) as Event[] ?? [];
+    const unread = this.seq > cursor ? this.seq - cursor : 0n;
+    const durable = this.store?.getCriticalEvents(after, Number(unread > BigInt(this.capacity) ? this.capacity : unread)) as Event[] ?? [];
     const retained = this.events.filter(e => BigInt(e.seq) > cursor);
     const bySeq = new Map<string, Event>();
     for (const event of [...durable, ...retained]) bySeq.set(event.seq, event);
     const all = [...bySeq.values()].sort((a, b) => (BigInt(a.seq) < BigInt(b.seq) ? -1 : 1));
     const scanned = all.filter(e => BigInt(e.seq) > cursor);
-    const matching = filter ? scanned.filter(e => e.kind === filter) : scanned;
+    const matching = scanned.filter(event => (!filter || event.kind === filter) && (!visible || visible(event)));
     const events = matching.slice(0, limit);
     const scannedCursor = events.length === limit ? events.at(-1)!.seq : scanned.at(-1)?.seq ?? after;
     const matchingRetained = filter ? this.events.filter(event => event.kind === filter) : this.events;

@@ -1,9 +1,10 @@
+import { matchesBridgeScope } from '../bridge/capabilities.js';
 import { z } from 'zod';
 import { nextId, type BodyContext } from '../contracts/index.js';
 import type { ModelMessage, ModelProvider, ToolCall } from '../providers/scripted/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
-import { Executor, type InputArbiter, type Progress } from '../execution/runtime.js';
+import { Executor, leaseContextEpoch, type InputArbiter, type Progress } from '../execution/runtime.js';
 import { skillRequiresInput, type AdmissionDecision, type ExecutionAdmission } from '../execution/admission.js';
 import { ActionGateway, type ManagedEffect } from '../execution/action-gateway.js';
 import type { EffectOutcome } from '../execution/effect-coordinator.js';
@@ -106,7 +107,8 @@ export class ToolRouter {
   private readonly memory?: MemoryService;
   private readonly knowledge?: KnowledgeService;
   private readonly lifecycle?: SkillLifecycle;
-  private readonly memoryScope: MemoryScope;
+  private readonly explicitMemoryScope?: MemoryScope;
+  private get memoryScope(): MemoryScope { return this.explicitMemoryScope ?? memoryScopeOf(this.bridge.context); }
   private readonly nav?: ToolRouterExtras['nav'];
   private readonly motor?: MotorFactory;
   /** The single write entry point every skill registers effects through (S04). */
@@ -122,7 +124,7 @@ export class ToolRouter {
     this.lifecycle = extras.lifecycle;
     this.nav = extras.nav;
     this.motor = extras.motor;
-    this.memoryScope = extras.memoryScope ?? memoryScopeOf(bridge.context);
+    this.explicitMemoryScope = extras.memoryScope;
   }
   /** One shared classifier: read | write | control-write, including dynamic start_skill. */
   classifyTool(call: ToolCall): ToolClass {
@@ -133,6 +135,8 @@ export class ToolRouter {
     const all = skillManifests.map(manifest => manifest.id as string);
     const body = getAttachedBodyAdapter(this.bridge);
     return all.filter(id => {
+      const gate = this.admission?.check({ skillId: id });
+      if (gate && !gate.ok && gate.code === 'input-disabled') return false;
       // A 3D adapter is the body for movement/exploration/gather skills. Only the
       // methods and capabilities it actually declares make a skill available.
       if (body) {
@@ -146,7 +150,7 @@ export class ToolRouter {
       if (id === 'collect_nearby') return Boolean(this.bridge.collectNearby);
       if (id === 'return_to_place') return Boolean(this.memory || this.bridge.findPlace);
       // navigate_to requires x/y/z and is served only by the 3D adapter path.
-      if (id === 'navigate_to') return false;
+      if (id === 'navigate_to' || id === 'explore_area') return false;
       if (id === 'send_chat') return Boolean(this.bridge.dispatchChat);
       return true;
     });
@@ -195,6 +199,8 @@ export class ToolRouter {
         case 'query_local_world': {
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
+            const epoch = leaseContextEpoch(this.bridge.context);
+            const scope = this.memoryScope;
             let observation;
             try { observation = await body.observe(); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
@@ -229,9 +235,18 @@ export class ToolRouter {
           break;
         }
         // A missing backing service must report failure, not a successful undefined.
-        case 'get_execution': if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' }; result = this.store.getExecution(String(args.executionId)); if (!result) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' }; break;
-        case 'read_events': if (!this.events) return { callId: call.id, name: call.name, ok: false, error: 'events-unavailable' }; result = this.events.read(String(args.cursor ?? '0'), Number(args.limit ?? 100), args.filter as string | undefined); break;
-        case 'revise_goal': if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' }; result = this.store.reviseGoal(String(args.goalId), Number(args.expectedRevision), String(args.change)); break;
+        case 'get_execution': if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' }; result = this.store.getExecution(String(args.executionId)); if (!result || !matchesBridgeScope((result as { context?: unknown }).context, this.bridge)) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' }; break;
+        case 'read_events': if (!this.events) return { callId: call.id, name: call.name, ok: false, error: 'events-unavailable' }; result = this.events.read(String(args.cursor ?? '0'), Number(args.limit ?? 100), args.filter as string | undefined, event => matchesBridgeScope(event.context, this.bridge)); break;
+        case 'revise_goal': {
+          if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' };
+          const goalId = String(args.goalId);
+          const goal = this.store.getGoal(goalId);
+          if (!goal || !matchesBridgeScope(goal.context, this.bridge)) {
+            return { callId: call.id, name: call.name, ok: false, error: 'goal-scope-mismatch' };
+          }
+          result = this.store.reviseGoal(goalId, Number(args.expectedRevision), String(args.change));
+          break;
+        }
         case 'query_memory': if (!this.memory) return { callId: call.id, name: call.name, ok: false, error: 'memory-unavailable' }; result = { scope: { ...this.memoryScope }, spatial: this.memory.querySpatial({ ...(args as { limit?: number; cursor?: string }), scope: this.memoryScope }), episodic: this.memory.queryEpisodic({ ...(args as { limit?: number; cursor?: string }), scope: this.memoryScope }) }; break;
         case 'query_knowledge_facts':
         case 'query_knowledge_sources':
@@ -252,14 +267,19 @@ export class ToolRouter {
             // to a witnessed pose (including z), not to model-supplied coordinates. The witness is
             // the observation's own revision/pose (a real identifier), never the model's claim.
             // A body that cannot observe fails closed instead of downgrading the place to unverified.
+            const epoch = leaseContextEpoch(this.bridge.context);
+            const scope = this.memoryScope;
             let observation;
             try { observation = await body.observe(); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
+            if (epoch !== leaseContextEpoch(this.bridge.context)) {
+              return { callId: call.id, name: call.name, ok: false, error: 'observation-context-changed' };
+            }
             result = this.memory.rememberPlaceFromObservation({
-              placeId, context: this.memoryScope,
+              placeId, context: scope,
               observation: {
                 source: placeObservationSource(observation.source), pose: { ...observation.pose },
-                evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope: this.memoryScope,
+                evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope,
               },
               payload: args.payload, provenance: { source: 'body-observation' },
             });
@@ -274,6 +294,9 @@ export class ToolRouter {
           const skill = String(args.skill);
           const implementation = skillImplementations[skill as keyof typeof skillImplementations];
           if (!implementation || !this.executor || !this.store) return { callId: call.id, name: call.name, ok: false, error: 'unsupported-skill' };
+          if (skill === 'explore_area' && !getAttachedBodyAdapter(this.bridge)) {
+            return { callId: call.id, name: call.name, ok: false, error: 'skill-unavailable' };
+          }
           const executeArgs = skill === 'navigate_to' ? { x: Number(args.x), y: Number(args.y), z: Number(args.z) }
             : skill === 'place_one' || skill === 'look_at' || skill === 'dig_one' ? { x: Number(args.x), y: Number(args.y) }
             : skill === 'send_chat' ? String(args.text)
@@ -306,7 +329,7 @@ export class ToolRouter {
         case 'cancel_execution': {
           if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' };
           const target = this.store.getExecution(String(args.executionId));
-          if (!target) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' };
+          if (!target || !matchesBridgeScope(target.context, this.bridge)) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' };
           this.executor?.cancel(String(args.executionId));
           result = { canceled: args.executionId, status: this.store.getExecution(String(args.executionId))?.status };
           break;

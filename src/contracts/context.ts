@@ -114,6 +114,13 @@ export function resolveStableScope(context: Partial<BodyContext> | undefined): S
   };
 }
 
+/** Compare durable identities. Unresolved records cannot authorize access. */
+export function sameStableScope(left: Partial<BodyContext> | undefined, right: Partial<BodyContext> | undefined): boolean {
+  const a = resolveStableScope(left);
+  const b = resolveStableScope(right);
+  return a.status === 'resolved' && b.status === 'resolved' && canonicalScopeKey(a.scope) === canonicalScopeKey(b.scope);
+}
+
 /**
  * Tracks the current session context. The provider is the only source of scope for tools;
  * the model can never choose it. A world/account/dimension change invalidates the previous

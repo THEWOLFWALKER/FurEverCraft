@@ -100,6 +100,7 @@ export type TraceRecorderOptions = {
   capacity?: number;
   /** Alias for capacity (the policy field name). */
   maxRecords?: number;
+  maxEffects?: number;
   maxRecordBytes?: number;
   maxBytes?: number;
   retentionMs?: number;
@@ -137,6 +138,7 @@ function categoryOf(kind: string): TraceCategory {
 
 export class TraceRecorder {
   private readonly capacity: number;
+  private readonly effectCapacity: number;
   private readonly maxRecordBytes: number;
   private readonly maxBytes: number;
   private readonly retentionMs: number;
@@ -154,6 +156,7 @@ export class TraceRecorder {
   constructor(capacityOrOptions: number | TraceRecorderOptions = {}) {
     const options: TraceRecorderOptions = typeof capacityOrOptions === 'number' ? { capacity: capacityOrOptions } : capacityOrOptions;
     this.capacity = Math.max(1, Math.floor(options.capacity ?? options.maxRecords ?? DEFAULT_TRACE_POLICY.maxRecords));
+    this.effectCapacity = options.maxEffects ?? this.capacity;
     this.maxRecordBytes = Math.max(256, Math.floor(options.maxRecordBytes ?? DEFAULT_TRACE_POLICY.maxRecordBytes));
     this.maxBytes = Math.max(this.maxRecordBytes, Math.floor(options.maxBytes ?? DEFAULT_TRACE_POLICY.maxBytes));
     this.retentionMs = Math.max(0, Math.floor(options.retentionMs ?? DEFAULT_TRACE_POLICY.retentionMs));
@@ -200,7 +203,7 @@ export class TraceRecorder {
       observedAt: now,
       ...(input.source ? { source: input.source } : {}),
     };
-    this.push(this.inputEntries, entry, now);
+    this.push(this.inputEntries, entry, now, this.effectCapacity);
     return clone(entry);
   }
 
@@ -219,7 +222,7 @@ export class TraceRecorder {
       ...(effect.context === undefined ? {} : { context: redact(effect.context) }),
       observedAt: now,
     };
-    this.push(this.effectEntries, entry, now);
+    this.push(this.effectEntries, entry, now, this.effectCapacity);
     return clone(entry);
   }
 
@@ -264,10 +267,10 @@ export class TraceRecorder {
     return total;
   }
 
-  private push<T>(list: Entry<T>[], value: T, at: number): void {
+  private push<T>(list: Entry<T>[], value: T, at: number, limit = this.capacity): void {
     const bytes = jsonBytes(value);
     list.push({ value, bytes, at });
-    while (list.length > this.capacity) { list.shift(); this.dropped += 1; }
+    while (list.length > limit) { list.shift(); this.dropped += 1; }
     // Evict the oldest entry across streams until both the count and byte bounds hold.
     while (this.totalBytes() > this.maxBytes) {
       const oldest = this.oldest();
@@ -480,12 +483,11 @@ export type StoreTraceExportOptions = {
 /**
  * Read-only surface used by trace export. It is deliberately narrower than SQLiteStore so a
  * diagnostic exporter cannot migrate, write, take an ownership lock or widen the schema
- * (FEC-58). A store that only has the legacy full-list reader is tolerated for fixtures.
+ * (FEC-58). Effect reads must use a bounded page.
  */
 export type TraceReaderStore = {
   getCriticalEvents(after?: string, limit?: number, kind?: string): unknown[];
-  listEffectsPage?(executionId: string | undefined, options: { limit?: number; cursor?: string; maxLimit?: number }): { items: unknown[]; truncated: boolean };
-  listEffects?(executionId?: string): unknown[];
+  listEffectsPage(executionId: string | undefined, options: { limit?: number; cursor?: string; maxLimit?: number }): { items: unknown[]; truncated: boolean };
 };
 
 /**
@@ -517,8 +519,10 @@ export function readTraceFile(file: string, maxBytes = TRACE_REPLAY_LIMITS.maxFi
  */
 export function exportTraceFromStore(store: TraceReaderStore, options: StoreTraceExportOptions = {}): TraceDocument {
   const capacity = clampLimit(options.maxRecords, TRACE_EXPORT_LIMITS.defaultRecords, 1, TRACE_EXPORT_LIMITS.maxRecords);
+  const maxEffects = clampLimit(options.maxEffects, TRACE_EXPORT_LIMITS.defaultEffects, 0, TRACE_EXPORT_LIMITS.maxEffects);
   const recorder = new TraceRecorder({
     capacity,
+    maxEffects,
     maxRecordBytes: options.maxRecordBytes,
     maxBytes: options.maxBytes,
     retentionMs: options.retentionMs,
@@ -540,13 +544,10 @@ export function exportTraceFromStore(store: TraceReaderStore, options: StoreTrac
     cursor = last;
     if (page.length < Math.min(250, remaining)) break;
   }
-  const maxEffects = clampLimit(options.maxEffects, TRACE_EXPORT_LIMITS.defaultEffects, 0, TRACE_EXPORT_LIMITS.maxEffects);
   // SQL page instead of materialising the whole effects table and slicing it in JS.
   const effects = maxEffects === 0
     ? []
-    : store.listEffectsPage
-      ? store.listEffectsPage(undefined, { limit: maxEffects, maxLimit: TRACE_EXPORT_LIMITS.maxEffects }).items
-      : (store.listEffects?.() ?? []).slice(0, maxEffects);
+    : store.listEffectsPage(undefined, { limit: maxEffects, maxLimit: TRACE_EXPORT_LIMITS.maxEffects }).items;
   for (const effect of effects) {
     const normalized = effect as {
       effectId?: string; effect_id?: string; executionId?: string; execution_id?: string;

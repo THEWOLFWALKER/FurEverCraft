@@ -1,7 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { RuntimeAssembly } from '../execution/factory.js';
-import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
+import { matchesBridgeScope, type ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { BodyContext } from '../contracts/index.js';
 import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import { redact } from '../diagnostics/redaction.js';
@@ -61,8 +61,7 @@ export class ControlService {
   private readonly activeRuns = new Map<string, Promise<unknown>>();
   private closed = false;
   /** Receipt committer for the command currently executing; only the quit case needs it. */
-  private commitFor?: { requestId: string; commit: (result: CommandResult) => CommandResult };
-  private committedRequestId?: string;
+  private committedClaimKey?: string;
   /** Aborts every AgentLoop run admitted through this service; replaced after each pause/stop. */
   private abortController = new AbortController();
   constructor(runtime?: RuntimeAssembly, private readonly providerMetadata: ProviderMetadata = { provider: 'unknown', configured: true, transport: 'unknown' }) { this.attached = runtime; }
@@ -106,7 +105,8 @@ export class ControlService {
   private bodyState(snapshot?: ReturnType<ClientBridgeCapabilities['snapshot']>): BodyStateView | undefined {
     const adapter = this.runtime.bodyAdapter;
     if (adapter) {
-      const observed = bodyStateView(adapter);
+      let observed: BodyStateView | undefined;
+      try { observed = bodyStateView(adapter); } catch { observed = undefined; }
       if (observed) return observed;
       // Attached but no synchronous view: report the boundary rather than a legacy fallback.
       return {
@@ -124,11 +124,12 @@ export class ControlService {
     // instead of throwing on every status read until the caller shuts the server down.
     if (this.closed) return { state: 'closed', paused: this.paused, stopping: true, closed: true, goal: null, executions: 0, context: { ...this.runtime.bridge.context }, body: this.bodyState(), observation: { source: 'unknown', freshness: 'unknown', gap: true, reason: 'runtime-closed' }, session: { state: 'closed', recoveryAttempts: 0, recoveryBudget: 0 }, position: undefined, inventory: undefined, ui: undefined };
     const goal = this.goals().find(item => item.status === 'active' || item.status === 'paused');
+    const read = this.stableScopeRead();
     const base = {
       paused: this.paused,
       stopping: this.stopping,
       goal,
-      executions: this.executions().length,
+      executions: read ? this.runtime.store.countExecutions(read.scopeKey) : 0,
       context: { ...this.runtime.bridge.context },
       session: { state: this.runtime.session.state, recoveryAttempts: this.runtime.session.recoveryAttempts, recoveryBudget: this.runtime.session.recoveryBudget },
     };
@@ -197,6 +198,8 @@ export class ControlService {
     const body = this.bodyState();
     return {
       profile: this.runtime.bridge.context.serverProfileId,
+      serverProfileId: this.runtime.bridge.context.serverProfileId,
+      runtimeProfile: this.runtime.runtimeProfile,
       provider: this.providerMetadata,
       bridge: redact(bridge.capabilities ?? {}),
       skills: this.runtime.router.availableSkills?.() ?? [],
@@ -242,7 +245,9 @@ export class ControlService {
     const episodes = this.episodicPage(options);
     return { places: places.items, episodes: episodes.items };
   }
-  events(cursor = '0', limit = 100, filter?: string) { return this.runtime.session.events.read(cursor, limit, filter); }
+  events(cursor = '0', limit = 100, filter?: string) {
+    return this.runtime.session.events.read(cursor, limit, filter, event => matchesBridgeScope(event.context, this.runtime.bridge));
+  }
   /** Current event sequence head; SSE snapshots are labelled with it so snapshot and cursor agree. */
   eventsHead() { return this.runtime.session.events.head(); }
   provider() { return redact(this.providerMetadata); }
@@ -337,7 +342,7 @@ export class ControlService {
       if (old.fullResult && typeof old.fullResult === 'object') return old.fullResult as CommandResult;
       return { requestId: request.requestId, command: request.command, state: replayState, ...(old.code ? { code: old.code } : {}), ...(old.result !== undefined ? { result: old.result } : {}), payloadHash };
     }
-    try { this.runtime.store.addActionReceipt({ receiptId: request.requestId, scope, commandId: request.requestId, status: 'pending', payloadHash, context, requestJsonHash }); }
+    try { this.runtime.store.addActionReceipt({ receiptId: randomUUID(), scope, commandId: request.requestId, status: 'pending', payloadHash, context, requestJsonHash }); }
     catch {
       // The command has not started. Reporting "accepted/in-flight" here would claim
       // work that no durable receipt or execution exists for.
@@ -346,7 +351,7 @@ export class ControlService {
     }
     const execution = this.execute(request, { scope, context, requestJsonHash, contextStatus });
     const settledRun = execution.then(() => undefined, () => undefined);
-    this.activeRuns.set(request.requestId, settledRun);
+    this.activeRuns.set(claimKey, settledRun);
     const commit = (result: CommandResult) => {
       const state = result.state;
       // Conflict/rejected are decisions, not terminal success: persisting them as completed would replay a false terminal.
@@ -354,7 +359,7 @@ export class ControlService {
       const bare = { ...result, requestId: request.requestId, command: request.command, payloadHash };
       // A quit commits its own receipt before closing the runtime (see the quit case), so the
       // store is only closed here when that commit already happened.
-      if (this.committedRequestId === request.requestId) return bare;
+      if (this.committedClaimKey === claimKey) return bare;
       try {
         this.runtime.store.updateActionReceipt(scope, request.requestId, receiptStatus, result.result, context, {
           code: result.code,
@@ -370,7 +375,6 @@ export class ControlService {
       this.runtime.session.events.publish(`control.${request.command}`, { requestId: request.requestId, state, result: result.result }, true);
       return bare;
     };
-    this.commitFor = { requestId: request.requestId, commit };
     try {
       const result = await execution;
       return commit(result);
@@ -380,9 +384,8 @@ export class ControlService {
       const code = (this.stopping || this.pausing) && message === 'The operation was aborted' ? 'stopping' : message;
       return commit({ requestId: request.requestId, command: request.command, state: code.startsWith('goal-revision-conflict') ? 'conflict' : 'rejected', code, payloadHash });
     } finally {
-      if (this.commitFor?.requestId === request.requestId) this.commitFor = undefined;
       // Delete only this run's entry: a newer run for the same requestId may already be registered.
-      if (this.activeRuns.get(request.requestId) === settledRun) this.activeRuns.delete(request.requestId);
+      if (this.activeRuns.get(claimKey) === settledRun) this.activeRuns.delete(claimKey);
       this.releaseClaim(claimKey, payloadHash);
     }
   }
@@ -484,7 +487,7 @@ export class ControlService {
           });
         } catch { /* store may already be unavailable */ }
         this.runtime.session.events.publish('control.quit', { requestId: request.requestId, state: 'accepted', result: result.result }, true);
-        this.committedRequestId = request.requestId;
+        this.committedClaimKey = `${receipt.scope}:${request.requestId}`;
         const closed = await this.closeRuntime(); this.closed = true;
         return { ...result, result: { stopping: true, canceled, body, closed } };
       }

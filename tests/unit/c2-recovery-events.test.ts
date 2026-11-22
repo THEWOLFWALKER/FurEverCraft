@@ -70,9 +70,10 @@ describe('C2 receipt and effect recovery contracts', () => {
     const inventoryBefore = bridge.inventory;
     const store = new SQLiteStore(file);
     const result = new SessionRuntime(bridge, store).start();
-    expect(result.reconciled).toEqual([{ effectId: 'effect-c2', status: 'confirmed' }]);
+    expect(result.reconciled).toEqual([{ effectId: 'effect-c2', status: 'ambiguous' }]);
     expect(bridge.inventory).toBe(inventoryBefore);
-    expect(store.pendingEffects()).toHaveLength(0);
+    expect(store.getEffect('effect-c2')?.evidence).toMatchObject({ targetSatisfied: true, attribution: 'unattributed' });
+    expect(store.pendingEffects()).toHaveLength(1);
     store.close();
     cleanup(file);
   });
@@ -123,19 +124,20 @@ describe('C2 receipt and effect recovery contracts', () => {
     bridge.block(1, 0);
 
     const result = new SessionRuntime(bridge, store).start();
-    expect(result.reconciled).toEqual([{ effectId: 'effect-c2', status: 'confirmed' }]);
+    expect(result.reconciled).toEqual([{ effectId: 'effect-c2', status: 'ambiguous' }]);
     // Other scopes are left pending and untouched, with no recovery evidence written.
     for (const id of ['effect-other-world', 'effect-other-account']) {
       expect(store.getEffect(id)).toMatchObject({ status: id === 'effect-other-account' ? 'verifying' : 'may-have-dispatched' });
       expect(store.getEffect(id)?.evidence).toBeUndefined();
     }
-    expect(store.pendingEffects().map(effect => effect.effectId)).toEqual(['effect-other-account', 'effect-other-world']);
+    expect(store.pendingEffects().map(effect => effect.effectId)).toEqual(['effect-c2', 'effect-other-account', 'effect-other-world']);
 
     // Their own session can still reconcile them against its own snapshot.
     const otherBridge = new FakeClientBridge(12, { context: otherWorld });
     otherBridge.block(1, 0);
     const other = new SessionRuntime(otherBridge, store).start();
-    expect(other.reconciled).toEqual([{ effectId: 'effect-other-world', status: 'confirmed' }]);
+    expect(other.reconciled).toEqual([{ effectId: 'effect-other-world', status: 'ambiguous' }]);
+    expect(store.getEffect('effect-other-world')?.evidence).toMatchObject({ targetSatisfied: true, attribution: 'unattributed' });
     expect(store.getEffect('effect-other-account')).toMatchObject({ status: 'verifying' });
     store.close();
     cleanup(file);

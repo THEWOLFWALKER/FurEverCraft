@@ -1,3 +1,5 @@
+import { matchesBridgeScope } from '../bridge/capabilities.js';
+import { EffectCoordinator } from './effect-coordinator.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
 import type { SQLiteStore } from '../persistence/store.js';
@@ -84,6 +86,8 @@ export class SessionRuntime {
       const stable = { ...this.bridge.context };
       const foreign: Array<{ effectId: string; status: string }> = [];
       const foreignExecutions = new Set<string>();
+      const ownedExecutions = new Set<string>();
+      const coordinator = new EffectCoordinator(this.store, { actor: 'recovery' });
       for (const effect of this.store.pendingEffects()) {
         const effectId = effect.effect_id ?? effect.effectId;
         const effectContext = effect.context as BodyContext;
@@ -92,10 +96,13 @@ export class SessionRuntime {
           if (typeof effect.execution_id === 'string') foreignExecutions.add(effect.execution_id);
           continue;
         }
+        if (typeof effect.execution_id === 'string') ownedExecutions.add(effect.execution_id);
+        if (this.isExecutionActive(effect.executionId)) continue;
         // A reconnect changes connection/body epoch but not the world. Those effects are
         // re-checked against the new session's evidence; they are never re-attributed blindly.
         const crossEpoch = !sameContext(effectContext, stable);
-        let status = 'ambiguous';
+        let evidence: Record<string, unknown>;
+        let targetSatisfied: boolean | undefined;
         // Re-observe for every effect so a transient failure can never be carried over as evidence.
         const observed = observe(this.bridge);
         if ('snapshot' in observed) {
@@ -112,21 +119,19 @@ export class SessionRuntime {
             || fieldEvidence.some(field => !field.available || field.freshness !== 'current');
           if (!crossEpoch && contextMatches && !evidenceRefused && intent.kind === 'place' && Number.isInteger(intent.x) && Number.isInteger(intent.y)) {
             const cell = snapshot.cells[`${intent.x},${intent.y}`];
-            // A blocked target may have been satisfied by someone else. Only a dispatch that was
-            // actually sent (may-have-dispatched or later) can be attributed as our effect; a
-            // merely prepared intent stays ambiguous.
-            const dispatched = effect.status === 'may-have-dispatched' || effect.status === 'verifying';
-            status = dispatched && cell === 'blocked' ? 'confirmed' : 'ambiguous';
+            if (cell === 'blocked' || cell === 'free') targetSatisfied = cell === 'blocked';
           }
           const unavailableField = Object.entries(snapshot.fields ?? {}).find(([, field]) => !field.available || field.freshness !== 'current')?.[0];
-          const evidence: Record<string, unknown> = { source: 'recovery-observation', revision: snapshot.revision, contextMatched: contextMatches, crossEpoch, intent, dispatched: effect.status };
+          evidence = { source: 'recovery-observation', revision: snapshot.revision, contextMatched: contextMatches, crossEpoch, intent, dispatched: effect.status };
           if (crossEpoch) evidence.reason = 'cross-epoch-reobservation';
           if (evidenceRefused) Object.assign(evidence, { error: !snapshotScope ? 'snapshot-world-mismatch' : snapshot.gap === true ? 'snapshot-gap' : unavailableField ? 'snapshot-stale' : 'snapshot-unverified', ...(unavailableField ? { unavailableField } : {}) });
-          this.store.updateEffect(effectId, status, evidence);
         } else {
-          this.store.updateEffect(effectId, status, { source: 'recovery-observation', error: observed.error, message: observed.error, intent: effect.intent, dispatched: effect.status, crossEpoch });
+          evidence = { source: 'recovery-observation', error: observed.error, message: observed.error, intent: effect.intent, dispatched: effect.status, crossEpoch };
         }
-        reconciled.push({ effectId, status });
+        const recoveryEvidence = { ...evidence, targetSatisfied, attribution: 'unattributed' };
+        const result = coordinator.recover(effectId, recoveryEvidence, { expectedRevision: effect.revision });
+        if (result.status !== 'applied') throw new Error('effect-recovery-' + result.status);
+        reconciled.push({ effectId, status: result.effect.status });
       }
       // A process crash leaves executions in an in-flight state forever: the proposal-id
       // dedupe then returns that stale "running" row on any retry. Only this recovery may
@@ -138,6 +143,9 @@ export class SessionRuntime {
         const executionId = execution.executionId;
         if (!inFlight.has(String(execution.status))) continue;
         if (foreignExecutions.has(executionId) || this.isExecutionActive(executionId)) continue;
+        // Legacy rows may derive scope from a known local effect. An unscoped row with no
+        // effect cannot be assigned to this session merely because it is still in flight.
+        if (execution.context ? !matchesBridgeScope(execution.context, this.bridge) : !ownedExecutions.has(executionId)) continue;
         const updated = this.store.updateExecutionStatus(executionId, 'suspended', 'recovered-after-restart', 'ambiguous');
         if (updated && updated.status === 'suspended') suspendedExecutions.push(executionId);
       }

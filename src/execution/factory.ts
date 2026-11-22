@@ -88,6 +88,7 @@ export type RuntimeFactoryOptions = {
 };
 export type ShutdownReport = { complete: boolean; uncertain: string[] };
 export type RuntimeAssembly = {
+  runtimeProfile: RuntimeProfile;
   gameBundle: ResolvedBundle;
   bridge: ClientBridgeCapabilities;
   store: SQLiteStore;
@@ -297,16 +298,15 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       };
     };
     const runtimeScopeKey = () => canonicalScopeKey(runtimeStableScope());
-    const memoryScope = memoryScopeOf(bridge.context);
-    const knowledge = new KnowledgeService({ store });
+    const knowledge = new KnowledgeService({ store, scopeProvider: () => memoryScopeOf(bridge.context) });
     const lifecycle = new SkillLifecycle(undefined, { now: () => clock.now() });
     const nav: RuntimeNavPort = options.nav ?? { navigate };
     const motor = options.motor;
-    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, memoryScope, nav, ...(motor ? { motor } : {}) });
+    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav, ...(motor ? { motor } : {}) });
     const loop = new AgentLoop(provider, router, 8, { canonical: resolvedProvider.canonical, providerName: resolvedProvider.providerName });
     const providerMetadata = resolvedProvider.metadata;
     const control = new ControlService(undefined, providerMetadata);
-    const goalManager = new GoalManager(store, session.events);
+    const goalManager = new GoalManager(store, session.events, () => bridge.context);
     // The scheduler's wake hook really advances one decision turn through the same AgentLoop.
     const scheduler = new TaskScheduler(session.events, async (reason) => {
       if (control.pausedValue || control.stoppingValue) return;
@@ -335,8 +335,8 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     let shutdownPromise: Promise<ShutdownReport> | undefined;
     const startBridgeService = bridgeService ? async () => { await bridgeService.start(); } : undefined;
     const assembly = {
-      gameBundle, bridge, store, session, router, provider, providerMetadata, loop, clock, control, goalManager, scheduler, sessionSupervisor,
-      memory, memoryScope, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
+      runtimeProfile: profile, gameBundle, bridge, store, session, router, provider, providerMetadata, loop, clock, control, goalManager, scheduler, sessionSupervisor,
+      memory, get memoryScope() { return memoryScopeOf(bridge.context); }, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
       dependencies, ownerId: session.ownerId, inputsEnabled, ownership,

@@ -1,8 +1,9 @@
+import { matchesBridgeScope } from '../bridge/capabilities.js';
 import { nextId, type BodyContext, type Clock, type Execution, SystemClock } from '../contracts/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
 import { findSkill, type SkillId } from '../skills/registry.js';
-import { INPUT_SKILLS } from './admission.js';
+import { skillRequiresInput } from './admission.js';
 
 export type Lease = { leaseId: string; owner: string; resources: string[]; until: number; generation: number; contextEpoch: string };
 /**
@@ -10,10 +11,10 @@ export type Lease = { leaseId: string; owner: string; resources: string[]; until
  * epochs, so a dimension/account/server change also invalidates held leases rather than only
  * a reconnect.
  */
-export const leaseContextEpoch = (context: BodyContext) => [
+export const leaseContextEpoch = (context: BodyContext) => JSON.stringify([
   context.serverProfileId, context.accountId ?? '', context.worldGenerationId ?? '',
   context.dimension, context.connectionEpoch, context.bodyEpoch,
-].join(':');
+]);
 export type ExecutionStage = 'prepare' | 'dispatch' | 'verify' | 'complete';
 export type Progress = { stage: ExecutionStage; completed: number; total?: number; message?: string; at: number };
 export type ExecutorOptions = { clock?: Clock; leaseTtl?: number; watchdogTtl?: number; inputsEnabled?: () => boolean };
@@ -100,12 +101,13 @@ export class Executor {
     const proposalHash = canonicalProposalHash({ skillId, args });
     const existing = this.store.getExecution?.(proposalId);
     if (existing) {
+      if (!matchesBridgeScope(existing.context, this.bridge)) throw new Error('proposal-id-scope-conflict');
       if (existing.proposalHash !== proposalHash) throw new Error('proposal-id-conflict');
       return existing as Execution;
     }
-    const execution: Execution = { executionId: nextId('execution'), proposalId, proposalHash, goalId, skillId, skillVersion: findSkill(skillId)?.version ?? '1.0.0', status: 'queued' };
+    const execution: Execution & { context: BodyContext } = { context: { ...this.bridge.context }, executionId: nextId('execution'), proposalId, proposalHash, goalId, skillId, skillVersion: findSkill(skillId)?.version ?? '1.0.0', status: 'queued' };
     // Input-disabled profiles must fail before any lease, effect or sink side effect exists.
-    if (INPUT_SKILLS.has(skillId) && !this.inputsEnabled()) {
+    if (skillRequiresInput(skillId) && !this.inputsEnabled()) {
       execution.status = 'failed'; execution.reason = 'input-disabled';
       this.store.saveExecution(execution);
       return execution;

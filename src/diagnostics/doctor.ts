@@ -83,6 +83,8 @@ export type DoctorReport = {
   version: 1;
   generatedAt: number;
   status: 'ok' | 'degraded' | 'unavailable';
+  runtimeProfile?: RuntimeAssembly['runtimeProfile'];
+  serverProfileId?: string;
   profile: {
     id: string;
     simulated: boolean;
@@ -389,6 +391,8 @@ export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOpt
     version: 1,
     generatedAt: nowOf(options),
     status,
+    runtimeProfile: runtime.runtimeProfile,
+    serverProfileId: context.serverProfileId,
     profile: {
       id: context.serverProfileId,
       simulated: context.serverProfileId === 'simulated',
