@@ -1,6 +1,7 @@
 import type { BodyContext } from '../contracts/index.js';
 import type { EventHub } from '../diagnostics/events.js';
 import { nextId } from '../contracts/index.js';
+import { bodyContextKey } from '../contracts/context.js';
 
 export type SupervisorState = 'offline' | 'connecting' | 'observing' | 'ready' | 'disconnected' | 'reconnecting' | 'recovering' | 'suspended';
 export type AuthTemplate = { id: string; promptPattern: RegExp; response: 'username' | 'secretRef' | 'approve'; allowed: boolean };
@@ -78,12 +79,102 @@ export class AuthCoordinator {
     return decision;
   }
 }
-export interface ClientLifecycleAdapter { connect(): Promise<void>; disconnect(): Promise<void>; observe(): Promise<{ context: BodyContext }>; }
+export interface ClientLifecycleAdapter {
+  connect(signal?: AbortSignal): Promise<void>;
+  disconnect(): Promise<void>;
+  observe(signal?: AbortSignal): Promise<{ context: BodyContext }>;
+}
+
 export class SessionSupervisor {
-  state: SupervisorState = 'offline'; private recoveryOwner?: string; private attempts = 0;
-  constructor(private readonly events: EventHub, private readonly adapter?: ClientLifecycleAdapter, private readonly maxAttempts = 8) {}
-  async start() { if (this.state === 'ready' || this.state === 'connecting') return; this.state = 'connecting'; this.events.publish('session.connecting', {}); try { await this.adapter?.connect(); const observation = await this.adapter?.observe(); this.state = observation ? 'ready' : 'observing'; this.attempts = 0; this.events.publish('session.ready', { fixture: !this.adapter }); } catch (error) { this.state = 'disconnected'; this.events.publish('session.failed', { reason: error instanceof Error ? error.message : String(error) }, true); throw error; } }
-  async recover() { if (this.recoveryOwner) return false; if (this.attempts >= this.maxAttempts) { this.state = 'suspended'; return false; } this.recoveryOwner = `recovery-${Date.now()}`; this.attempts++; this.state = 'recovering'; try { await this.start(); return true; } finally { this.recoveryOwner = undefined; } }
-  async stop() { this.state = 'offline'; if (this.adapter) await this.adapter.disconnect(); this.events.publish('session.stopped', {}); }
+  state: SupervisorState = 'offline';
+  private attempts = 0;
+  private pending?: Promise<void>;
+  private connection = new AbortController();
+  private shutdown?: Promise<void>;
+  private readyIdentity?: string;
+
+  constructor(
+    private readonly events: EventHub,
+    private readonly adapter?: ClientLifecycleAdapter,
+    private readonly maxAttempts = 8,
+    private readonly acceptObservation?: (context: BodyContext, signal: AbortSignal) => boolean | Promise<boolean>,
+  ) {}
+
+  start(): Promise<void> {
+    if (this.shutdown) return Promise.reject(new Error('session-stopped'));
+    if (this.pending) return this.pending;
+    if (this.state === 'ready' || !this.adapter) return Promise.resolve();
+    return this.open(this.adapter, false);
+  }
+
+  async recover(): Promise<boolean> {
+    if (!this.adapter || this.shutdown || this.pending) return false;
+    if (this.attempts >= this.maxAttempts) {
+      this.state = 'suspended';
+      return false;
+    }
+    this.attempts++;
+    await this.open(this.adapter, true);
+    return true;
+  }
+
+  private open(adapter: ClientLifecycleAdapter, reconnect: boolean): Promise<void> {
+    this.state = reconnect ? 'reconnecting' : 'connecting';
+    this.connection.abort();
+    this.connection = new AbortController();
+    const { signal } = this.connection;
+    const operation = Promise.resolve().then(async () => {
+      signal.throwIfAborted();
+      this.events.publish('session.connecting', { reconnect });
+      if (reconnect) await adapter.disconnect();
+      signal.throwIfAborted();
+      await adapter.connect(signal);
+      signal.throwIfAborted();
+      this.state = 'observing';
+      const observation = await adapter.observe(signal);
+      signal.throwIfAborted();
+      const identity = bodyContextKey(observation.context);
+      if (identity === this.readyIdentity) throw new Error('session-observation-epoch-unchanged');
+      if (this.acceptObservation && !await this.acceptObservation(observation.context, signal)) throw new Error('session-observation-unavailable');
+      signal.throwIfAborted();
+      this.readyIdentity = identity;
+      this.state = 'ready';
+      this.attempts = 0;
+      this.events.publish('session.ready', { reconnect }, false, observation.context);
+    }).catch(error => {
+      if (!signal.aborted) {
+        this.state = 'disconnected';
+        this.events.publish('session.failed', { reason: 'client-session-unavailable' }, true);
+      }
+      throw error;
+    }).finally(() => { this.pending = undefined; });
+    this.pending = operation;
+    return operation;
+  }
+
+  invalidate(): void {
+    if (!this.adapter || this.shutdown) return;
+    this.connection.abort();
+    this.state = 'disconnected';
+  }
+
+  stop(): Promise<void> {
+    if (this.shutdown) return this.shutdown;
+    this.connection.abort();
+    this.state = 'offline';
+    const pending = this.pending;
+    if (!this.adapter && !pending) {
+      this.events.publish('session.stopped', {});
+      return this.shutdown = Promise.resolve();
+    }
+    this.shutdown = Promise.resolve().then(async () => {
+      if (pending) await pending.catch(() => undefined);
+      if (this.adapter) await this.adapter.disconnect();
+      this.events.publish('session.stopped', {});
+    });
+    return this.shutdown;
+  }
+
+  get managed(): boolean { return this.adapter !== undefined; }
   get retryCount() { return this.attempts; }
 }

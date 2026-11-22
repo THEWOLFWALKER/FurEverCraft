@@ -156,7 +156,13 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
   if (adapter) {
     let observation: BodyStateView | undefined;
     let observationError: string | undefined;
-    try { observation = bodyStateView(adapter); } catch (error) { observationError = error instanceof Error ? error.message : String(error); }
+    try {
+      if (!runtime.observationAvailable()) observationError = 'session-observation-unavailable';
+      else {
+        observation = bodyStateView(adapter, runtime.bridge.context);
+        if (adapter.peek && !observation) observationError = 'observation-context-unavailable';
+      }
+    } catch (error) { observationError = error instanceof Error ? error.message : String(error); }
     const capabilities = adapter.capabilities as unknown as Record<string, unknown>;
     const threeDimensional = capabilities.threeDimensional === true && observation?.threeDimensional !== false;
     // A failed synchronous observation is not a healthy body view, even if the adapter's
@@ -193,9 +199,10 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
     stepUp: false,
     controlledDrop: false,
   };
+  const available = runtime.observationAvailable();
   return {
-    state: 'available',
-    reason: 'legacy-2d-body',
+    state: available ? 'available' : 'unavailable',
+    reason: available ? 'legacy-2d-body' : 'session-observation-unavailable',
     mode: 'legacy-2d',
     threeDimensional: false,
     legacy2d: true,

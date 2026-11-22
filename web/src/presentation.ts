@@ -8,7 +8,7 @@ export function toneForStatus(status?: string): Tone {
 export const displayCount = (loaded: boolean, count: number): number | undefined => loaded ? count : undefined;
 export function sessionPresentation(input: {
   available: boolean; pairingRequired: boolean; readFailed: boolean;
-  closed?: boolean; stopping?: boolean; paused?: boolean; sessionState?: string; state?: string;
+  closed?: boolean; stopping?: boolean; paused?: boolean; sessionState?: string; clientState?: string; state?: string;
 }): { headline: string; tone: Tone } {
   if (input.pairingRequired) return { headline: 'Pairing required', tone: 'idle' };
   if (input.readFailed) return { headline: 'Status unavailable', tone: 'idle' };
@@ -16,6 +16,9 @@ export function sessionPresentation(input: {
   if (input.closed) return { headline: 'Closed', tone: 'idle' };
   if (input.stopping) return { headline: 'Stopping', tone: 'warn' };
   if (input.paused) return { headline: 'Paused', tone: 'warn' };
+  if (input.clientState === 'disconnected') return { headline: 'Client disconnected', tone: 'warn' };
+  if (input.clientState === 'suspended') return { headline: 'Client recovery suspended', tone: 'warn' };
+  if (input.clientState && input.clientState !== 'ready') return { headline: 'Waiting for client observation', tone: 'warn' };
   if (input.sessionState === 'recoverable-failure') return { headline: 'Recovery required', tone: 'warn' };
   if (input.state === 'running') return { headline: 'Running', tone: 'warn' };
   return { headline: 'Idle', tone: 'idle' };

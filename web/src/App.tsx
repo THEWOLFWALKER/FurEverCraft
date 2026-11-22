@@ -209,8 +209,9 @@ export default function App() {
 
   const activeGoal = useMemo(() => goals.find(goal => goal.status === 'active' || goal.status === 'paused') ?? goals[0], [goals]);
   const sessionState = status?.session?.state;
-  const sessionRecoverable = sessionState === 'recoverable-failure' || sessionState === 'suspended';
-  const { headline, tone } = sessionPresentation({ available: status !== undefined, pairingRequired, readFailed: Boolean(error), closed: status?.closed, stopping: status?.stopping, paused: status?.paused, sessionState, state: status?.state });
+  const clientState = status?.session?.clientState;
+  const sessionRecoverable = sessionState === 'recoverable-failure' || sessionState === 'suspended' || clientState === 'disconnected';
+  const { headline, tone } = sessionPresentation({ available: status !== undefined, pairingRequired, readFailed: Boolean(error), closed: status?.closed, stopping: status?.stopping, paused: status?.paused, sessionState, clientState, state: status?.state });
   const pendingEffects = effects.filter(effect => !['confirmed', 'partial'].includes(effect.status)).length;
   const selected = executions.find(execution => execution.execution_id === selectedExecution);
   const visibleEffects = selectedExecution ? effects.filter(effect => effect.execution_id === selectedExecution) : effects;
@@ -292,6 +293,7 @@ export default function App() {
                 <span>profile {value(capabilities?.profile)}</span>
                 <span>provider {value(provider?.provider)}</span>
                 <span>session {value(sessionState)} ({value(status?.session?.recoveryAttempts)}/{value(status?.session?.recoveryBudget)})</span>
+                {clientState && <span>client {clientState}</span>}
                 <span>updated {value(lastUpdated)}</span>
               </div>
               {sessionRecoverable && <p className="notice">Session needs recovery. Open Conversation and use Recover; normal writes stay refused until it succeeds.</p>}

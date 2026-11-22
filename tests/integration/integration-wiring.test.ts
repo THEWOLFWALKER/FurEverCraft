@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
+import { Readable, Writable } from 'node:stream';
 import { createRuntime } from '../../src/execution/factory.js';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import type { ClientBridgeCapabilities } from '../../src/bridge/capabilities.js';
@@ -16,8 +17,10 @@ import { navigate } from '../../src/skills/navigation.js';
 import type { KnowledgeRelease } from '../../src/autonomous/knowledge.js';
 import type { HttpTransport } from '../../src/providers/shared.js';
 import { BridgeService } from '../../src/bridge/service/orchestrator.js';
-import { runBridgeServiceCommand } from '../../src/cli/main.js';
+import { runAttach, runBridgeServiceCommand } from '../../src/cli/main.js';
 import { createControlServer } from '../../src/server/index.js';
+import { ScriptedModelProvider, type ModelResponse } from '../../src/providers/scripted/index.js';
+import { createModelContextProvider } from '../../src/agent/model-context.js';
 
 const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'world-1', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' };
 
@@ -512,6 +515,105 @@ describe('scoped memory places for return_to_place', () => {
 });
 
 describe('P09 service orchestration exposure and control/server surfacing', () => {
+  it('runs an attached CLI command through loopback HTTP, a scripted planner and the shared 3D body', async () => {
+    const { clock, body, adapter } = make3D();
+    const runtime = track(createRuntime({
+      profile: 'simulated', bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter,
+      provider: new ScriptedModelProvider([
+        { stopReason: 'tool_calls', toolCalls: [{ id: 'cli-nav', name: 'start_skill', arguments: JSON.stringify({ skill: 'navigate_to', x: 2, y: 0, z: 3 }) }] },
+        { stopReason: 'end_turn', text: 'Navigation turn finished' },
+      ]),
+    }));
+    const server = createControlServer(runtime, { pairing: false, cliBearer: 'local-fixture-credential' });
+    try {
+      await runtime.start();
+      const url = await server.listen({ port: 0, host: '127.0.0.1' });
+      const output: string[] = [];
+      await runAttach(url, {
+        input: Readable.from(['message walk to the destination\n', 'quit\n']),
+        output: new Writable({ write(chunk, _encoding, done) { output.push(String(chunk)); done(); } }),
+      }, { token: 'local-fixture-credential', subscribe: false });
+      expect(output.join('')).toContain('Navigation turn finished');
+      expect(poseBlock(body.currentPose)).toEqual({ x: 2, y: 0, z: 3 });
+      expect(adapter.counters.accepted).toBeGreaterThan(0);
+      const status = await fetch(`${url}/api/v1/status`, { headers: { authorization: 'Bearer local-fixture-credential' } });
+      expect(await status.json()).toMatchObject({ body: { source: 'simulated', revision: adapter.peek().revision, z: body.currentPose.z } });
+      expect(runtime.control.executions()).toEqual([expect.objectContaining({ status: 'succeeded' })]);
+    } finally {
+      await server.close();
+      await runtime.close();
+    }
+  });
+
+  it('invalidates a pending planner turn on bridge loss and recovers without replaying it or rearming', async () => {
+    const bridge = new FakeClientBridge(16, { context });
+    let markEntered!: () => void;
+    let returnLate!: (response: ModelResponse) => void;
+    const entered = new Promise<void>(resolve => { markEntered = resolve; });
+    const late = new Promise<ModelResponse>(resolve => { returnLate = resolve; });
+    const connect = vi.fn(async () => {
+      bridge.context.connectionEpoch = String(Number(bridge.context.connectionEpoch) + 1);
+    });
+    const disconnect = vi.fn(async () => undefined);
+    const service = new BridgeService({ controlReadiness: () => ({ ready: true, reasons: [] }) });
+    const runtime = track(createRuntime({
+      bridge,
+      bridgeService: { service },
+      clientLifecycle: { connect, disconnect, observe: async () => ({ context: bridge.context }) },
+      provider: {
+        complete: vi.fn().mockImplementationOnce(() => { markEntered(); return late; }).mockResolvedValue({ stopReason: 'end_turn', text: 'fresh-turn' }),
+        cancel() {},
+      },
+    }));
+    try {
+      await Promise.all([runtime.start(), runtime.start()]);
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(service.state).toBe('running');
+      expect(service.armControl().allowed).toBe(true);
+      const command = runtime.control.command({ requestId: 'pending', command: 'message', payload: { text: 'place a block' } });
+      await entered;
+      service.publishObserver({ kind: 'observer_gap' });
+      expect(runtime.control.status()).toMatchObject({ session: { clientState: 'disconnected' }, observation: { freshness: 'unknown', gap: true } });
+      expect(await runtime.router.invoke({ id: 'disconnected-state', name: 'get_state', arguments: '{}' })).toMatchObject({ ok: false, error: 'observation-unavailable' });
+      connect.mockImplementationOnce(async () => undefined);
+      expect(await runtime.control.command({ requestId: 'recover-same-epoch', command: 'recover', payload: {} })).toMatchObject({ state: 'rejected', code: 'session-observation-epoch-unchanged' });
+      vi.spyOn(bridge, 'snapshot').mockReturnValueOnce(bridge.snapshot(true));
+      expect(await runtime.control.command({ requestId: 'recover-gap', command: 'recover', payload: {} })).toMatchObject({ state: 'rejected', code: 'session-observation-unavailable' });
+      expect((await runtime.control.command({ requestId: 'recover', command: 'recover', payload: {} })).state).toBe('terminal');
+      expect(disconnect).toHaveBeenCalledTimes(3);
+      expect(connect).toHaveBeenCalledTimes(4);
+      expect(service.status().admissionOpen).toBe(false);
+      expect(await command).toMatchObject({ state: 'rejected' });
+      expect(service.armControl().allowed).toBe(true);
+      returnLate({ stopReason: 'tool_calls', toolCalls: [{ id: 'old-place', name: 'start_skill', arguments: '{"skill":"place_one","x":1,"y":0}' }] });
+      const fresh = await runtime.control.command({ requestId: 'new-turn', command: 'message', payload: { text: 'new turn' } });
+      expect(fresh).toMatchObject({ state: 'terminal', result: { response: { text: 'fresh-turn' } } });
+      expect(bridge.inventory).toBe(8);
+      expect(runtime.control.executions()).toHaveLength(0);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it('rejects an old body observation consistently in tools, memory, model context and status', async () => {
+    const { clock, adapter } = make3D();
+    const bridge = new FakeClientBridge(16, { context });
+    const runtime = track(createRuntime({ bridge, clock, bodyAdapter: adapter }));
+    const old = adapter.peek();
+    const wrong = { ...old, context: { ...old.context, bodyEpoch: 'retired' } };
+    vi.spyOn(adapter, 'peek').mockReturnValue(wrong);
+    vi.spyOn(adapter, 'observe').mockResolvedValue(wrong);
+
+    expect(runtime.control.status()).toMatchObject({ body: { freshness: 'unknown', gap: true }, observation: { freshness: 'unknown', gap: true } });
+    expect(runtime.control.status().body).not.toHaveProperty('pose');
+    for (const [name, args] of [['get_state', '{}'], ['query_local_world', '{}'], ['remember_place', '{"placeId":"stale-location","payload":{}}']]) {
+      expect(await runtime.router.invoke({ id: name!, name: name!, arguments: args! })).toMatchObject({ ok: false, error: 'observation-context-changed' });
+    }
+    expect(runtime.control.places()).toHaveLength(0);
+    const contextProvider = createModelContextProvider(bridge, runtime.store, runtime.memory, () => runtime.memoryScope, runtime.router);
+    expect(contextProvider.read()).toMatchObject({ observation: { freshness: 'unknown', gap: true } });
+  });
+
   it('attaches a BridgeService orchestration to the runtime factory and stops it on close', async () => {
     const service = new BridgeService({});
     const runtime = track(createRuntime({ bridgeService: { service } }));

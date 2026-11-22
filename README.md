@@ -28,6 +28,13 @@ npm run test:offline -- --maxWorkers=1 --minWorkers=1
 
 现有界面语言为英文，保持一致，不另造营销首页。按用户 frontend-design-style 保留蓝白克制视觉、信息层级、未知计数、状态色、焦点与 reduced-motion。前端已类型检查/构建与展示逻辑验证，**未做浏览器视觉验收**。
 
+离线接线回归使用本地 HTTP、脚本模型和三维模拟身体。它覆盖 CLI 指令、技能与 Motor、状态和执行回执，以及撤权后的重连。真实协议观察和 Windows 身体的接入状态见 [当前进度](PROGRESS.md)。
+
+```bash
+npm run build
+npm run test:offline -- tests/integration/integration-wiring.test.ts
+```
+
 ## 命令（与合并后仓库 `package.json` 实际脚本一致）
 
 ```bash

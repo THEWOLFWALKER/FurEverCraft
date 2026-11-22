@@ -1,4 +1,5 @@
 import type { BodyContext } from '../contracts/index.js';
+import { bodyContextKey } from '../contracts/context.js';
 import type { BodySource, WorldObservation } from './contracts.js';
 import { FULL_BODY_HEIGHT } from './contracts.js';
 import { SparseVoxelWorld, blockKey } from './geometry.js';
@@ -34,7 +35,7 @@ export function observationUsable(observation: WorldObservation, options: { maxA
   return { ok: true };
 }
 
-export const bodyContextKey = (context: BodyContext) => `${context.serverProfileId}|${context.worldGenerationId ?? ''}|${context.connectionEpoch}|${context.bodyEpoch}|${context.dimension}`;
+export { bodyContextKey };
 
 /**
  * Final arrival is a continuous Vec3 check around the block centre, not merely

@@ -694,6 +694,7 @@ export class MotionController {
     this.lastNow = now;
     if (!isReal3DObservation(observation)) return 'legacy-observation-not-3d';
     if (observation.dimension !== this.body.context.dimension) return 'observation-dimension-mismatch';
+    if (observation.source !== this.body.source) return 'observation-source-mismatch';
     if (![observation.pose.x, observation.pose.y, observation.pose.z, observation.pose.yaw].every(Number.isFinite)) return 'observation-pose-invalid';
     const usable = observationUsable(observation, { maxAgeMs: this.budget.observationMaxAgeMs, now, context: this.body.context });
     return usable.ok ? undefined : usable.reason;

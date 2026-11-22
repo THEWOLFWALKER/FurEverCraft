@@ -10,6 +10,7 @@ describe('control surface truthful presentation', () => {
     expect(sessionPresentation({ available: false, pairingRequired: false, readFailed: false }).headline).toBe('Awaiting status');
     expect(sessionPresentation({ available: true, pairingRequired: true, readFailed: false, state: 'running' }).headline).toBe('Pairing required');
     expect(sessionPresentation({ available: true, pairingRequired: false, readFailed: true, state: 'running' })).toEqual({ headline: 'Status unavailable', tone: 'idle' });
+    expect(sessionPresentation({ available: true, pairingRequired: false, readFailed: false, state: 'running', clientState: 'disconnected' })).toEqual({ headline: 'Client disconnected', tone: 'warn' });
   });
   it('separates progress, disabled, uncertain and failed state colors', () => {
     expect(toneForStatus('running')).toBe('warn');

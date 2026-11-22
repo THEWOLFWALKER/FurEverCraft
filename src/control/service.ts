@@ -6,7 +6,7 @@ import type { BodyContext } from '../contracts/index.js';
 import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import { redact } from '../diagnostics/redaction.js';
 import { collectDoctorReport, type DoctorOptions, type DoctorReport } from '../diagnostics/doctor.js';
-import { bodyStateView, legacyBodyStateView, type BodyStateView } from '../motor/contracts.js';
+import { bodyStateFromObservation, legacyBodyStateView, matchesBodyObservation, type BodyStateView, type WorldObservation } from '../motor/contracts.js';
 import {
   CancelPayloadSchema, ChatPayloadSchema, CommandRequestSchema, GoalRevisePayloadSchema, GoalSetPayloadSchema,
   MessagePayloadSchema, type CommandRequest, type CommandResult, type ProviderMetadata,
@@ -102,21 +102,28 @@ export class ControlService {
    * Public body state. An attached 3D adapter is authoritative; without one the
    * state is explicitly legacy-2d and planar x/y is never promoted to a 3D pose.
    */
-  private bodyState(snapshot?: ReturnType<ClientBridgeCapabilities['snapshot']>): BodyStateView | undefined {
+  private peekBody(): WorldObservation | undefined {
+    if (!this.runtime.observationAvailable()) return undefined;
+    const adapter = this.runtime.bodyAdapter;
+    try {
+      const sample = adapter?.peek?.();
+      if (adapter && sample && matchesBodyObservation(sample, adapter, this.runtime.bridge.context)) return sample;
+    } catch { /* Observation is unavailable. */ }
+    return undefined;
+  }
+
+  private bodyState(snapshot?: ReturnType<ClientBridgeCapabilities['snapshot']>, observation?: WorldObservation): BodyStateView | undefined {
     const adapter = this.runtime.bodyAdapter;
     if (adapter) {
-      let observed: BodyStateView | undefined;
-      try { observed = bodyStateView(adapter); } catch { observed = undefined; }
-      if (observed) return observed;
+      if (observation) return bodyStateFromObservation(observation);
       // Attached but no synchronous view: report the boundary rather than a legacy fallback.
       return {
         mode: '3d', threeDimensional: true, legacy2d: false,
-        dimension: adapter.context.dimension, revision: 'unknown', freshness: 'unknown',
-        source: adapter.source, gap: true, context: { ...adapter.context },
+        dimension: this.runtime.bridge.context.dimension, revision: 'unknown', freshness: 'unknown',
+        source: adapter.source, gap: true, context: { ...this.runtime.bridge.context },
       };
     }
-    try { return legacyBodyStateView(snapshot ?? this.runtime.bridge.snapshot()); }
-    catch { return undefined; }
+    return snapshot && legacyBodyStateView(snapshot);
   }
 
   status() {
@@ -131,21 +138,25 @@ export class ControlService {
       goal,
       executions: read ? this.runtime.store.countExecutions(read.scopeKey) : 0,
       context: { ...this.runtime.bridge.context },
-      session: { state: this.runtime.session.state, recoveryAttempts: this.runtime.session.recoveryAttempts, recoveryBudget: this.runtime.session.recoveryBudget },
+      session: {
+        state: this.runtime.session.state,
+        ...(this.runtime.sessionSupervisor.managed ? { clientState: this.runtime.sessionSupervisor.state } : {}),
+        recoveryAttempts: this.runtime.session.recoveryAttempts,
+        recoveryBudget: this.runtime.session.recoveryBudget,
+      },
     };
     const adapter = this.runtime.bodyAdapter;
     let snapshot: ReturnType<typeof this.runtime.bridge.snapshot> | undefined;
     let observationError: string | undefined;
     // A 3D body must not depend on the legacy bridge snapshot. Reading it in parallel
     // could fail the whole status or leak a second (planar) world into the UI.
-    if (!adapter) {
+    if (!adapter && this.runtime.observationAvailable()) {
       try { snapshot = this.runtime.bridge.snapshot(); }
       catch (error) { observationError = error instanceof Error ? error.message : String(error); }
     }
-    const body = this.bodyState(snapshot);
+    const observed = this.peekBody();
+    const body = this.bodyState(snapshot, observed);
     if (adapter) {
-      let observed;
-      try { observed = adapter.peek?.(); } catch { observed = undefined; }
       const cells = observed?.cells;
       return {
         ...base,
@@ -155,7 +166,8 @@ export class ControlService {
         // legacy planar map. The web shows an explicit empty/unknown map instead.
         context: { ...this.runtime.bridge.context },
         position: undefined,
-        inventory: typeof adapter.inventory === 'number' && Number.isInteger(adapter.inventory) && adapter.inventory >= 0 ? adapter.inventory : undefined,
+        inventory: observed?.freshness === 'current' && !observed.gap
+          && typeof adapter.inventory === 'number' && Number.isInteger(adapter.inventory) && adapter.inventory >= 0 ? adapter.inventory : undefined,
         ui: undefined,
         observation: {
           source: adapter.source,
@@ -195,7 +207,11 @@ export class ControlService {
   }
   capabilities() {
     const bridge = this.runtime.bridge as { capabilities?: unknown };
-    const body = this.bodyState();
+    let snapshot: ReturnType<ClientBridgeCapabilities['snapshot']> | undefined;
+    if (!this.runtime.bodyAdapter && this.runtime.observationAvailable()) {
+      try { snapshot = this.runtime.bridge.snapshot(); } catch { /* Legacy state is unavailable. */ }
+    }
+    const body = this.bodyState(snapshot, this.peekBody());
     return {
       profile: this.runtime.bridge.context.serverProfileId,
       serverProfileId: this.runtime.bridge.context.serverProfileId,
@@ -451,12 +467,15 @@ export class ControlService {
         if (this.closed || this.stopping || this.quitting) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', result: { paused: true, stopping: true }, payloadHash: '' };
         // Resume is a fresh admission decision. If the previous session failed, re-verify it
         // through the session recovery path rather than claiming the runtime is healthy.
-        if (this.runtime.session.state === 'recoverable-failure' || this.runtime.session.state === 'suspended') {
-          try { this.runtime.session.recover(); }
+        if (this.runtime.session.state === 'recoverable-failure' || this.runtime.session.state === 'suspended'
+          || this.runtime.sessionSupervisor.state === 'disconnected') {
+          try { await this.runtime.recover(); }
           catch (error) { return { requestId: request.requestId, command: request.command, state: 'rejected', code: error instanceof Error ? error.message : String(error), result: { paused: true, session: this.runtime.session.state }, payloadHash: '' }; }
         }
+        if (this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', payloadHash: '' };
         this.runtime.scheduler.resume();
         this.paused = false; this.pausing = false;
+        this.runtime.scheduler.wake('runtime-resumed');
         return { requestId: request.requestId, command: request.command, state: 'terminal', result: { paused: false, session: this.runtime.session.state, schedulerPaused: this.runtime.scheduler.pausedValue }, payloadHash: '' };
       }
       case 'recover': {
@@ -464,7 +483,7 @@ export class ControlService {
         // Recovery is deliberately explicit: it re-observes the body and reconciles pending
         // effects through the session's bounded budget. It never fabricates a successful state.
         try {
-          const result = this.runtime.session.recover();
+          const result = await this.runtime.recover();
           return { requestId: request.requestId, command: request.command, state: 'terminal', result, payloadHash: '' };
         } catch (error) {
           return { requestId: request.requestId, command: request.command, state: 'rejected', code: error instanceof Error ? error.message : String(error), result: { session: this.runtime.session.state, attempts: this.runtime.session.recoveryAttempts, budget: this.runtime.session.recoveryBudget }, payloadHash: '' };

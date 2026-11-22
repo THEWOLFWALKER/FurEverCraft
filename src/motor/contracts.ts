@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { BodyContext } from '../contracts/index.js';
+import { bodyContextKey } from '../contracts/context.js';
 import type { BlockPos, CellKnowledge, InputReceipt, Pose3D, ShapeKind, Vec3 } from './types.js';
 
 /**
@@ -167,6 +168,13 @@ export function isReal3DObservation(observation: WorldObservation): boolean {
   return observation.threeDimensional === true && observation.coordinateMapping === 'world-xyz';
 }
 
+export function matchesBodyObservation(observation: WorldObservation, body: BodyPort, context: BodyContext): boolean {
+  const key = bodyContextKey(context);
+  return bodyContextKey(body.context) === key && bodyContextKey(observation.context) === key
+    && observation.dimension === context.dimension && observation.source === body.source
+    && (!body.capabilities.threeDimensional || isReal3DObservation(observation));
+}
+
 /**
  * Public state surface for tools/control/web. A 3D adapter contributes a real
  * world pose including non-zero z; a legacy body never gets a fabricated z.
@@ -222,9 +230,10 @@ export function bodyStateFromObservation(observation: WorldObservation): BodySta
 }
 
 /** Synchronous state when the adapter exposes `peek`; never blocks or guesses. */
-export function bodyStateView(adapter: BodyAdapter | undefined): BodyStateView | undefined {
+export function bodyStateView(adapter: BodyAdapter | undefined, context?: BodyContext): BodyStateView | undefined {
   const observation = adapter?.peek?.();
-  return observation ? bodyStateFromObservation(observation) : undefined;
+  return adapter && observation && matchesBodyObservation(observation, adapter, context ?? adapter.context)
+    ? bodyStateFromObservation(observation) : undefined;
 }
 
 /** A legacy snapshot is explicitly 2D; planar x/y is never promoted to a 3D pose. */

@@ -3,7 +3,7 @@ import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import { matchesBridgeScope } from '../bridge/capabilities.js';
 import type { MemoryService, MemoryScope } from '../autonomous/memory.js';
 import type { SQLiteStore } from '../persistence/store.js';
-import { getAttachedBodyAdapter } from '../motor/contracts.js';
+import { getAttachedBodyAdapter, matchesBodyObservation } from '../motor/contracts.js';
 import { leaseContextEpoch } from '../execution/runtime.js';
 import { redact } from '../diagnostics/redaction.js';
 
@@ -22,6 +22,7 @@ export function createModelContextProvider(
   memory: MemoryService,
   currentScope: () => MemoryScope,
   router: ToolRouter,
+  observationAvailable: () => boolean = () => true,
 ): ModelContextProvider {
   return {
     identity: () => leaseContextEpoch(bridge.context),
@@ -29,8 +30,7 @@ export function createModelContextProvider(
       const { dimension, connectionEpoch, bodyEpoch } = bridge.context;
       let observation: object = { freshness: 'unknown', gap: true };
       try {
-        const body = getAttachedBodyAdapter(bridge);
-        const sample = body ? body.peek?.() : bridge.snapshot();
+        const sample = observationAvailable() ? readSample() : undefined;
         if (sample && leaseContextEpoch(sample.context) === leaseContextEpoch(bridge.context)) {
           const metadata = { source: sample.source, revision: sample.revision, freshness: sample.freshness, gap: sample.gap };
           observation = sample.freshness === 'current' && !sample.gap
@@ -38,6 +38,12 @@ export function createModelContextProvider(
             : metadata;
         }
       } catch { /* A missing observation remains unknown. */ }
+      function readSample() {
+        const body = getAttachedBodyAdapter(bridge);
+        if (!body) return bridge.snapshot();
+        const sample = body.peek?.();
+        return sample && matchesBodyObservation(sample, body, bridge.context) ? sample : undefined;
+      }
       const scope = currentScope();
       const history = memory.queryPlaces({ scope, limit: 4 });
       const places = history.items.map(place => ({

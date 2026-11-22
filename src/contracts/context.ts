@@ -19,6 +19,12 @@ export type UnresolvedScope = { status: 'unresolved'; missing: string[] };
 export type ResolvedScope = { status: 'resolved'; scope: StableScope };
 export type ScopeResolution = ResolvedScope | UnresolvedScope;
 
+/** Ephemeral body identity for input ownership and observation fencing. */
+export const bodyContextKey = (context: BodyContext) => JSON.stringify([
+  context.serverProfileId, context.accountId ?? '', context.worldGenerationId ?? '',
+  context.dimension, context.connectionEpoch, context.bodyEpoch,
+]);
+
 /** The immutable per-execution identity captured when work is admitted. */
 export const ExecutionContextSchema = z.object({
   scope: StableScopeSchema,

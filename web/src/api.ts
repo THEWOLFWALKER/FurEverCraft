@@ -10,7 +10,7 @@ export type BodyState = {
   dimension?: string; revision?: string; freshness?: string; source?: string;
   gap?: boolean; supported?: boolean; observedAt?: number;
 };
-export type SessionInfo = { state?: string; recoveryAttempts?: number; recoveryBudget?: number };
+export type SessionInfo = { state?: string; clientState?: string; recoveryAttempts?: number; recoveryBudget?: number };
 export type Status = {
   state?: string; paused?: boolean; stopping?: boolean; closed?: boolean;
   goal?: { goal_id?: string; text?: string; revision?: number; status?: string } | null;

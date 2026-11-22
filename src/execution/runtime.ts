@@ -4,6 +4,7 @@ import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
 import { findSkill, type SkillId } from '../skills/registry.js';
 import { skillRequiresInput } from './admission.js';
+import { bodyContextKey } from '../contracts/context.js';
 
 export type Lease = { leaseId: string; owner: string; resources: string[]; until: number; generation: number; contextEpoch: string };
 /**
@@ -11,10 +12,7 @@ export type Lease = { leaseId: string; owner: string; resources: string[]; until
  * epochs, so a dimension/account/server change also invalidates held leases rather than only
  * a reconnect.
  */
-export const leaseContextEpoch = (context: BodyContext) => JSON.stringify([
-  context.serverProfileId, context.accountId ?? '', context.worldGenerationId ?? '',
-  context.dimension, context.connectionEpoch, context.bodyEpoch,
-]);
+export const leaseContextEpoch = bodyContextKey;
 export type ExecutionStage = 'prepare' | 'dispatch' | 'verify' | 'complete';
 export type Progress = { stage: ExecutionStage; completed: number; total?: number; message?: string; at: number };
 export type ExecutorOptions = { clock?: Clock; leaseTtl?: number; watchdogTtl?: number; inputsEnabled?: () => boolean };

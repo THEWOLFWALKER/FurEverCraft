@@ -17,7 +17,7 @@ import { createConfiguredProvider } from '../providers/index.js';
 import type { HttpTransport } from '../providers/shared.js';
 import type { ProviderSession } from '../providers/session.js';
 import { SkillLifecycle } from '../skills/lifecycle.js';
-import { attachBodyAdapter, type BodyAdapter } from '../motor/contracts.js';
+import { attachBodyAdapter, matchesBodyObservation, type BodyAdapter } from '../motor/contracts.js';
 import { createSimulatedBodyAdapter } from '../fixtures/body-adapter.js';
 import type { BridgeService } from '../bridge/service/orchestrator.js';
 import type { Clock } from '../contracts/index.js';
@@ -25,7 +25,7 @@ import { ManualClock, SystemClock } from '../contracts/index.js';
 import { EventHub } from '../diagnostics/events.js';
 import { ControlService } from '../control/service.js';
 import { GoalManager, TaskScheduler } from '../autonomous/tasks.js';
-import { SessionSupervisor } from '../autonomous/session.js';
+import { SessionSupervisor, type ClientLifecycleAdapter } from '../autonomous/session.js';
 import type { ProviderMetadata } from '../control/dto.js';
 import { navigate } from '../skills/navigation.js';
 import type { MotorFactory } from '../motor/controller.js';
@@ -79,6 +79,8 @@ export type RuntimeFactoryOptions = {
   transport?: HttpTransport;
   /** Optional P09 bridge-service orchestration owned/stopped with this runtime. */
   bridgeService?: { service: BridgeService; autostart?: boolean };
+  /** Connection and observation lifecycle for the same body supplied above. */
+  clientLifecycle?: ClientLifecycleAdapter;
   /** Whether body input may be dispatched. Defaults to on for the simulated profile only. */
   inputsEnabled?: boolean;
   /** Execution lease/watchdog window in clock milliseconds. */
@@ -131,6 +133,9 @@ export type RuntimeAssembly = {
   inputsEnabled: boolean;
   ownership?: RuntimeOwnershipLock;
   startBridgeService?(): Promise<void>;
+  observationAvailable(): boolean;
+  start(): Promise<void>;
+  recover(): Promise<import('./session.js').RecoveryResult>;
   close(): Promise<ShutdownReport>;
 };
 
@@ -155,6 +160,8 @@ function assertBodyAdapterContext(bridge: ClientBridgeCapabilities, adapter: Bod
   if ((actual.accountId ?? undefined) !== (expected.accountId ?? undefined)) throw mismatch('accountId');
   if ((actual.worldGenerationId ?? undefined) !== (expected.worldGenerationId ?? undefined)) throw mismatch('worldGenerationId');
   if (actual.dimension !== expected.dimension) throw mismatch('dimension');
+  if (actual.connectionEpoch !== expected.connectionEpoch) throw mismatch('connectionEpoch');
+  if (actual.bodyEpoch !== expected.bodyEpoch) throw mismatch('bodyEpoch');
 }
 
 type ResolvedProvider = { provider: ModelProvider; metadata: ProviderMetadata; canonical: boolean; providerName: string; registry?: Record<string, ModelProvider>; metadataByName?: Record<string, ProviderMetadata> };
@@ -287,11 +294,22 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const events = options.events ?? new EventHub(1024, store, bridge.context);
     const inputsEnabled = options.inputsEnabled ?? simulatedProfile;
     const bridgeService = options.bridgeService?.service;
+    const sessionSupervisor = new SessionSupervisor(events, options.clientLifecycle, options.maxRecoveryAttempts, async (context, signal) => {
+      const identity = leaseContextEpoch(context);
+      if (identity !== leaseContextEpoch(bridge.context)) return false;
+      const sample = bodyAdapter ? await bodyAdapter.observe({ signal }) : bridge.snapshot();
+      return identity === leaseContextEpoch(bridge.context) && identity === leaseContextEpoch(sample.context)
+        && sample.freshness === 'current' && !sample.gap
+        && (!bodyAdapter || ('pose' in sample && matchesBodyObservation(sample, bodyAdapter, bridge.context)));
+    });
     // An attached bridge service owns relay/observer/helper control. Its admission gate starts
     // closed and a failure re-closes it; the runtime must enforce that state instead of only
     // reporting it. Without an attached service the runtime's own inputs setting is authoritative.
     let closing = false;
-    const controlOpen = () => !closing && (!bridgeService || bridgeService.status().admissionOpen) && (simulatedProfile || gameBundle.assess(['protocol.decode', 'control.motion']).available);
+    const observationAvailable = () => !closing && (!sessionSupervisor.managed || sessionSupervisor.state === 'ready');
+    const controlOpen = (): boolean => observationAvailable() && (!sessionSupervisor.managed || session.state === 'running')
+      && (!bridgeService || bridgeService.status().admissionOpen)
+      && (simulatedProfile || gameBundle.assess(['protocol.decode', 'control.motion']).available);
     const arbiter = new InputArbiter(() => clock.now(), () => leaseContextEpoch(bridge.context));
     // A 3D navigation skill advances virtual time while it plans/executes bounded steps; the
     // legacy 1s default would abort legitimate routes. Progress still renews the watchdog, and
@@ -325,7 +343,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const lifecycle = new SkillLifecycle(undefined, { now: () => clock.now() });
     const nav: RuntimeNavPort = options.nav ?? { navigate };
     const motor = options.motor;
-    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav,
+    const router = new ToolRouter(bridge, store, session.events, executor, memory, () => clock.now(), admission, { knowledge, lifecycle, nav, observationAvailable,
       ...(motor ? { motor } : {}),
       ...(options.bridgeService ? { controlGeneration: () => options.bridgeService!.service.status().control.generation } : {}),
     });
@@ -333,7 +351,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       canonical: resolvedProvider.canonical,
       providerName: resolvedProvider.providerName,
       providers: resolvedProvider.registry,
-      modelContext: createModelContextProvider(bridge, store, memory, () => memoryScopeOf(bridge.context), router),
+      modelContext: createModelContextProvider(bridge, store, memory, () => memoryScopeOf(bridge.context), router, observationAvailable),
     });
     const currentProvider = () => loop.providerSession?.modelProvider ?? provider;
     const providerMetadata = () => {
@@ -344,14 +362,13 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     const goalManager = new GoalManager(store, session.events, () => bridge.context);
     // The scheduler's wake hook really advances one decision turn through the same AgentLoop.
     const scheduler = new TaskScheduler(session.events, async (reason, _generation, signal) => {
-      if (control.pausedValue || control.stoppingValue) return;
+      if (control.pausedValue || control.stoppingValue || !observationAvailable()) return;
       // Use the actual active goal (and its revision) so user goals can progress; without one
       // there is nothing to drive and the wake is a no-op.
       const active = store.listGoalsScoped(runtimeScopeKey(), 'active')[0];
       if (!active) return;
       await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, AbortSignal.any([signal, control.abortSignal]), { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId });
     }, 25);
-    const sessionSupervisor = new SessionSupervisor(session.events);
     // Wire the scheduler to the event stream so goal/execution/effect/session events coalesce
     // into a single wake instead of a per-tick model call.
     const unsubscribeScheduler = session.events.subscribe(event => scheduler.observe(event));
@@ -363,18 +380,45 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         || event.type === 'relay-exit' || event.type === 'observer-failure' || event.type === 'fatal'
         || (event.type === 'ipc-overflow' && (event.controlLost === true || event.globalUnknown === true));
       if (!controlLost) return;
+      if (event.type === 'relay-exit' || event.type === 'observer-failure' || event.type === 'fatal'
+        || (event.type === 'control-revoked' && event.reason === 'observer-gap')
+        || (event.type === 'ipc-overflow' && event.globalUnknown)) sessionSupervisor.invalidate();
+      try { scheduler.humanControl(`bridge:${event.type}`); } catch { /* a diagnostic write must not prevent cancellation */ }
+      try { loop.interrupt(); } catch { /* provider cancellation must not prevent body cancellation */ }
       try { executor.cancelAll(`bridge:${event.type}`); } catch { /* cancellation is best effort */ }
       try { lifecycle.humanControl(`bridge:${event.type}`); } catch { /* lifecycle may already be closed */ }
     });
     const dependencies: RuntimeDependencies = { gameBundle, clock, store, events: session.events, get provider() { return currentProvider(); }, body: bridge, nav, motor, ...(bodyAdapter ? { bodyAdapter } : {}) };
     let shutdownPromise: Promise<ShutdownReport> | undefined;
+    let startPromise: Promise<void> | undefined;
     const startBridgeService = bridgeService ? async () => { await bridgeService.start(); } : undefined;
     const assembly = {
       runtimeProfile: profile, gameBundle, bridge, store, session, router, get provider() { return currentProvider(); }, get providerMetadata() { return providerMetadata(); }, loop, clock, control, goalManager, scheduler, sessionSupervisor,
       memory, get memoryScope() { return memoryScopeOf(bridge.context); }, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
-      dependencies, ownerId: session.ownerId, inputsEnabled, ownership,
+      dependencies, ownerId: session.ownerId, inputsEnabled, ownership, observationAvailable,
+      start(): Promise<void> {
+        if (closing) return Promise.reject(new Error('runtime-closed'));
+        return startPromise ??= (async () => {
+          if (startBridgeService) await startBridgeService();
+          if (closing) throw new Error('runtime-closed');
+          await sessionSupervisor.start();
+          if (closing) throw new Error('runtime-closed');
+          session.start();
+          scheduler.wake('runtime-started');
+        })().catch(error => { startPromise = undefined; throw error; });
+      },
+      async recover() {
+        if (closing) throw new Error('runtime-closed');
+        if (options.clientLifecycle && sessionSupervisor.state !== 'ready') {
+          if (!await sessionSupervisor.recover()) throw new Error('session-reconnect-unavailable');
+        }
+        if (closing) throw new Error('runtime-closed');
+        const result = session.recover();
+        scheduler.wake('runtime-recovered');
+        return result;
+      },
       close(): Promise<ShutdownReport> {
         if (shutdownPromise) return shutdownPromise;
         let resolveShutdown!: (report: ShutdownReport) => void;
@@ -399,7 +443,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         };
         // Fixture-only runtimes have no asynchronous body resources; keep their cleanup
         // synchronous for older callers while returning the same awaitable contract.
-        if (!bridgeService && !shutdown && executor.idle && loop.idle && !uncertain.length) {
+        if (!bridgeService && !options.clientLifecycle && !shutdown && executor.idle && loop.idle && !uncertain.length) {
           void sessionSupervisor.stop();
           resolveShutdown(finalize());
           return shutdownPromise;

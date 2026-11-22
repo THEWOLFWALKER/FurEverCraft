@@ -17,7 +17,7 @@ import type { EventHub } from '../diagnostics/events.js';
 import { redactError } from '../diagnostics/redaction.js';
 import { MemoryService, createPlaceResolver, type MemoryScope, type PlaceObservation } from '../autonomous/memory.js';
 import { KnowledgeService, knowledgeToolDefinitions } from '../autonomous/knowledge.js';
-import { getAttachedBodyAdapter, bodyStateFromObservation, type BodySource } from '../motor/contracts.js';
+import { getAttachedBodyAdapter, bodyStateFromObservation, matchesBodyObservation, type BodyPort, type BodySource } from '../motor/contracts.js';
 import type { MotorFactory } from '../motor/controller.js';
 import type { SkillLifecycle } from '../skills/lifecycle.js';
 import { syntheticCapture } from '../autonomous/bounds.js';
@@ -103,7 +103,10 @@ export type ToolRouterExtras = {
   /** Injected Motor writer factory used by the 3D control loop. */
   motor?: MotorFactory;
   controlGeneration?: () => number;
+  observationAvailable?: () => boolean;
 };
+
+const observationTools = new Set(['get_state', 'get_inventory', 'query_local_world', 'capture_view', 'remember_place']);
 
 export class ToolRouter {
   private readonly executor?: Executor;
@@ -115,6 +118,7 @@ export class ToolRouter {
   private readonly nav?: ToolRouterExtras['nav'];
   private readonly motor?: MotorFactory;
   private readonly controlGeneration?: () => number;
+  private readonly observationAvailable: () => boolean;
   /** The single write entry point every skill registers effects through (S04). */
   private readonly gateway?: ActionGateway;
   constructor(private readonly bridge: ClientBridgeCapabilities, private readonly store?: SQLiteStore, private readonly events?: EventHub, executor?: Executor, memory?: MemoryService, private readonly clockNow: () => number = () => Date.now(), private readonly admission?: ExecutionAdmission, extras: ToolRouterExtras = {}) {
@@ -129,6 +133,7 @@ export class ToolRouter {
     this.nav = extras.nav;
     this.motor = extras.motor;
     this.controlGeneration = extras.controlGeneration;
+    this.observationAvailable = extras.observationAvailable ?? (() => true);
     this.explicitMemoryScope = extras.memoryScope;
   }
   /** One shared classifier: read | write | control-write, including dynamic start_skill. */
@@ -160,12 +165,27 @@ export class ToolRouter {
       return true;
     });
   }
+  private async observeBody(body: BodyPort, signal?: AbortSignal) {
+    const epoch = leaseContextEpoch(this.bridge.context);
+    signal?.throwIfAborted();
+    const read = body.observe({ signal });
+    const observation = await (signal ? raceAbort(read, signal) : read);
+    signal?.throwIfAborted();
+    if (!this.observationAvailable()) throw new Error('observation-unavailable');
+    if (epoch !== leaseContextEpoch(this.bridge.context) || !matchesBodyObservation(observation, body, this.bridge.context)) {
+      throw new Error('observation-context-changed');
+    }
+    return observation;
+  }
   async invoke(call: ToolCall, admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal } = {}): Promise<z.infer<typeof ToolCallResultSchema>> {
     let raw: unknown;
     try { raw = JSON.parse(call.arguments || '{}'); } catch { return { callId: call.id, name: call.name, ok: false, error: 'invalid-json-arguments' }; }
     try {
       const schema = argsByTool[call.name]; if (!schema) return { callId: call.id, name: call.name, ok: false, error: 'unknown-tool' };
       const parsed = schema.safeParse(raw); if (!parsed.success) return { callId: call.id, name: call.name, ok: false, error: 'invalid-tool-arguments' };
+      if (observationTools.has(call.name) && !this.observationAvailable()) {
+        return { callId: call.id, name: call.name, ok: false, error: 'observation-unavailable' };
+      }
       const args = parsed.data as Record<string, unknown>;
       let result: unknown;
       switch (call.name) {
@@ -174,7 +194,7 @@ export class ToolRouter {
           if (body) {
             // An attached 3D body is authoritative. Never fall back to the planar snapshot when
             // observation fails: an unavailable 3D read must not look like a 2D body.
-            try { result = bodyStateFromObservation(await body.observe()); }
+            try { result = bodyStateFromObservation(await this.observeBody(body, admissionContext.signal)); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
             break;
           }
@@ -194,7 +214,11 @@ export class ToolRouter {
             if (typeof body.inventory !== 'number' || !Number.isInteger(body.inventory) || body.inventory < 0) {
               return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
             }
-            result = { count: body.inventory, source: body.source, ...(body.peek ? { revision: body.peek().revision } : {}) };
+            const observation = await this.observeBody(body, admissionContext.signal);
+            if (observation.freshness !== 'current' || observation.gap) {
+              return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
+            }
+            result = { count: body.inventory, source: body.source, revision: observation.revision, freshness: observation.freshness };
             break;
           }
           const snapshot = this.bridge.snapshot();
@@ -204,13 +228,9 @@ export class ToolRouter {
         case 'query_local_world': {
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
-            const epoch = leaseContextEpoch(this.bridge.context);
             let observation;
-            try { observation = await body.observe(); }
+            try { observation = await this.observeBody(body, admissionContext.signal); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
-            if (epoch !== leaseContextEpoch(this.bridge.context) || epoch !== leaseContextEpoch(observation.context)) {
-              return { callId: call.id, name: call.name, ok: false, error: 'observation-context-changed' };
-            }
             const state = bodyStateFromObservation(observation);
             result = {
               ...state,
@@ -227,7 +247,7 @@ export class ToolRouter {
           // revision must come from its own observation, not the legacy bridge.
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
-            try { result = syntheticCapture('tool-request', this.clockNow(), (await body.observe()).revision); }
+            try { result = syntheticCapture('tool-request', this.clockNow(), (await this.observeBody(body, admissionContext.signal)).revision); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
             break;
           }
@@ -274,13 +294,12 @@ export class ToolRouter {
             // to a witnessed pose (including z), not to model-supplied coordinates. The witness is
             // the observation's own revision/pose (a real identifier), never the model's claim.
             // A body that cannot observe fails closed instead of downgrading the place to unverified.
-            const epoch = leaseContextEpoch(this.bridge.context);
             const scope = this.memoryScope;
             let observation;
-            try { observation = await body.observe(); }
+            try { observation = await this.observeBody(body, admissionContext.signal); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
-            if (epoch !== leaseContextEpoch(this.bridge.context)) {
-              return { callId: call.id, name: call.name, ok: false, error: 'observation-context-changed' };
+            if (observation.freshness !== 'current' || observation.gap) {
+              return { callId: call.id, name: call.name, ok: false, error: 'observation-unavailable' };
             }
             result = this.memory.rememberPlaceFromObservation({
               placeId, context: scope,
@@ -604,11 +623,18 @@ export class AgentLoop {
   private readonly session?: ProviderSession;
   private canonicalQueue: Promise<void> = Promise.resolve();
   private readonly lifetime = new AbortController();
+  private pendingTurns = new AbortController();
   private readonly activeRuns = new Set<Promise<unknown>>();
   get idle(): boolean { return this.activeRuns.size === 0; }
   async whenIdle(): Promise<void> { await Promise.allSettled([...this.activeRuns]); }
   stop(): void {
     this.lifetime.abort();
+    this.interrupt();
+  }
+  interrupt(): void {
+    const oldTurns = this.pendingTurns;
+    this.pendingTurns = new AbortController();
+    oldTurns.abort();
     (this.session?.modelProvider ?? this.provider).cancel();
   }
   private runContext: { goalId?: string; goalRevision?: number; owner?: string } = {};
@@ -645,7 +671,7 @@ export class AgentLoop {
   }
 
   async run(messages: ModelMessage[], tools: ToolDefinition[] = defaultTools, signal?: AbortSignal, options: AgentRunOptions = {}) {
-    const runSignal = signal ? AbortSignal.any([signal, this.lifetime.signal]) : this.lifetime.signal;
+    const runSignal = AbortSignal.any([this.lifetime.signal, this.pendingTurns.signal, ...(signal ? [signal] : [])]);
     if (runSignal.aborted) throw new DOMException('The operation was aborted', 'AbortError');
     if (this.activeRuns.size >= 8) throw new Error('agent-loop-queue-full');
     const run = this.runOnce(messages, tools, runSignal, options);

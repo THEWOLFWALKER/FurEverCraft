@@ -556,8 +556,8 @@ export async function runServe(options: { db?: string; host?: string; port?: str
       throw new Error('model-provider-not-configured');
     }
     server = createControlServer(runtime, { host, pairing, pairingCode: codes.pairingCode, cliBearer, webRoot: options.webRoot, allowedOrigin: options.allowedOrigin });
+    await runtime.start();
     const url = await listenServer(server, host, Number(options.port ?? 3000));
-    runtime.session.start();
     console.log(buildServeStartupDocument({
       url, profile, db, pairing, cliBearer, webRoot: options.webRoot,
       config: configPath ? { path: configPath, profile: profileConfig?.profile ?? null, allowModelNetwork } : undefined,
