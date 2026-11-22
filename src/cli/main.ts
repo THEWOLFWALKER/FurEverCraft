@@ -1,3 +1,5 @@
+import { KnowledgeService } from '../autonomous/knowledge.js';
+import { importMcmetaDirectory, knowledgeReleaseFromImport } from '../autonomous/mcmeta-import.js';
 import { Command } from 'commander';
 import { FakeClientBridge } from '../bridge/fake/index.js';
 import { navigate } from '../skills/navigation.js';
@@ -102,6 +104,33 @@ export function runEventsCommand(options: { db?: string; cursor?: string; limit?
 export function runGoalReviseCommand(options: { db?: string; id: string; revision: number; change: string }) {
   if (!Number.isSafeInteger(options.revision) || options.revision < 0) throw new Error('invalid-goal-revision');
   return withUtilityStore(options.db, false, store => store.reviseGoal(options.id, options.revision, options.change));
+}
+
+export function runKnowledgeImportCommand(options: {
+  root: string; manifest: string; recheck?: string; db?: string; publish?: boolean;
+}) {
+  const input = { rootDir: options.root, manifestPath: options.manifest, recheckPath: options.recheck, nowUtc: new Date().toISOString() };
+  const imported = importMcmetaDirectory(input);
+  const summary = { target: imported.target, coverage: imported.coverage, diagnostics: imported.diagnostics.slice(0, 20) };
+  if (imported.status !== 'imported') return { ...summary, status: 'failed' as const, error: imported.error ?? 'import-failed' };
+  const target = getGameVersionProfile();
+  if (imported.target.edition !== target.edition || imported.target.version !== target.release
+    || imported.target.protocol !== target.protocolVersion || imported.target.dataVersion !== target.dataVersion) {
+    return { ...summary, status: 'failed' as const, error: 'knowledge-target-mismatch' };
+  }
+  const release = knowledgeReleaseFromImport(imported, { createdAt: input.nowUtc });
+  if (!options.publish) return { ...summary, status: 'validated' as const, releaseId: release.releaseId, facts: release.rules.length };
+  return withUtilityStore(options.db, false, store => {
+    const knowledge = new KnowledgeService({ store });
+    const existing = store.getKnowledgeRelease(release.releaseId);
+    // Retry with the original registration time and pass through immutable-content validation.
+    const candidate = existing
+      ? knowledgeReleaseFromImport(importMcmetaDirectory({ ...input, nowUtc: existing.createdAt }), { createdAt: existing.createdAt })
+      : release;
+    if (candidate.releaseId !== release.releaseId) throw new Error('knowledge-source-changed-during-import');
+    const ref = knowledge.publish(candidate);
+    return { ...summary, status: 'published' as const, releaseId: ref.releaseId, facts: candidate.rules.length };
+  });
 }
 
 export async function runDemo(db = process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent-phase2-demo.sqlite', scenario?: string) {
@@ -925,6 +954,18 @@ export function main(argv = process.argv) {
     .option('--mode <mode>', 'fixture|inspect|service|live', 'fixture')
     .option('--arm', 'request control admission after starting the bridge service')
     .action(options => runBridgeCommand(options));
+  program.command('knowledge:import')
+    .requiredOption('--root <directory>', 'local directory with reviewed sample files')
+    .requiredOption('--manifest <path>', 'JSON evidence manifest with SHA-256 values')
+    .option('--recheck <path>', 'independent manifest verification report')
+    .option('--db <path>', 'existing runtime SQLite database')
+    .option('--publish', 'publish and activate the verified release in SQLite')
+    .action((_options, command) => {
+      const options = command.optsWithGlobals();
+      const result = runKnowledgeImportCommand({ ...options, db: options.db ?? process.env.MINECRAFT_AGENT_DB });
+      console.log(JSON.stringify(redact(result)));
+      if (result.status === 'failed') process.exitCode = 1;
+    });
   program.command('goal:revise').requiredOption('--id <goalId>').requiredOption('--revision <revision>').requiredOption('--change <change>').option('--db <path>').action((options, command) => {
     const db = options.db ?? command.optsWithGlobals().db ?? process.env.MINECRAFT_AGENT_DB;
     console.log(JSON.stringify(redact(runGoalReviseCommand({ db, id: options.id, revision: Number(options.revision), change: options.change }))));

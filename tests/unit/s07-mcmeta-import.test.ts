@@ -3,6 +3,9 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { RuntimeOwnershipLock } from '../../src/execution/ownership.js';
+import { runKnowledgeImportCommand } from '../../src/cli/main.js';
+import { SQLiteStore } from '../../src/persistence/store.js';
 import { KnowledgeService } from '../../src/autonomous/knowledge.js';
 import {
   importMcmetaDirectory, knowledgeReleaseFromImport, parseResearchManifest,
@@ -53,6 +56,49 @@ const baseFiles = {
 };
 
 describe('S07 mcmeta importer', () => {
+  it('rejects traversing paths and recheck hashes that disagree with the manifest', () => {
+    const file = { path: '../outside.json', sha256: 'a'.repeat(64), branch_kind: 'data', commit };
+    expect(parseResearchManifest({ target, samples: [file] })).toMatchObject({
+      ok: false, errors: [{ code: 'manifest-unsafe-path', path: '../outside.json' }],
+    });
+    expect(parseResearchManifest({ target, samples: [{ ...file, path: 'version.json' }] }, {
+      results: [{ path: 'version.json', expected: 'b'.repeat(64), actual: 'b'.repeat(64), match: true }],
+    })).toMatchObject({ ok: false, errors: [{ code: 'recheck-manifest-conflict', path: 'version.json' }] });
+  });
+
+  it('validates without SQLite, then publishes an immutable and queryable release under the runtime lock', () => {
+    const input = fixture(baseFiles);
+    const manifest = join(input.root, 'manifest.json');
+    const db = join(input.root, 'runtime.sqlite');
+    const options = { root: input.root, manifest, db };
+    try {
+      writeFileSync(manifest, JSON.stringify(input.manifest));
+      const preview = runKnowledgeImportCommand(options);
+      expect(preview).toMatchObject({ status: 'validated', target: { version: '26.3' }, facts: expect.any(Number) });
+      new SQLiteStore(db).close();
+      const held = new RuntimeOwnershipLock(db);
+      held.acquire();
+      try { expect(() => runKnowledgeImportCommand({ ...options, publish: true })).toThrow('runtime-control-owned'); }
+      finally { held.release(); }
+
+      const published = runKnowledgeImportCommand({ ...options, publish: true });
+      expect(published).toMatchObject({ status: 'published', releaseId: (preview as { releaseId: string }).releaseId });
+      expect(runKnowledgeImportCommand({ ...options, publish: true })).toMatchObject({
+        status: 'published', releaseId: (preview as { releaseId: string }).releaseId,
+      });
+      const store = new SQLiteStore(db, { readonly: true });
+      try {
+        expect(store.listKnowledgeReleases()).toHaveLength(1);
+        expect(store.getActiveKnowledgeRelease()).toMatchObject({ releaseId: (preview as { releaseId: string }).releaseId });
+      } finally { store.close(); }
+      writeFileSync(join(input.root, 'version.json'), '{}');
+      expect(runKnowledgeImportCommand({ ...options, publish: true })).toMatchObject({ status: 'failed' });
+      const after = new SQLiteStore(db, { readonly: true });
+      try { expect(after.getActiveKnowledgeRelease()).toMatchObject({ releaseId: (preview as { releaseId: string }).releaseId }); }
+      finally { after.close(); }
+    } finally { input.cleanup(); }
+  });
+
   it('verifies every SHA-256 before parsing and emits global facts with coverage', () => {
     const { root, manifest, recheck, cleanup } = fixture(baseFiles);
     try {

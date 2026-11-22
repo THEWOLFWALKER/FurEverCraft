@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import type {
   KnowledgeCoverageEntry, KnowledgeFact, KnowledgeRelease, KnowledgeSource,
 } from './knowledge.js';
@@ -92,6 +92,13 @@ export type McmetaImportResult = {
 
 const UNKNOWN_TARGET: McmetaTarget = { edition: 'java', version: 'unknown', protocol: null, dataVersion: null, dataPack: null, resourcePack: null };
 const nowIso = () => new Date().toISOString();
+const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
+const MAX_SAMPLE_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORT_BYTES = 128 * 1024 * 1024;
+
+const safePath = (path: string) => path.length > 0 && !/:|[\x00-\x1f]/.test(path)
+  && path.split('/').every(part => part.length > 0 && part !== '.' && part !== '..');
+const safeSegment = (value: string) => /^[a-zA-Z0-9_-]+$/.test(value);
 
 function digest(bytes: Uint8Array): string { return createHash('sha256').update(bytes).digest('hex'); }
 function canonical(value: unknown): string {
@@ -160,7 +167,12 @@ export function parseResearchManifest(manifest: unknown, recheck?: unknown): { o
       errors.push({ code: 'recheck-mismatch', path, detail: { expected, actual } });
       continue;
     }
-    if (path && !byPath.has(path) && expected) {
+    const entry = byPath.get(path);
+    if (entry && (expected !== undefined && expected !== entry.sha256 || actual !== undefined && actual !== entry.sha256)) {
+      errors.push({ code: 'recheck-manifest-conflict', path });
+      continue;
+    }
+    if (path && !entry && expected) {
       entries.push({
         path, sha256: expected,
         source: String(record.source ?? 'misode/mcmeta'),
@@ -172,6 +184,15 @@ export function parseResearchManifest(manifest: unknown, recheck?: unknown): { o
       });
     }
   }
+  const known = new Set<string>();
+  for (const entry of entries) {
+    if (!safePath(entry.path) || !safeSegment(entry.branchKind) || (entry.commit && !safeSegment(entry.commit))) {
+      errors.push({ code: 'manifest-unsafe-path', path: entry.path });
+    }
+    if (!/^[a-f0-9]{64}$/.test(entry.sha256)) errors.push({ code: 'manifest-sample-sha256-invalid', path: entry.path });
+    if (known.has(entry.path)) errors.push({ code: 'manifest-duplicate-path', path: entry.path });
+    known.add(entry.path);
+  }
   if (entries.length === 0) errors.push({ code: 'manifest-empty' });
   if (errors.length) return { ok: false, errors };
   return { ok: true, info: { target, entries, ...(observations ? { observations } : {}), ...(candidate ? { candidate } : {}) } };
@@ -181,7 +202,10 @@ export function loadResearchManifestFiles(input: { manifestPath?: string; rechec
   const errors: McmetaDiagnostic[] = [];
   const read = (path: string | undefined): unknown => {
     if (!path) return undefined;
-    try { return JSON.parse(readFileSync(path, 'utf8')); }
+    try {
+      if (statSync(path).size > MAX_MANIFEST_BYTES) throw new Error('manifest-size-limit');
+      return JSON.parse(readFileSync(path, 'utf8'));
+    }
     catch (error) { errors.push({ code: 'manifest-read-failed', path, detail: error instanceof Error ? error.message : String(error) }); return undefined; }
   };
   return { manifest: read(input.manifestPath), recheck: read(input.recheckPath), errors };
@@ -195,7 +219,17 @@ function resolveSamplePath(rootDir: string, entry: McmetaFileEntry): string | un
     join(rootDir, `26.3-${entry.branchKind}`, entry.path),
     join(rootDir, entry.path.split('/').pop()!),
   ];
-  return candidates.find(candidate => existsSync(candidate));
+  for (const candidate of candidates) {
+    let file: string;
+    try { file = realpathSync(candidate); } catch { continue; }
+    const fromRoot = relative(rootDir, file);
+    if (!fromRoot || isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`)) {
+      throw new Error('file-outside-import-root');
+    }
+    if (!statSync(file).isFile()) throw new Error('sample-not-regular-file');
+    return file;
+  }
+  return undefined;
 }
 
 type ParsedFile = { entry: McmetaFileEntry; json: unknown };
@@ -321,6 +355,10 @@ export function importMcmetaDirectory(options: McmetaImportOptions): McmetaImpor
     return failedResult(UNKNOWN_TARGET, undefined, [...diagnostics, ...parsedManifest.errors], integrity, emptyCounts(), undefined);
   }
   const info = parsedManifest.info;
+  if (diagnostics.length) return failedResult(info.target, sourceCommitOf(info), diagnostics, emptyIntegrity(0), emptyCounts(), undefined);
+  let root: string;
+  try { root = realpathSync(options.rootDir); }
+  catch { return failedResult(info.target, sourceCommitOf(info), [{ code: 'import-root-unavailable' }], emptyIntegrity(0), emptyCounts(), undefined); }
   const counts = countCategories(info.entries);
   const nowUtc = options.nowUtc ?? nowIso();
   const transformerVersion = options.transformerVersion ?? 'furecraft-mcmeta-importer@0.3.0';
@@ -328,13 +366,24 @@ export function importMcmetaDirectory(options: McmetaImportOptions): McmetaImpor
 
   // 1. Verify every file *before* parsing anything.
   const resolved: Array<{ entry: McmetaFileEntry; bytes: Uint8Array }> = [];
-  let missing = 0; let mismatched = 0; let checked = 0;
+  let missing = 0; let mismatched = 0; let checked = 0; let totalBytes = 0;
   for (const entry of info.entries) {
-    const path = resolveSamplePath(options.rootDir, entry);
-    if (!path) { missing++; diagnostics.push({ code: 'file-missing', path: entry.path }); continue; }
     let bytes: Buffer;
-    try { bytes = readFileSync(path); }
-    catch (error) { missing++; diagnostics.push({ code: 'file-missing', path: entry.path, detail: error instanceof Error ? error.message : String(error) }); continue; }
+    try {
+      const path = resolveSamplePath(root, entry);
+      if (!path) throw new Error('file-missing');
+      const size = statSync(path).size;
+      if (size > MAX_SAMPLE_BYTES || totalBytes + size > MAX_IMPORT_BYTES) throw new Error('import-size-limit');
+      bytes = readFileSync(path);
+      totalBytes += bytes.byteLength;
+      if (bytes.byteLength > MAX_SAMPLE_BYTES || totalBytes > MAX_IMPORT_BYTES) throw new Error('import-size-limit');
+    } catch (error) {
+      missing++;
+      const code = error instanceof Error && ['file-missing', 'file-outside-import-root', 'sample-not-regular-file', 'import-size-limit'].includes(error.message)
+        ? error.message : 'sample-read-failed';
+      diagnostics.push({ code, path: entry.path });
+      continue;
+    }
     checked++;
     const actual = digest(bytes);
     if (actual !== entry.sha256) { mismatched++; diagnostics.push({ code: 'file-sha256-mismatch', path: entry.path, detail: { expected: entry.sha256, actual } }); continue; }
@@ -619,7 +668,7 @@ export function knowledgeReleaseFromImport(result: McmetaImportResult, options: 
   const createdAt = options.createdAt ?? nowIso();
   const releaseId = options.releaseId ?? createHash('sha256').update(canonical({
     target: result.target, sourceCommit: result.sourceCommit,
-    files: result.sources.map(source => `${source.path}:${source.sha256}`).sort(),
+    files: result.sources.map(({ registeredAt, ...source }) => source),
     transformer: 'furecraft-mcmeta-importer@0.3.0', schema: 'knowledge-release-v1',
   })).digest('hex');
   const release: KnowledgeRelease = {
