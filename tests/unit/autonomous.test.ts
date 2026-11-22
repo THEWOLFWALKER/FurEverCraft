@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createRuntime } from '../../src/execution/factory.js';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
+import type { ModelResponse } from '../../src/providers/scripted/index.js';
 import { SQLiteStore } from '../../src/persistence/store.js';
 import { EventHub } from '../../src/diagnostics/events.js';
 import { GoalManager, TaskScheduler } from '../../src/autonomous/tasks.js';
@@ -14,6 +17,32 @@ describe('A01-A05 autonomous modules', () => {
     const wake = vi.fn(); const scheduler = new TaskScheduler(events, wake, 1); scheduler.wake('goal'); scheduler.wake('observation'); await new Promise(resolve => setTimeout(resolve, 5));
     expect(wake).toHaveBeenCalledOnce(); expect(wake.mock.calls[0][0]).toContain('goal'); scheduler.close(); store.close();
   });
+  it('cannot dispatch an old scheduled model response after human control changes its generation', async () => {
+    const bridge = new FakeClientBridge();
+    const send = vi.spyOn(bridge, 'dispatchChat');
+    let invoked!: () => void;
+    const started = new Promise<void>(resolve => { invoked = resolve; });
+    let finish!: (value: ModelResponse) => void;
+    const runtime = createRuntime({ bridge, provider: {
+      complete: async () => {
+        invoked();
+        return new Promise<ModelResponse>(resolve => { finish = resolve; });
+      },
+      cancel: () => undefined,
+    } });
+    try {
+      const goal = await runtime.control.command({ requestId: 'scheduled-goal', command: 'goal.set', payload: { goalId: 'scheduled-goal', text: 'say hello' } });
+      expect(goal.state).toBe('terminal');
+      runtime.scheduler.wake('fixture-wake');
+      await started;
+      runtime.scheduler.humanControl('operator-steering');
+      finish({ stopReason: 'tool_calls', toolCalls: [{ id: 'old', name: 'send_chat', arguments: '{"text":"stale"}' }] });
+      await runtime.loop.whenIdle();
+      expect(send).not.toHaveBeenCalled();
+      expect(runtime.store.listEffects()).toHaveLength(0);
+    } finally { await runtime.close(); }
+  });
+
   it('keeps memory domains and pagination separate', () => {
     const store = new SQLiteStore(':memory:'); store.savePlace({ placeId: 'p', context: 'simulated', status: 'known', payload: { x: 1 } }); store.saveEpisode({ episodeId: 'e', context: 'simulated', eventRefs: ['x'], summary: { outcome: 'failed' } });
     const memory = new MemoryService(store); expect(memory.querySpatial().items).toHaveLength(1); expect(memory.queryEpisodic().items).toHaveLength(1); expect(memory.queryKnowledge().items).toHaveLength(0); store.close();

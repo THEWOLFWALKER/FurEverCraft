@@ -119,7 +119,8 @@ export class GoalManager {
 export class TaskScheduler {
   private pending = new Set<string>(); private timer?: ReturnType<typeof setTimeout>; private running = false;
   private paused = false; private stopped = false; private planGeneration = 0;
-  constructor(private readonly events: EventHub, private readonly onWake: (reason: string, generation: number) => Promise<void> | void, private readonly idleMs = 1000) {}
+  private activeWake?: AbortController;
+  constructor(private readonly events: EventHub, private readonly onWake: (reason: string, generation: number, signal: AbortSignal) => Promise<void> | void, private readonly idleMs = 1000) {}
   get generation() { return this.planGeneration; }
   get pausedValue() { return this.paused; }
   get stoppedValue() { return this.stopped; }
@@ -149,6 +150,7 @@ export class TaskScheduler {
    */
   humanControl(reason = 'human-control') {
     this.planGeneration++;
+    this.activeWake?.abort();
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     this.pending.clear();
@@ -156,25 +158,30 @@ export class TaskScheduler {
     return this.planGeneration;
   }
   pause() { this.paused = true; return this.humanControl('pause'); }
-  resume() { if (this.stopped) return false; this.paused = false; this.planGeneration++; return true; }
+  resume() { if (this.stopped) return false; this.paused = false; this.planGeneration++; this.activeWake?.abort(); return true; }
   async flush() {
     if (this.running || !this.pending.size || this.paused || this.stopped) return;
     this.running = true;
     const reasons = [...this.pending]; this.pending.clear();
     const generation = this.planGeneration;
+    const controller = new AbortController();
+    this.activeWake = controller;
     try {
-      await this.onWake(reasons.join(','), generation);
+      await this.onWake(reasons.join(','), generation, controller.signal);
       // A pause/cancel/stop that landed while the model was running invalidates this wake.
       if (generation !== this.planGeneration || this.paused || this.stopped) {
         this.events.publish('scheduler.stale-wake', { generation, current: this.planGeneration, reasons }, false);
         return;
       }
       this.events.publish('scheduler.woke', { reasons, generation }, false);
+    } catch {
+      this.events.publish(controller.signal.aborted ? 'scheduler.stale-wake' : 'scheduler.wake-failed', { reasons, generation }, false);
     } finally {
+      this.activeWake = undefined;
       this.running = false;
       if (this.pending.size && !this.paused && !this.stopped) this.wake('coalesced');
     }
   }
   observe(event: Event) { if (/goal|execution|effect|session|observation|error/.test(event.kind)) this.wake(event.kind); }
-  close() { this.stopped = true; this.planGeneration++; if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.pending.clear(); }
+  close() { this.stopped = true; this.planGeneration++; this.activeWake?.abort(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.pending.clear(); }
 }
