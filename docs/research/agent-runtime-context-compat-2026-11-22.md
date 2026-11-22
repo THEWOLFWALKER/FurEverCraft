@@ -13,3 +13,7 @@ Minecraft Java 26.3 继续固定 **777 / 5023**。本次实际核对 GitHub API�
 流式合同另外核对了官方 SDK 源码。OpenAI 请求 `stream_options.include_usage` 后，普通 chunk 的 `usage` 可以是 null，最后的统计 chunk 单独携带 usage 与空 choices。Anthropic 的每个工具块需要按索引拼接 `input_json_delta`，并收到该块的 `content_block_stop` 才能进入执行候选。加入对应正反离线样本。线上配置必须显式提供模型 ID，避免把夹具占位符当成可用模型。参考 [OpenAI SDK 类型](https://github.com/openai/openai-node/blob/main/src/resources/chat/completions/completions.ts)、[Anthropic 流式事件示例](https://platform.claude.com/docs/en/build-with-claude/streaming)。
 
 压缩帧的独立离线样本也核对了 PrismarineJS 固定上游实现。内层先写原始 body 字节数，再写 zlib 内容，外层 Packet Length 统计整个内层。旧样本把两类长度互换，已更正。观察器在缺少压缩协商证据时报告 `unknown`，仅按显式未压缩假设形成低可信的帧元数据。无法确定边界或丢帧时，两个方向均停止解码，各自重新锚定才恢复。参考 [固定压缩实现](https://github.com/PrismarineJS/node-minecraft-protocol/blob/a1a33809c49553e544a7efd3d8bc03eb0867f4ab/src/transforms/compression.js)、[固定 framing 实现](https://github.com/PrismarineJS/node-minecraft-protocol/blob/a1a33809c49553e544a7efd3d8bc03eb0867f4ab/src/transforms/framing.js)。
+
+Node 子进程 IPC 的 `send()` 返回 false 可能只是原生发送队列积压。Supervisor 仍等待对应响应，并按发送回调错误或请求期限结算，避免把已经入队的请求报成失败再引发重复派发。真实队列拒绝、丢观察证据和开关权限继续分别报告。参考 [Node.js child_process.send](https://nodejs.org/api/child_process.html#subprocesssendmessage-sendhandle-options-callback)。
+
+运行时识别 Node 内置 fetch 可携带的部分 Undici 瞬时错误码，如连接超时和 socket 断开。它们与可重试 HTTP 错误共用预算，TLS 证书错误不重试。夹具通过替换 fetch 校验恢复与拒绝分支，无外部网络调用。参考 [Undici 错误合同](https://github.com/nodejs/undici/blob/main/docs/docs/api/Errors.md)。

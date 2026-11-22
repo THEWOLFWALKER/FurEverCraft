@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { OpenAIProvider, parseSSE, type HttpTransport, ProviderError, MAX_SSE_RECORD_BYTES, MAX_SSE_RESPONSE_BYTES } from '../../src/providers/openai/index.js';
+import { describe, expect, it, vi } from 'vitest';
+import { FetchTransport, OpenAIProvider, parseSSE, type HttpTransport, ProviderError, MAX_SSE_RECORD_BYTES, MAX_SSE_RESPONSE_BYTES } from '../../src/providers/openai/index.js';
 import { AnthropicProvider, anthropicMessages } from '../../src/providers/anthropic/index.js';
 import type { ModelMessage } from '../../src/providers/scripted/index.js';
 
@@ -140,4 +140,24 @@ describe('documented streaming response contracts', () => {
       await expect(response).rejects.toThrow('provider-stream-truncated');
     }
   });
+});
+
+it('retries an Undici socket error once within the runner budget but does not retry TLS failures', async () => {
+  const socketError = new TypeError('fetch failed', { cause: { code: 'UND_ERR_SOCKET' } });
+  const certificateError = new TypeError('fetch failed', { cause: { code: 'CERT_HAS_EXPIRED' } });
+  const fetchMock = vi.fn<typeof fetch>()
+    .mockRejectedValueOnce(socketError)
+    .mockImplementationOnce(async () => Response.json(transportResponse))
+    .mockRejectedValueOnce(certificateError);
+  vi.stubGlobal('fetch', fetchMock);
+  try {
+    const provider = new OpenAIProvider(new FetchTransport({ allowModelNetwork: true }), 'https://api.openai.com/v1', 'fixture-model', undefined, {
+      maxRetriesPerRequest: 1,
+      sleep: async () => undefined,
+    });
+    await expect(provider.complete([], [])).resolves.toMatchObject({ text: 'ok' });
+    await expect(provider.complete([], [])).rejects.toBe(certificateError);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.redirect === 'error')).toBe(true);
+  } finally { vi.unstubAllGlobals(); }
 });

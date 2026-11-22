@@ -16,23 +16,51 @@ export { openAIMessages, anthropicMessages, validateCanonicalHistory, admitToolC
 export { ProviderSession } from '../session.js';
 export type { ProviderSessionOptions, ProviderSessionRunOptions } from '../session.js';
 
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'EAI_AGAIN',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+]);
+
+function normalizeTransportError(error: unknown): unknown {
+  // Node fetch reports transport failures as TypeError with the underlying Undici
+  // or system error as cause. Leave aborts, bad URLs and TLS errors non-retryable.
+  if (!(error instanceof TypeError)) return error;
+  const cause = error.cause as { code?: unknown } | undefined;
+  const code = cause?.code;
+  return typeof code === 'string' && TRANSIENT_NETWORK_CODES.has(code)
+    ? new ProviderError('provider-transient-network-error', undefined, undefined, true)
+    : error;
+}
+
 export class FetchTransport implements HttpTransport {
   constructor(private readonly options: { allowModelNetwork?: boolean; now?: () => number } = {}) {}
   private assertNetworkAllowed() { if (!this.options.allowModelNetwork) throw new ProviderError('model-network-disabled', undefined, undefined, false); }
-  private async responseError(r: Response, provider?: string): Promise<never> {
+  private async request(url: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal): Promise<Response> {
+    this.assertNetworkAllowed();
+    try {
+      return await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), redirect: 'error', signal });
+    } catch (error) {
+      throw normalizeTransportError(error);
+    }
+  }
+  private async *read(body: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<string> {
+    try { yield* decodeBytes(body, signal); }
+    catch (error) { throw normalizeTransportError(error); }
+  }
+  private responseError(r: Response): never {
     const retryAfter = r.headers.get('retry-after');
-    const error = new ProviderError(`provider-http-${r.status}`, r.status, provider, r.status === 408 || r.status === 429 || r.status >= 500);
+    void r.body?.cancel().catch(() => undefined);
+    const error = new ProviderError(`provider-http-${r.status}`, r.status, undefined, r.status === 408 || r.status === 429 || r.status >= 500);
     Object.defineProperty(error, 'retryAfterMs', { value: retryAfter ? parseRetryAfter(retryAfter, (this.options.now ?? Date.now)()) : undefined });
     throw error;
   }
   async post(url: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal) {
-    this.assertNetworkAllowed();
-    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body), redirect: 'error', signal });
-    if (!r.ok) await this.responseError(r);
+    const r = await this.request(url, body, headers, signal);
+    if (!r.ok) this.responseError(r);
     if (!r.body) throw new ProviderError('provider-invalid-response');
     let bytes = 0;
     const chunks: string[] = [];
-    for await (const chunk of decodeBytes(r.body, signal)) {
+    for await (const chunk of this.read(r.body, signal)) {
       bytes += utf8Bytes(chunk);
       if (bytes > MAX_SSE_RESPONSE_BYTES) throw new ProviderError('provider-response-limit');
       chunks.push(chunk);
@@ -41,11 +69,10 @@ export class FetchTransport implements HttpTransport {
     catch { throw new ProviderError('provider-invalid-response'); }
   }
   async postStream(url: string, body: unknown, headers: Record<string, string>, signal?: AbortSignal) {
-    this.assertNetworkAllowed();
-    const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'text/event-stream', ...headers }, body: JSON.stringify(body), redirect: 'error', signal });
-    if (!r.ok) await this.responseError(r);
+    const r = await this.request(url, body, { accept: 'text/event-stream', ...headers }, signal);
+    if (!r.ok) this.responseError(r);
     if (!r.body) throw new ProviderError('provider-empty-stream');
-    return decodeBytes(r.body, signal);
+    return this.read(r.body, signal);
   }
 }
 
