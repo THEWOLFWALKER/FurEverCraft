@@ -37,7 +37,7 @@ export function memoryScopeOf(context: BodyContext): MemoryScope {
 
 /**
  * Body adapters label their observation source with `BodySource`
- * (`simulated` | `observed-server` | `legacy-simulated`), while memory records a
+ * independently of how memory records a
  * `PlaceObservation` source (`server-observed` | `simulated` | ...). Map the body value onto the
  * memory vocabulary instead of widening the memory type: a server-witnessed body observation is
  * `server-observed` (a trusted source), and both simulated variants are `simulated`. The original
@@ -45,6 +45,7 @@ export function memoryScopeOf(context: BodyContext): MemoryScope {
  */
 function placeObservationSource(source: BodySource): PlaceObservation['source'] {
   if (source === 'observed-server') return 'server-observed';
+  if (source === 'synthetic') return 'synthetic';
   return 'simulated';
 }
 

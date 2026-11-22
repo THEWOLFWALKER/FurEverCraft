@@ -24,6 +24,7 @@ import { collectDoctorReport, unavailableDoctorReport, type DoctorReport } from 
 import { ProcessSupervisor, type ChildProcessLike } from '../bridge/supervisor.js';
 import { spawnBridgeServiceProcess } from '../bridge/service/spawn.js';
 import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
+import { runPlayReplay } from './play-replay.js';
 
 /**
  * Credentials must never arrive as argv values: they are visible in process listings and shell
@@ -696,8 +697,8 @@ export async function runBridgeServiceCommand(config: BridgeServiceEntryConfig, 
   }
 }
 
-export type BridgeMode = 'fixture' | 'inspect' | 'service' | 'live';
-export type BridgeCommandOptions = { config?: string; mode?: string; arm?: boolean; output?: (value: unknown) => void };
+export type BridgeMode = 'fixture' | 'inspect' | 'service' | 'live' | 'play-replay';
+export type BridgeCommandOptions = { config?: string; mode?: string; input?: string; arm?: boolean; output?: (value: unknown) => void };
 export type BridgeFixtureUpstream = { port: number; close(): Promise<void> };
 export type BridgeCommandDependencies = {
   runService?: typeof runBridgeServiceCommand;
@@ -725,15 +726,21 @@ async function startEchoUpstream(): Promise<BridgeFixtureUpstream> {
  * uses targetHost/targetPort. The upstream gate must be explicitly true in both modes.
  */
 export async function runBridgeCommand(options: BridgeCommandOptions = {}, deps: BridgeCommandDependencies = {}): Promise<void> {
+  const mode = (options.mode ?? 'fixture') as BridgeMode;
+  const write = options.output ?? ((value: unknown) => console.log(JSON.stringify(redact(value))));
+  if (!['fixture', 'inspect', 'service', 'live', 'play-replay'].includes(mode)) throw new Error('invalid-bridge-mode');
+  if (options.arm && mode !== 'service') throw new Error('arm-requires-service-mode');
+  if (mode === 'play-replay') {
+    if (options.config || !options.input) throw new Error('play-replay-requires-input-only');
+    write(runPlayReplay(options.input));
+    return;
+  }
+  if (options.input) throw new Error('input-requires-play-replay-mode');
   // The default command is the offline fixture. `client-offline.example.json` has the
   // upstream gate closed by design, so it can never run the default mode; the dedicated
   // fixture config is the only shipped file whose true gate authorizes the loopback echo.
   const file = resolve(options.config ?? 'configs/bridge-fixture.example.json');
   const config = loadProfileConfig(file, 'bridge');
-  const mode = (options.mode ?? 'fixture') as BridgeMode;
-  const write = options.output ?? ((value: unknown) => console.log(JSON.stringify(redact(value))));
-  if (!['fixture', 'inspect', 'service', 'live'].includes(mode)) throw new Error('invalid-bridge-mode');
-  if (options.arm && mode !== 'service') throw new Error('arm-requires-service-mode');
   const profile = getGameVersionProfile();
   const configuredTarget = config.targetHost !== undefined && config.targetPort !== undefined
     ? { host: config.targetHost, port: config.targetPort }
@@ -951,7 +958,8 @@ export function main(argv = process.argv) {
   });
   program.command('bridge')
     .option('--config <path>', 'profile config')
-    .option('--mode <mode>', 'fixture|inspect|service|live', 'fixture')
+    .option('--mode <mode>', 'fixture|inspect|service|live|play-replay', 'fixture')
+    .option('--input <path>', 'offline PLAY packet fixture JSON for play-replay mode')
     .option('--arm', 'request control admission after starting the bridge service')
     .action(options => runBridgeCommand(options));
   program.command('knowledge:import')

@@ -12,7 +12,7 @@ import type { BlockPos, CellKnowledge, InputReceipt, Pose3D, ShapeKind, Vec3 } f
  * mapping explicitly and reports `threeDimensional: false`, so consumers fail
  * closed instead of silently inventing a `z = 0` volume.
  */
-export type BodySource = 'simulated' | 'observed-server' | 'legacy-simulated';
+export type BodySource = 'simulated' | 'observed-server' | 'legacy-simulated' | 'synthetic';
 export type CoordinateMapping = 'world-xyz' | 'legacy-2d-xz';
 export type JumpCapability = 'none' | 'short';
 export type BodyCapabilities = {

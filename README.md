@@ -24,7 +24,7 @@ npm run test:offline -- --maxWorkers=1 --minWorkers=1
 ## 当前实现与待完成
 
 - 已有框架：版本兼容 registry/port、候选 bundle、撤权和停机、模型上下文注入与 compact、工具结果配对、模型请求重试及控制台。验证以 [当前进度](PROGRESS.md) 为准。
-- 待完成：S01–S09 剩余迁移及 61 项处置——ActionGateway/EffectCoordinator 全链、数据库迁移 5–7、动态 scope/时间、helper 独立 watchdog、真实 26.3 codec/projector、知识 importer、Motor 实机适配及部分 provider/SSE 问题。
+- 待完成：S01–S09 剩余迁移以进度表为准。协议上已有只读 PLAY 离线回放和三维观测接线。生产侧仍需完整的 26.3 注册表与区块基线、持续位姿观测、正式客户端装配和 Motor 输入校准。
 
 现有界面语言为英文，保持一致，不另造营销首页。按用户 frontend-design-style 保留蓝白克制视觉、信息层级、未知计数、状态色、焦点与 reduced-motion。前端已类型检查/构建与展示逻辑验证，**未做浏览器视觉验收**。
 
@@ -53,6 +53,7 @@ npm run doctor -- --profile simulated
 npm run bridge:protocol
 npm run bridge:fixture
 npm run cli -- bridge --mode inspect --config configs/client-offline.example.json
+npm run cli -- bridge --mode play-replay --input configs/java-26.3-play-replay.fixture.json
 npm run serve -- --profile simulated --config configs/serve-offline.example.json
 npm run cli -- attach --url http://127.0.0.1:3000
 ```
@@ -64,6 +65,7 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - `test:web:e2e` 会 `build` + `build:web` + `playwright test`；**本轮不运行**。
 - `test:windows:offline` 仅跑 `tests/windows`；Windows CI 前提见 `.github/workflows/offline.yml`。
 - `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/bridge-fixture.example.json` 启动本地字节回环，`bridge:protocol` 用 `configs/simulated.json` 运行本地字节回环。查看配置使用 `bridge --mode inspect`。
+- `bridge --mode play-replay` 从 JSON 回放已拆帧的 26.3 候选 PLAY 样本。每项提供 `direction`、该方向连续递增的字符串 `sequence`，以及含包 ID 的 `payloadHex`。输出 `synthetic`、各类解码计数和可用的三维锚点。该模式的网络与输入门禁关闭，无法解析的碰撞几何保留未知。
 
 ## 配置模型供应商
 

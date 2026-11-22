@@ -1,0 +1,17 @@
+[
+  {
+    "direction": "server-to-client",
+    "sequence": "1",
+    "payloadHex": "4942bfe00000000000004050000000000000bff800000000000000000000000000000000000000000000000000000000000042b400000000000000000000"
+  },
+  {
+    "direction": "client-to-server",
+    "sequence": "1",
+    "payloadHex": "0042bfe00000000000004050000000000000bff800000000000042b4000000000000"
+  },
+  {
+    "direction": "server-to-client",
+    "sequence": "2",
+    "payloadHex": "08ffffffffffffe03f01"
+  }
+]

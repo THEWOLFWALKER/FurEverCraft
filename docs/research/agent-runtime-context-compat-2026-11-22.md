@@ -19,3 +19,21 @@ Node 子进程 IPC 的 `send()` 返回 false 可能只是原生发送队列积�
 运行时识别 Node 内置 fetch 可携带的部分 Undici 瞬时错误码，如连接超时和 socket 断开。它们与可重试 HTTP 错误共用预算，TLS 证书错误不重试。夹具通过替换 fetch 校验恢复与拒绝分支，无外部网络调用。参考 [Undici 错误合同](https://github.com/nodejs/undici/blob/5d7f657451f7b813d33513b4a1c46f923db63113/docs/docs/api/Errors.md)。
 
 多模态字段也按官方合同核对。Chat Completions 用 `image_url.url` 携带图片 URL 或 data URL。Messages 用 `image` block，data URL 拆成 `base64` source 的 `media_type` 与 `data`，普通 URL 用 `url` source。两个 serializer 共用无截图的输入夹具。参考 [OpenAI Chat Completions 图片字段](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Anthropic TypeScript SDK 图片类型](https://raw.githubusercontent.com/anthropics/anthropic-sdk-typescript/3edf5ebe90b1b40a5ed3b065139b3c7727c88b01/src/resources/messages/messages.ts)。
+
+## 26.3 PLAY 只读接线复核
+
+重新核对官方发布说明、两个 PrismarineJS 开放 PR 和上述固定 `protocol.json`。复算协议文件 SHA-256 与上次一致。客户端发来的位姿包和服务端位置修正分开处理。26.3 的确认包除 ID 外还带解析完成后的绝对坐标与朝向，离线投影只发布与绝对修正互相印证的锚点。相对修正与后续客户端移动会使旧锚点不可继续当作当前位置。测试使用独立构造的字节，没有使用真实客户端抓包。[Mojang 26.3 发布说明](https://www.minecraft.net/en-us/article/minecraft-java-edition-26-3) [PrismarineJS minecraft-data #1301](https://github.com/PrismarineJS/minecraft-data/pull/1301) [node-minecraft-protocol #1538](https://github.com/PrismarineJS/node-minecraft-protocol/pull/1538) [Mineflayer 26.3 teleport confirm #4125](https://github.com/PrismarineJS/mineflayer/pull/4125)
+
+固定候选表中的 PLAY 子集如下。包 ID 仅在所属方向和阶段有效。
+
+| 方向 | ID | 领域 |
+| --- | --- | --- |
+| 服务端到客户端 | `08`, `26`, `56` | 单方块更新、区块卸载、区段方块更新 |
+| 服务端到客户端 | `49`, `78` | 自身位置修正、重新进入配置阶段 |
+| 客户端到服务端 | `00`, `1e`–`21` | 确认位置修正、位置或视角更新、移动标志 |
+
+区段记录的候选表写作 VarInt。MCProtocolLib 实现使用 VarLong，低 12 位为局部 x/z/y，高位为状态 ID。当前解码采用两类编码在合法数值范围内一致的无符号子集，并支持超过五字节的记录，限制状态 ID 为非负的 31 位整数。用长记录和负区段坐标验证位布局。这项互证仍属于候选协议证据。[固定的 MCProtocolLib 实现](https://github.com/GeyserMC/MCProtocolLib/blob/2217a297db13cf15808008acf41a6229b8576090/protocol/src/main/java/org/geysermc/mcprotocollib/protocol/packet/ingame/clientbound/level/ClientboundSectionBlocksUpdatePacket.java)
+
+保留既有四模块 registry 和三维身体合同。新增的只读投影消费已知 phase、压缩状态及注册表世代下的有序帧。丢帧或重新配置后退役旧投影，完整区块包当前会使旧几何缓存失效。默认播放命令不加载注册表，方块状态 ID 缺几何证据时保留 unknown。原始 relay 的 sidecar 到生产投影、26.3 注册表/区块基线、连续身体位姿和 Windows 输入校准仍待接入。完整区块尤其需要核对灯光掩码与区段解码，保留独立于本子集的版本和证据。[PrismarineJS prismarine-chunk #334](https://github.com/PrismarineJS/prismarine-chunk/pull/334)
+
+复核 Windows helper 源码时核对了两个独立回执。BindWindow 证实 PID/HWND，GetWindowState 才读取前台和可见性。Node driver 现在等窗口观测验证后才允许输入，查询失败、换绑或较早查询迟到的回复都不能维持旧的输入资格。验证使用 FakeHelperTransport。

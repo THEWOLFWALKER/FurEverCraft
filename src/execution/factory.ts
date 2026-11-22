@@ -292,7 +292,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     // A failure here must fail construction (and release ownership) rather than replay accepted.
     store.recoverPendingReceipts();
     const events = options.events ?? new EventHub(1024, store, bridge.context);
-    const inputsEnabled = options.inputsEnabled ?? simulatedProfile;
+    const inputsEnabled = bodyAdapter?.source !== 'synthetic' && (options.inputsEnabled ?? simulatedProfile);
     const bridgeService = options.bridgeService?.service;
     const sessionSupervisor = new SessionSupervisor(events, options.clientLifecycle, options.maxRecoveryAttempts, async (context, signal) => {
       const identity = leaseContextEpoch(context);
