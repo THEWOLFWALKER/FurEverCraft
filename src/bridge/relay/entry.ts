@@ -1,7 +1,9 @@
 import type { ObserverEvent } from '../observer/bounded.js';
 import { randomUUID } from 'node:crypto';
-import { ObserverWorkerHost, stoppedObserverState, type ObserverHostLimits } from '../observer/host.js';
-import { createRawTcpRelay, type RawTcpRelay, type RelayConfig } from './raw.js';
+import { ObserverWorkerHost, stoppedObserverState, type ObserverHostLimits, type WorkerLike } from '../observer/host.js';
+import { IpcRequestSchema } from '../ipc/protocol.js';
+import { redactError } from '../../diagnostics/redaction.js';
+import { createRawTcpRelay, type RelayConfig } from './raw.js';
 
 /**
  * Relay child entry. Started by the local supervisor via child_process fork. It owns only the
@@ -29,10 +31,8 @@ type RelayIpc = {
   off?(event: 'message' | 'disconnect', listener: (message?: unknown) => void): unknown;
 };
 
-const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
-
 export type RelayObserverPublisher = {
-  /** Forward one observer event, coalescing observations while the IPC channel is unavaliable. */
+  /** Forward one observer event, coalescing observations while the IPC channel is unavailable. */
   event(event: ObserverEvent): void;
   /** Retry a pending coalesced gap; called from the bounded heartbeat, never per chunk. */
   flushGap(): void;
@@ -43,7 +43,7 @@ export type RelayObserverPublisher = {
  * Bounded relay->service observation bridge.
  *
  * The channel contract is explicit: `ipc.send()` returning false means the parent channel
- * queued the message; it was delivered exactly once and must not be retried. Observation
+ * queued the message; it was handed off once and must not be retried. Observation
  * events are only dropped (and coalesced into one explicit global gap per episode) when the
  * channel rejects synchronously by throwing. Relay forwarding never consults this state.
  */
@@ -85,31 +85,54 @@ export function createRelayObserverPublisher(
   };
 }
 
-export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Promise<{ stop: () => Promise<void> }> {
+export async function runRelayEntry(
+  config: RelayEntryConfig,
+  ipc: RelayIpc,
+  options: { createWorker?: () => WorkerLike; exit?: (code: number) => void } = {},
+): Promise<{ stop: () => Promise<void> }> {
   const sessionEpoch = `relay_session_${randomUUID()}`;
   const publisher = createRelayObserverPublisher(ipc, sessionEpoch);
   const { observer: observerConfig, ...relayConfig } = config;
   let observer: ObserverWorkerHost | undefined;
-  let activeRelay: RawTcpRelay | undefined;
+  const observationEnabled = observerConfig?.enabled === true;
+  const activeSessions = new Set<string>();
+  let observerEpoch: string | undefined;
   const awaitingReconnect = new Set<string>();
-  let startingObserver: Promise<unknown> | undefined;
+  let startingObserver: ReturnType<typeof installObserver> | undefined;
   let observerGeneration = 0;
-  const observerState = () => ({ ...(observer?.state() ?? stoppedObserverState()), awaitingReconnect: awaitingReconnect.size });
+  const observerState = () => ({
+    ...(observer?.state() ?? stoppedObserverState()),
+    observerEpoch,
+    awaitingReconnect: awaitingReconnect.size,
+  });
   const sendDiagnostic = (reason: string) => {
-    ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, event: 'diagnostic', payload: { kind: 'observer-failure', reason } });
+    try { ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, event: 'diagnostic', payload: { kind: 'observer-failure', reason } }); }
+    catch { /* parent loss is handled by the disconnect event */ }
   };
 
-  const installObserver = async (generation: number): Promise<unknown> => {
+  const installObserver = async (generation: number) => {
     if (stopping) throw new Error('relay-stopping');
-    if (observer?.state().running) return observerState();
+    if (observer?.state().running) return { recovered: false, observer: observerState() };
     if (observer) {
       await observer.stop();
       observer = undefined;
     }
     const host = new ObserverWorkerHost({
-      onEvent: event => publisher.event(event),
-      onFailure: reason => { sendDiagnostic(reason); },
-      limits: observerConfig?.limits,
+      createWorker: options.createWorker,
+      onEvent: event => {
+        if (observer !== host || !activeSessions.has(event.sessionEpoch) || awaitingReconnect.has(event.sessionEpoch)) return;
+        if (event.kind === 'observer_gap' && event.gap.scope === 'global') awaitingReconnect.add(event.sessionEpoch);
+        publisher.event(event);
+      },
+      onFailure: reason => {
+        if (observer !== host) return;
+        for (const epoch of activeSessions) awaitingReconnect.add(epoch);
+        sendDiagnostic(reason);
+      },
+      limits: {
+        ...(observerConfig?.maxSessions === undefined ? {} : { maxSessions: observerConfig.maxSessions }),
+        ...observerConfig?.limits,
+      },
     });
     try {
       host.start();
@@ -123,12 +146,13 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
       throw new Error(stopping ? 'relay-stopping' : 'observer-start-superseded');
     }
     // A new worker cannot infer framing from a TCP stream it joined midway through.
-    for (const session of activeRelay?.sessions() ?? []) awaitingReconnect.add(session.sessionEpoch);
+    for (const epoch of activeSessions) awaitingReconnect.add(epoch);
     observer = host;
-    return observerState();
+    observerEpoch = randomUUID();
+    return { recovered: true, observer: observerState() };
   };
 
-  const startObserver = (): Promise<unknown> => {
+  const startObserver = () => {
     if (!startingObserver) {
       startingObserver = installObserver(++observerGeneration).finally(() => { startingObserver = undefined; });
     }
@@ -139,15 +163,14 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
     observerGeneration++;
     const current = observer;
     observer = undefined;
+    observerEpoch = undefined;
     if (current) await current.stop();
     await startingObserver?.catch(() => undefined);
     return observerState();
   };
 
   let stopping = false;
-  // Boot-time enablement is controlled by config. An explicit start-observer can still start
-  // the worker later even when this flag was false.
-  if (observerConfig?.enabled) {
+  if (observationEnabled) {
     try { await startObserver(); }
     catch { sendDiagnostic('observer-worker-unavailable'); }
   }
@@ -159,11 +182,12 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
       try { if (!awaitingReconnect.has(relaySessionEpoch)) observer?.attach(direction, chunk, relaySessionEpoch); } catch { /* never block forwarding */ }
     },
     onSessionClose: relaySessionEpoch => {
+      activeSessions.delete(relaySessionEpoch);
       awaitingReconnect.delete(relaySessionEpoch);
       try { observer?.closeSession(relaySessionEpoch); } catch { /* never block teardown */ }
     },
   });
-  activeRelay = relay;
+  const unsubscribeSessions = relay.onSession(session => { activeSessions.add(session.sessionEpoch); });
   try { await relay.start(); }
   catch (error) {
     await stopObserver();
@@ -175,50 +199,73 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
   // configured for this relay (matching the v0.2 `observers.enabled` semantics).
   ipc.send({
     type: 'hello', protocolVersion: 1, process: 'relay', sessionEpoch, bootEpoch: sessionEpoch,
-    capabilities: observerConfig?.enabled === true ? ['control', 'observer'] : ['control'],
+    capabilities: observationEnabled ? ['control', 'observer'] : ['control'],
   });
   const heartbeat = setInterval(() => {
     publisher.flushGap();
-    ipc.send({
+    try { ipc.send({
       type: 'event', protocolVersion: 1, sessionEpoch, event: 'relay-state',
       payload: { sessions: relay.sessions().length, quota: relay.quota(), observer: observerState() },
-    });
+    }); } catch { /* disconnect owns shutdown */ }
   }, config.heartbeatMs ?? 250);
 
-  const stop = async () => {
-    if (stopping) return;
+  let stopPromise: Promise<void> | undefined;
+  const stop = () => {
+    if (stopPromise) return stopPromise;
     stopping = true;
     clearInterval(heartbeat);
-    await stopObserver();
-    await relay.stop().catch(() => undefined);
+    ipc.off?.('message', onMessage);
+    ipc.off?.('disconnect', onDisconnect);
+    unsubscribeSessions();
+    stopPromise = Promise.all([stopObserver(), relay.stop()]).then(() => undefined);
+    return stopPromise;
   };
-  ipc.on('message', (value?: unknown) => {
-    const request = value as { type?: string; requestId?: string; sessionEpoch?: string; command?: string };
-    if (request.type !== 'request' || !request.requestId) return;
+  const onMessage = (value?: unknown) => {
+    if (stopping) return;
+    const parsed = IpcRequestSchema.safeParse(value);
+    if (!parsed.success) return;
+    const request = parsed.data;
+    const reply = (result: unknown) => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch, ok: true, result });
+    const reject = (code: string, message: string) => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch, ok: false, error: { code, message } });
     if (request.sessionEpoch !== sessionEpoch) {
-      ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch, ok: false, error: { code: 'stale-session', message: 'session epoch mismatch' } });
+      reject('stale-session', 'session epoch mismatch');
       return;
     }
-    if (request.command === 'status') {
-      ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch, ok: true, result: { sessions: relay.sessions().length, address: relay.address, quota: relay.quota(), observer: observerState() } });
-    } else if (request.command === 'start-observer') {
-      void startObserver().then(
-        state => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId!, sessionEpoch, ok: true, result: { accepted: true, completed: true, status: 'running', observer: state } }),
-        error => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId!, sessionEpoch, ok: false, error: { code: 'observer-start-failed', message: errorText(error) } }),
-      );
-    } else if (request.command === 'stop-observer') {
-      void stopObserver().then(
-        state => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId!, sessionEpoch, ok: true, result: { accepted: true, completed: true, status: 'stopped', observer: state } }),
-        error => ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId!, sessionEpoch, ok: false, error: { code: 'observer-stop-failed', message: errorText(error) } }),
-      );
-    } else if (request.command === 'shutdown') {
-      void stop().then(() => { ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId!, sessionEpoch, ok: true, result: { stopped: true } }); process.exit(0); });
-    } else {
-      ipc.send({ type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch, ok: false, error: { code: 'unsupported-command', message: String(request.command) } });
+    switch (request.command) {
+      case 'status':
+        reply({ sessions: relay.sessions().length, address: relay.address, quota: relay.quota(), observer: observerState() });
+        break;
+      case 'start-observer':
+      case 'stop-observer':
+        if (!observationEnabled) {
+          reject('unsupported-command', 'observer disabled');
+          break;
+        }
+        if (request.command === 'start-observer') {
+          void startObserver().then(
+            outcome => reply({ accepted: true, completed: true, status: 'running', ...outcome }),
+            error => reject('observer-start-failed', redactError(error)),
+          ).catch(onDisconnect);
+        } else {
+          void stopObserver().then(
+            observer => reply({ accepted: true, completed: true, status: 'stopped', observer }),
+            error => reject('observer-stop-failed', redactError(error)),
+          ).catch(onDisconnect);
+        }
+        break;
+      case 'shutdown':
+        void stop().then(
+          () => { reply({ stopped: true }); options.exit?.(0); },
+          error => { reject('relay-stop-failed', redactError(error)); options.exit?.(1); },
+        ).catch(onDisconnect);
+        break;
+      default:
+        reject('unsupported-command', request.command);
     }
-  });
-  // Parent loss must not orphan the listener or its sockets.
-  ipc.on('disconnect', () => { void stop().then(() => process.exit(0)); });
+  };
+  const onDisconnect = () => { void stop().then(() => options.exit?.(0), () => options.exit?.(1)); };
+  ipc.on('message', onMessage);
+  ipc.on('disconnect', onDisconnect);
   return { stop };
 }
 
@@ -227,7 +274,7 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
 // is merely imported by a test harness that happens to expose an IPC channel.
 if (process.send && process.env.FUREVERCRAFT_RELAY_CONFIG) {
   const config = JSON.parse(process.env.FUREVERCRAFT_RELAY_CONFIG) as RelayEntryConfig;
-  void runRelayEntry(config, { send: message => process.send!(message), on: (event, listener) => process.on(event, listener), off: (event, listener) => process.off(event, listener) }).then(handle => {
+  void runRelayEntry(config, { send: message => process.send!(message), on: (event, listener) => process.on(event, listener), off: (event, listener) => process.off(event, listener) }, { exit: code => { process.exitCode = code; if (process.connected) process.disconnect?.(); } }).then(handle => {
     // SIGTERM is a graceful request (flush/close sessions), not an abrupt kill. The supervisor
     // falls back to force-kill only when the bounded grace expires without an exit.
     const shutdown = () => { void handle.stop().then(() => process.exit(0)).catch(() => process.exit(1)); };

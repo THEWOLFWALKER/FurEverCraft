@@ -47,7 +47,7 @@ describe('authority integrated into BridgeService', () => {
   });
   it('revokes on lost control IPC even when the parent never drains its queue', async () => {
     const events: string[] = [];
-    const service = new BridgeService({ controlReadiness: () => ({ ready: true, reasons: [] }), maxIpcMessages: 2, ipc: { send: () => false } });
+    const service = new BridgeService({ controlReadiness: () => ({ ready: true, reasons: [] }), maxIpcMessages: 2, ipc: { trySend: () => false } });
     await service.start(); service.on(e => events.push(e.type!));
     service.publishObserver({ index: 1 }); service.publishObserver({ index: 2 });
     expect(service.status()).toMatchObject({ admissionOpen: false, ipc: { controlLost: true, globalUnknown: true } });

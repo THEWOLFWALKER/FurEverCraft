@@ -136,6 +136,8 @@ type ReadyWaiter = { resolve: () => void; reject: (error: Error) => void; timer:
  */
 export class ObserverWorkerHost {
   private worker?: WorkerLike;
+  private retirement?: Promise<void>;
+  private stopPromise?: Promise<void>;
   private stopped = false;
   private lost = false;
   private readyValue = false;
@@ -161,7 +163,7 @@ export class ObserverWorkerHost {
   }
 
   start(): void {
-    if (this.worker || this.stopped) return;
+    if (this.worker || this.stopped || this.retirement) return;
     const worker = (this.options.createWorker ?? defaultWorker)();
     this.worker = worker;
     this.lost = false;
@@ -192,7 +194,7 @@ export class ObserverWorkerHost {
   /** Resolve once the worker has entered its message loop; rejects on failure/timeout. */
   ready(timeoutMs = this.limits.readyTimeoutMs): Promise<void> {
     if (this.stopped) return Promise.reject(new Error('observer-worker-stopped'));
-    if (this.readyValue && this.worker) return Promise.resolve();
+    if (this.readyValue && this.worker && !this.lost) return Promise.resolve();
     if (!this.worker) return Promise.reject(new Error('observer-worker-unavailable'));
     return new Promise<void>((resolve, reject) => {
       const waiter: ReadyWaiter = {
@@ -293,15 +295,20 @@ export class ObserverWorkerHost {
     try { this.worker?.postMessage({ type: 'close-session', sessionEpoch } satisfies WorkerInbound); } catch { /* worker gone */ }
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) return;
+  stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
     this.stopped = true;
     this.clearCredit();
     this.settleReady(new Error('observer-worker-stopped'));
     const worker = this.worker;
     this.worker = undefined;
-    if (!worker) return;
-    try { await worker.terminate(); } catch { /* best effort */ }
+    this.stopPromise = worker ? this.retire(worker) : this.retirement ?? Promise.resolve();
+    return this.stopPromise;
+  }
+
+  private retire(worker: WorkerLike): Promise<void> {
+    this.retirement ??= Promise.resolve().then(async () => { await worker.terminate(); });
+    return this.retirement;
   }
 
   private handleWorkerMessage(message: unknown): void {
@@ -325,7 +332,8 @@ export class ObserverWorkerHost {
     if (payload.type === 'state' && payload.direction && isDirection(payload.direction)) {
       const key = typeof payload.sessionEpoch === 'string' ? payload.sessionEpoch : DEFAULT_SESSION_KEY;
       if (this.closedSessions.has(key)) return;
-      const session = this.ensureSession(key);
+      // A delayed report from a closed explicit TCP session must not create it again.
+      const session = this.sessions.get(key) ?? (key === DEFAULT_SESSION_KEY ? this.ensureSession(key) : undefined);
       if (!session) return;
       const existing = session.directions[payload.direction];
       const next = normalizeDirection(payload.state, payload.direction);
@@ -419,7 +427,7 @@ export class ObserverWorkerHost {
       this.clearCredit();
       this.settleReady(new Error('observer-ack-timeout'));
       this.notifyFailure('observer-ack-timeout');
-      try { void Promise.resolve(worker?.terminate()).catch(() => undefined); } catch { /* worker already exited */ }
+      if (worker) void this.retire(worker).catch(() => undefined);
     }, this.limits.ackTimeoutMs);
     this.ackDeadline.unref?.();
   }

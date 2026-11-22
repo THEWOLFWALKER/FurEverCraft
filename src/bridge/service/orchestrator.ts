@@ -56,7 +56,8 @@ export type BridgeServiceOptions = {
   relay?: RelayMonitor;
   observer?: ObserverMonitor;
   helper?: HelperMonitor;
-  ipc?: { send(message: unknown): boolean };
+  /** Native Node send() owns the message even when it returns false. A try-send port may explicitly decline it. */
+  ipc?: { send(message: unknown): boolean } | { trySend(message: unknown): boolean };
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   log?: (level: 'info' | 'warn' | 'error', event: string, fields?: Record<string, unknown>) => void;
@@ -81,7 +82,7 @@ export type BridgeServiceStatus = {
   controlRevoked: boolean;
   control: ControlDecision;
   restarts: { attempts: number; max: number; lastDelayMs?: number };
-  ipc: { messages: number; bytes: number; dropped: number; controlLost: boolean; globalUnknown: boolean };
+  ipc: { messages: number; bytes: number; dropped: number; controlLost: boolean; globalUnknown: boolean; backpressured: boolean; lossRevision: number };
   shutdown: { forced: boolean; graceMs: number; releaseUncertain: boolean; errors: string[] };
 };
 
@@ -99,6 +100,9 @@ export class BridgeService {
   private releaseUncertain = false;
   private readonly shutdownErrors: string[] = [];
   private globalUnknown = false;
+  private ipcBlocked = false;
+  private ipcLossRevision = 0;
+  private ipcGapPending = false;
   private readonly outbox: BoundedIpcOutbox;
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
@@ -200,7 +204,37 @@ export class BridgeService {
   }
 
   publishObserver(event: unknown): void {
+    if (event && typeof event === 'object' && 'kind' in event && event.kind === 'observer_gap') {
+      void this.revokeControl('observer-gap');
+      this.emit({ type: 'observer-event', event }, true);
+      return;
+    }
     this.emit({ type: 'observer-event', event });
+  }
+
+  /** Only trusted composition can attest a fresh full view after a transport loss. */
+  confirmIpcResync(lossRevision: number): boolean {
+    if (!this.globalUnknown || this.ipcBlocked || this.ipcGapPending || this.isStopping()
+      || lossRevision !== this.ipcLossRevision) return false;
+    try {
+      const evidence = this.options.controlReadiness?.();
+      if (evidence?.ready !== true || !Array.isArray(evidence.reasons) || evidence.reasons.length) return false;
+    } catch { return false; }
+    this.globalUnknown = false;
+    this.emitState();
+    return !this.globalUnknown;
+  }
+
+  onIpcDeliveryFailure(): void { this.noteIpcLoss(1); }
+
+  private noteIpcLoss(dropped: number): void {
+    const firstLoss = !this.globalUnknown;
+    this.globalUnknown = true;
+    this.ipcGapPending = true;
+    this.ipcLossRevision++;
+    if (!firstLoss) return;
+    void this.revokeControl('ipc-visibility-lost');
+    this.notify({ type: 'ipc-overflow', dropped, controlLost: this.outbox.queued().controlLost, globalUnknown: true });
   }
 
   stop(reason = 'quit'): Promise<void> {
@@ -255,28 +289,24 @@ export class BridgeService {
       controlRevoked: !control.allowed,
       control,
       restarts: { attempts: this.restarts.length, max: this.options.maxRestarts ?? 3, ...(this.lastDelayMs === undefined ? {} : { lastDelayMs: this.lastDelayMs }) },
-      ipc: { ...this.outbox.queued(), globalUnknown: this.globalUnknown },
+      ipc: { ...this.outbox.queued(), globalUnknown: this.globalUnknown, backpressured: this.ipcBlocked, lossRevision: this.ipcLossRevision },
       shutdown: { forced: this.forcedShutdown, graceMs: this.options.shutdownGraceMs ?? 3_000, releaseUncertain: this.releaseUncertain, errors: [...this.shutdownErrors] },
     };
   }
 
   /** Queue a message for the parent. Control loss is surfaced as global uncertainty. */
   emit(event: BridgeServiceEvent | IpcMessageLike, control?: boolean): void {
-    const previous = this.outbox.queued();
-    const before = previous.dropped;
-    this.outbox.push(event, control);
-    const after = this.outbox.queued();
-    if (after.dropped > before) {
-      this.globalUnknown = this.globalUnknown || after.controlLost;
-      this.log('warn', 'ipc-queue-overflow', { dropped: after.dropped - before, controlLost: after.controlLost });
+    if (this.options.ipc) {
+      const before = this.outbox.queued().dropped;
+      this.outbox.push(event, control);
+      const after = this.outbox.queued();
+      const dropped = after.dropped - before;
+      if (dropped > 0) {
+        this.noteIpcLoss(dropped);
+        this.log('warn', 'ipc-queue-overflow', { dropped, controlLost: after.controlLost });
+      }
+      this.flush();
     }
-    if (after.controlLost && !previous.controlLost) {
-      this.globalUnknown = true;
-      void this.revokeControl('ipc-control-lost');
-      // Local notification bypasses the already saturated IPC queue.
-      this.notify({ type: 'ipc-overflow', dropped: after.dropped - before, controlLost: true, globalUnknown: true });
-    }
-    this.flush();
     this.notify(event as BridgeServiceEvent);
   }
 
@@ -289,10 +319,22 @@ export class BridgeService {
 
   /** Attempt to drain queued IPC without blocking. */
   flush(): void {
-    if (!this.options.ipc) return;
-    this.outbox.flush(message => {
-      try { return this.options.ipc!.send(message); } catch { return false; }
-    });
+    const ipc = this.options.ipc;
+    if (!ipc) return;
+    const send = (message: IpcMessageLike) => {
+      try {
+        if ('trySend' in ipc) return ipc.trySend(message);
+        ipc.send(message);
+        return true;
+      } catch { return false; }
+    };
+    const result = this.outbox.flush(send);
+    this.ipcBlocked = result.queued > 0;
+    if (!this.ipcBlocked && this.ipcGapPending) {
+      this.ipcGapPending = !send({ type: 'ipc-overflow', dropped: this.outbox.queued().dropped,
+        lossRevision: this.ipcLossRevision, controlLost: this.outbox.queued().controlLost, globalUnknown: true });
+      this.ipcBlocked = this.ipcGapPending;
+    }
   }
 
   private async onRelayExit(reason: string): Promise<void> {

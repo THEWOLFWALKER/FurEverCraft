@@ -307,7 +307,7 @@ describe('P23 goal race and lease revival', () => {
       // Explicit synthetic readiness; saturation begins only after successful arm.
       controlReadiness: () => ({ ready: true, reasons: [] }),
       relay, observer, helper,
-      ipc: { send: () => accept },
+      ipc: { trySend: () => accept },
       maxIpcMessages: 2,
       maxRestarts: 1,
       restartWindowMs: 60_000,

@@ -1,13 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import net from 'node:net';
-import { createRawTcpRelay } from '../../src/bridge/relay/raw.js';
 import {
-  RelayObserverSupervisor,
   createRelayObserverPublisher,
   runRelayEntry,
-  type RelayObserverHost,
-  type RelayObserverHostFactory,
 } from '../../src/bridge/relay/entry.js';
+import { ObserverSessionRegistry, type WorkerInbound } from '../../src/bridge/observer/worker.js';
 import { ObserverWorkerHost, type WorkerLike } from '../../src/bridge/observer/host.js';
 import { createBoundedObserver, type ObserverDirection, type ObserverEvent } from '../../src/bridge/observer/bounded.js';
 import { BridgeService, type ObserverMonitor } from '../../src/bridge/service/orchestrator.js';
@@ -44,44 +41,80 @@ class FakeWorker implements WorkerLike {
   async terminate() { this.terminated = true; return 0; }
 }
 
-type FakeHostRecord = {
-  options: Parameters<RelayObserverHostFactory>[0];
-  host: RelayObserverHost;
-  attached: Buffer[];
-  frames: number;
-  stopped: boolean;
-  parked: boolean;
-  emit: (event: ObserverEvent) => void;
-};
+class RegistryWorker extends FakeWorker {
+  private readonly registry = new ObserverSessionRegistry({
+    onEvent: event => this.emit('message', { type: 'event', event }),
+  });
+  constructor(private readonly acknowledgeChunks = true) {
+    super();
+    queueMicrotask(() => this.emit('message', { type: 'ready' }));
+  }
+  override postMessage(value: unknown) {
+    super.postMessage(value);
+    const message = value as WorkerInbound;
+    if (message.type === 'chunk' && this.acknowledgeChunks) {
+      this.registry.attach(message.sessionEpoch, message.direction, message.bytes);
+      this.emit('message', { type: 'ack', chunkId: message.chunkId });
+    } else if (message.type === 'close-session') {
+      this.registry.close(message.sessionEpoch);
+    }
+  }
+  override async terminate() {
+    await this.registry.closeAll();
+    return super.terminate();
+  }
+}
 
-/** A host factory that records per-session isolation without spawning real workers. */
-function fakeHostFactory() {
-  const records: FakeHostRecord[] = [];
-  const createHost: RelayObserverHostFactory = options => {
-    let sequence = 0;
-    const record: FakeHostRecord = {
-      options, attached: [], frames: 0, stopped: false, parked: false,
-      emit: event => options.onEvent(event),
-      host: undefined as unknown as RelayObserverHost,
-    };
-    record.host = {
-      sessionEpoch: `observer_host_test_${records.length + 1}`,
-      start: () => undefined,
-      attach: (direction, bytes) => {
-        if (record.stopped || record.parked) return false;
-        record.attached.push(Buffer.from(bytes));
-        record.frames += 1;
-        sequence += 1;
-        options.onEvent(observation(String(sequence), direction));
-        return true;
-      },
-      state: () => ({ running: !record.stopped, availability: record.stopped || record.parked ? 'unknown' : 'degraded', frameSequence: String(record.frames) }),
-      stop: async () => { record.stopped = true; },
-    };
-    records.push(record);
-    return record.host;
+async function relayFixture(options: {
+  enabled?: boolean;
+  createWorker?: () => WorkerLike;
+  limits?: { maxInFlightMessages?: number; ackTimeoutMs?: number };
+} = {}) {
+  const upstream = net.createServer(socket => socket.on('data', chunk => socket.write(chunk)));
+  await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', resolve));
+  const sent: Array<Record<string, any>> = [];
+  let listener: ((message?: unknown) => void) | undefined;
+  const relay = await runRelayEntry({
+    listenHost: '127.0.0.1', listenPort: 0, targetHost: '127.0.0.1', targetPort: (upstream.address() as net.AddressInfo).port,
+    allowMinecraftUpstream: true, heartbeatMs: 10,
+    observer: { enabled: options.enabled ?? true, limits: options.limits },
+  }, {
+    send: message => { sent.push(message as Record<string, any>); return true; },
+    on: (event, handler) => { if (event === 'message') listener = handler; },
+    off: (event, handler) => { if (event === 'message' && handler === listener) listener = undefined; },
+  }, { createWorker: options.createWorker ?? (() => new RegistryWorker()) }).catch(async error => {
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+    throw error;
+  });
+  const epoch = sent.find(message => message.type === 'hello')!.sessionEpoch as string;
+  let sequence = 0;
+  const ask = async (command: string) => {
+    const id = `fixture-${++sequence}`;
+    listener?.({ ...request(command, epoch), requestId: id });
+    await waitFor(() => sent.some(message => message.requestId === id), id);
+    return sent.find(message => message.requestId === id)!;
   };
-  return { records, createHost };
+  const port = (await ask('status')).result.address.port as number;
+  return { sent, port, ask, stop: async () => {
+    await relay.stop();
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+  } };
+}
+
+function clientFrames(messages: Array<Record<string, any>>) {
+  return messages.filter(message => message.payload?.kind === 'observation' && message.payload.direction === 'client-to-server');
+}
+
+async function exchange(socket: net.Socket, payload: Buffer): Promise<void> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const receive = (chunk: Buffer) => { chunks.push(chunk); bytes += chunk.length; };
+  socket.on('data', receive);
+  try {
+    socket.write(payload);
+    await waitFor(() => bytes >= payload.length, 'loopback-echo');
+    expect(Buffer.concat(chunks)).toEqual(payload);
+  } finally { socket.off('data', receive); }
 }
 
 const peer = (port: number) => new Promise<net.Socket>(resolve => {
@@ -97,191 +130,104 @@ const waitFor = async (predicate: () => boolean, label: string, timeoutMs = 2_00
 };
 
 describe('Round 5 — observer state is per TCP session', () => {
-  it('isolates two concurrent and a later sequential loopback session (epochs, frames, reset)', async () => {
-    const upstream = net.createServer(socket => socket.on('data', () => undefined));
-    await new Promise<void>(resolve => upstream.listen(0, '127.0.0.1', () => resolve()));
-    const targetPort = (upstream.address() as net.AddressInfo).port;
-    const sent: Array<Record<string, any>> = [];
-    const ipc = { send: (message: unknown) => { sent.push(message as Record<string, any>); return false; } };
-    const factory = fakeHostFactory();
-    const manager = new RelayObserverSupervisor(ipc, 'relay_entry_epoch', { enabled: true, createHost: factory.createHost });
-    const relay = createRawTcpRelay({
-      listenHost: '127.0.0.1', listenPort: 0, targetHost: '127.0.0.1', targetPort,
-      allowMinecraftUpstream: true,
-      onChunk: (direction, chunk, session) => { manager.attach(session.sessionEpoch, direction, chunk); },
-    });
-    relay.onSession(session => {
-      manager.bindSession(session.sessionEpoch);
-      session.onClose(() => manager.closeSession(session.sessionEpoch));
-    });
-    const clients: net.Socket[] = [];
+  it('isolates partial frames from concurrent sockets and starts fresh on reconnect', async () => {
+    const fixture = await relayFixture();
     try {
-      await relay.start();
-
-      // Two concurrent sessions.
-      const first = await peer(relay.address.port);
-      const second = await peer(relay.address.port);
-      clients.push(first, second);
-      const firstPayload = Buffer.from('session-one');
-      const secondPayload = Buffer.from('session-two');
-      first.write(firstPayload);
-      second.write(secondPayload);
-      await waitFor(() => manager.state().sessions.length === 2 && factory.records.length === 2, 'two-concurrent-hosts');
-      await waitFor(() => sent.filter(message => message.payload?.kind === 'observation').length >= 2, 'two-concurrent-observations');
-
-      const sessions = manager.state().sessions.map(session => session.relaySessionEpoch);
-      expect(new Set(sessions).size).toBe(2);
-      expect(new Set(factory.records.map(record => record.host.sessionEpoch)).size).toBe(2);
-      // Each session's decoder only ever saw its own bytes; no cross-session frames.
-      const byEpoch = new Map(sessions.map((epoch, index) => [epoch, factory.records[index]!]));
-      for (const session of manager.state().sessions) {
-        const record = byEpoch.get(session.relaySessionEpoch)!;
-        expect(record.frames).toBeGreaterThan(0);
-      }
-      const attachedPayloads = factory.records.map(record => Buffer.concat(record.attached).toString());
-      expect(attachedPayloads.sort()).toEqual([firstPayload.toString(), secondPayload.toString()].sort());
-      // Every observation carries the owning relay session identity.
-      const observations = sent.filter(message => message.payload?.kind === 'observation');
-      expect(observations.length).toBeGreaterThanOrEqual(2);
-      const firstPerSession = new Map<string, Record<string, any>>();
-      for (const message of observations) {
-        expect(sessions).toContain(message.payload.relaySessionEpoch);
-        expect(message.relaySessionEpoch).toBe(message.payload.relaySessionEpoch);
-        if (!firstPerSession.has(message.payload.relaySessionEpoch)) firstPerSession.set(message.payload.relaySessionEpoch, message);
-      }
-      expect(firstPerSession.size).toBe(2);
-      for (const message of firstPerSession.values()) expect(message.payload.frameSequence).toBe('1');
-
-      // Close both concurrent sessions; their observer state must be discarded.
+      const first = await peer(fixture.port);
+      const second = await peer(fixture.port);
+      await exchange(first, Buffer.from([2, 0x11]));
+      await exchange(second, frame(Buffer.from([0x22])));
+      await exchange(first, Buffer.from([0x33]));
+      await waitFor(() => clientFrames(fixture.sent).length === 2, 'concurrent-session-frames');
+      const initial = clientFrames(fixture.sent).map(message => message.payload);
+      expect(new Set(initial.map(item => item.sessionEpoch)).size).toBe(2);
+      expect(initial.map(item => [item.frameSequence, item.payload.offsetStart, item.payload.payloadBytes]))
+        .toEqual([['1', '0', 1], ['1', '0', 2]]);
       first.destroy();
       second.destroy();
-      await waitFor(() => manager.state().sessions.length === 0, 'concurrent-sessions-closed');
-      await waitFor(() => factory.records.every(record => record.stopped), 'concurrent-hosts-stopped');
-
-      // A sequential third session gets a brand-new host and frame sequence.
-      const third = await peer(relay.address.port);
-      clients.push(third);
-      third.write(Buffer.from('session-three'));
-      await waitFor(() => factory.records.length === 3 && manager.state().sessions.length === 1, 'sequential-host');
-      const thirdSession = manager.state().sessions[0]!;
-      expect(sessions).not.toContain(thirdSession.relaySessionEpoch);
-      expect(factory.records[2]!.host.sessionEpoch).not.toBe(factory.records[0]!.host.sessionEpoch);
-      await waitFor(() => sent.filter(message => message.payload?.kind === 'observation' && message.payload.relaySessionEpoch === thirdSession.relaySessionEpoch).length > 0, 'sequential-observation');
-      const sequential = sent.find(message => message.payload?.kind === 'observation' && message.payload.relaySessionEpoch === thirdSession.relaySessionEpoch)!;
-      // Fresh framing state: the first observed frame is sequence 1, not a continuation.
-      expect(sequential.payload.frameSequence).toBe('1');
-      expect(Buffer.concat(factory.records[2]!.attached).toString()).toBe('session-three');
-    } finally {
-      for (const client of clients) client.destroy();
-      await relay.stop();
-      await new Promise<void>(resolve => upstream.close(() => resolve()));
-    }
+      await waitFor(() => fixture.sent.some(message => message.event === 'relay-state' && message.payload.sessions === 0), 'closed-sockets');
+      const third = await peer(fixture.port);
+      await exchange(third, frame(Buffer.from([0x44])));
+      await waitFor(() => clientFrames(fixture.sent).length === 3, 'reconnected-session-frame');
+      const next = clientFrames(fixture.sent).at(-1)!.payload;
+      expect(initial.map(item => item.sessionEpoch)).not.toContain(next.sessionEpoch);
+      expect(next).toMatchObject({ frameSequence: '1', payload: { offsetStart: '0', payloadBytes: 1 } });
+      third.destroy();
+    } finally { await fixture.stop(); }
   });
 
-  it('gives a recovered observer a fresh host and epoch after attach backpressure', async () => {
-    const sent: Array<Record<string, any>> = [];
-    const ipc = { send: (message: unknown) => { sent.push(message as Record<string, any>); return false; } };
-    const workers: FakeWorker[] = [];
-    const factory: RelayObserverHostFactory = options => new ObserverWorkerHost({
-      createWorker: () => { const worker = new FakeWorker(); workers.push(worker); return worker; },
-      onEvent: options.onEvent,
-      onFailure: options.onFailure,
-      maxUnackedFrames: 1,
+  it('keeps an over-budget TCP stream parked while another stream can still be observed', async () => {
+    const workers: RegistryWorker[] = [];
+    const fixture = await relayFixture({
+      createWorker: () => { const worker = new RegistryWorker(false); workers.push(worker); return worker; },
+      limits: { maxInFlightMessages: 1 },
     });
-    const manager = new RelayObserverSupervisor(ipc, 'relay_entry_epoch', { enabled: true, createHost: factory });
     try {
-      manager.bindSession('relay_session_1');
-      expect(manager.attach('relay_session_1', 'client-to-server', new Uint8Array([1]))).toBe(true);
-      // Second unacked chunk stops the direction and emits a global gap.
-      expect(manager.attach('relay_session_1', 'client-to-server', new Uint8Array([2]))).toBe(false);
-      expect(sent.some(message => message.payload?.gap?.reason === 'observer-attach-backpressure')).toBe(true);
-      const before = manager.observerEpoch;
-      const observerBefore = manager.state().sessions[0]!.observerEpoch;
-      expect(manager.state().availability).toBe('unknown');
-
-      const recovered = await manager.startObservation();
-      expect(recovered).toMatchObject({ supported: true, recovered: true, reset: 'all-directions' });
-      expect(manager.observerEpoch).not.toBe(before);
-      expect(manager.state().sessions[0]!.relaySessionEpoch).toBe('relay_session_1');
-      expect(manager.state().sessions[0]!.observerEpoch).not.toBe(observerBefore);
-      // The fresh host accepts bytes again and emitted events carry the new epoch.
-      expect(manager.attach('relay_session_1', 'client-to-server', new Uint8Array([3]))).toBe(true);
-      workers.at(-1)!.emit('message', {
-        type: 'event',
-        event: { ...observation('1'), sessionEpoch: 'observer_recovered' },
-      });
-      await tick();
-      const latest = sent.filter(message => message.payload?.kind === 'observation').at(-1)!;
-      expect(latest.payload).toMatchObject({ frameSequence: '1', relaySessionEpoch: 'relay_session_1', sessionEpoch: 'observer_recovered' });
-      expect(latest.payload.relaySessionEpoch).toBe('relay_session_1');
-    } finally {
-      await manager.stop();
-    }
+      const stale = await peer(fixture.port);
+      await exchange(stale, frame(Buffer.from([1])));
+      await exchange(stale, frame(Buffer.from([2])));
+      await waitFor(() => fixture.sent.some(message => message.payload?.gap?.reason === 'observer-credit-exhausted'), 'credit-gap');
+      const original = await fixture.ask('status');
+      const started = await fixture.ask('start-observer');
+      expect(started).toMatchObject({ ok: true, result: { completed: true, recovered: false, observer: {
+        observerEpoch: original.result.observer.observerEpoch, awaitingReconnect: 1,
+      } } });
+      const before = workers[0]!.posted.filter(message => (message as WorkerInbound).type === 'chunk').length;
+      await exchange(stale, frame(Buffer.from([3])));
+      expect(workers[0]!.posted.filter(message => (message as WorkerInbound).type === 'chunk')).toHaveLength(before);
+      const fresh = await peer(fixture.port);
+      await exchange(fresh, frame(Buffer.from([4])));
+      expect(workers[0]!.posted.filter(message => (message as WorkerInbound).type === 'chunk').length).toBeGreaterThan(before);
+      stale.destroy();
+      fresh.destroy();
+    } finally { await fixture.stop(); }
   });
 
-  it('recovers from an ack timeout with a new epoch and observations resume', async () => {
-    vi.useFakeTimers();
-    const sent: Array<Record<string, any>> = [];
-    const ipc = { send: (message: unknown) => { sent.push(message as Record<string, any>); return false; } };
-    const workers: FakeWorker[] = [];
-    const factory: RelayObserverHostFactory = options => new ObserverWorkerHost({
-      createWorker: () => { const worker = new FakeWorker(); workers.push(worker); return worker; },
-      onEvent: options.onEvent,
-      onFailure: options.onFailure,
-      ackTimeoutMs: 20,
-    });
-    const manager = new RelayObserverSupervisor(ipc, 'relay_entry_epoch', { enabled: true, createHost: factory });
+  it('reinstalls a worker after an ACK timeout and only resumes observation on fresh sockets', async () => {
+    const workers: RegistryWorker[] = [];
+    const fixture = await relayFixture({ createWorker: () => {
+      const worker = new RegistryWorker(workers.length > 0);
+      workers.push(worker);
+      return worker;
+    }, limits: { ackTimeoutMs: 30 } });
     try {
-      manager.bindSession('relay_session_ack');
-      expect(manager.attach('relay_session_ack', 'client-to-server', new Uint8Array([1]))).toBe(true);
-      await vi.advanceTimersByTimeAsync(20);
-      expect(workers[0]!.terminated).toBe(true);
-      expect(sent.some(message => message.payload?.gap?.reason === 'observer-ack-timeout')).toBe(true);
-      const before = manager.observerEpoch;
-
-      await manager.startObservation();
-      expect(manager.observerEpoch).not.toBe(before);
-      expect(manager.attach('relay_session_ack', 'client-to-server', new Uint8Array([2]))).toBe(true);
-      expect(workers.length).toBe(2);
-      workers[1]!.emit('message', { type: 'ack', direction: 'client-to-server', bytes: 1, frames: 1 });
-      await vi.advanceTimersByTimeAsync(50);
-      expect(workers[1]!.terminated).toBe(false);
-      workers[1]!.emit('message', { type: 'event', event: { ...observation('1'), sessionEpoch: 'observer_after_recovery' } });
-      expect(sent.filter(message => message.payload?.kind === 'observation').at(-1)!.payload).toMatchObject({
-        relaySessionEpoch: 'relay_session_ack', sessionEpoch: 'observer_after_recovery',
-      });
-    } finally {
-      await manager.stop();
-    }
+      const before = (await fixture.ask('status')).result.observer.observerEpoch;
+      const first = await peer(fixture.port);
+      await exchange(first, frame(Buffer.from([1])));
+      await waitFor(() => workers[0]!.terminated && fixture.sent.some(message => message.payload?.reason === 'observer-ack-timeout'), 'worker-retired');
+      const started = await fixture.ask('start-observer');
+      expect(started).toMatchObject({ ok: true, result: { recovered: true, observer: { running: true, awaitingReconnect: 1 } } });
+      expect(started.result.observer.observerEpoch).not.toBe(before);
+      await exchange(first, frame(Buffer.from([2])));
+      expect(workers[1]!.posted).toHaveLength(0);
+      const fresh = await peer(fixture.port);
+      await exchange(fresh, frame(Buffer.from([3])));
+      await waitFor(() => clientFrames(fixture.sent).length === 1, 'fresh-observation');
+      expect(clientFrames(fixture.sent)[0]!.payload.frameSequence).toBe('1');
+      first.destroy();
+      fresh.destroy();
+    } finally { await fixture.stop(); }
   });
 
-  it('does not report recovery when no observer host could be installed', async () => {
-    const sent: Array<Record<string, any>> = [];
-    const manager = new RelayObserverSupervisor(
-      { send: message => { sent.push(message as Record<string, any>); return true; } },
-      'relay_entry_epoch',
-      { enabled: true, createHost: () => { throw new Error('observer-worker-unavailable'); } },
-    );
+  it('reports a rejected recovery when worker creation fails', async () => {
+    const fixture = await relayFixture({ createWorker: () => { throw new Error('observer-worker-unavailable'); } });
     try {
-      manager.bindSession('relay_session_failed');
-      // bindSession already tried and failed; recovery must try again and still not claim success.
-      const result = await manager.startObservation();
-      expect(result).toMatchObject({
-        supported: true, recovered: false, reason: 'observer-recovery-failed',
-        installedHosts: 0, expectedHosts: 1,
-      });
-      expect(result.observer.sessions).toHaveLength(0);
-      expect(sent.some(message => message.payload?.kind === 'observer-failure')).toBe(true);
-    } finally {
-      await manager.stop();
-    }
+      expect(await fixture.ask('start-observer')).toMatchObject({ ok: false, error: { code: 'observer-start-failed' } });
+      expect((await fixture.ask('status')).result.observer).toMatchObject({ running: false, availability: 'unknown' });
+      expect(fixture.sent.some(message => message.payload?.kind === 'observer-failure')).toBe(true);
+    } finally { await fixture.stop(); }
   });
 
   it('reports observer commands as unsupported when observation is disabled', async () => {
-    const manager = new RelayObserverSupervisor({ send: () => true }, 'relay_entry_epoch', { enabled: false });
-    const result = await manager.startObservation();
-    expect(result).toMatchObject({ supported: false, recovered: false });
-    expect(manager.attach('relay_session_1', 'client-to-server', new Uint8Array([1]))).toBe(false);
+    const createWorker = vi.fn(() => new RegistryWorker());
+    const fixture = await relayFixture({ enabled: false, createWorker });
+    try {
+      for (const command of ['start-observer', 'stop-observer']) {
+        expect(await fixture.ask(command)).toMatchObject({ ok: false, error: { code: 'unsupported-command' } });
+      }
+      expect(createWorker).not.toHaveBeenCalled();
+      expect(fixture.sent.find(message => message.type === 'hello')!.capabilities).toEqual(['control']);
+    } finally { await fixture.stop(); }
   });
 
   it('advertises only relay IPC capabilities that are implemented', async () => {
@@ -380,14 +326,15 @@ describe('Round 5 — arm is refused during an active IPC episode', () => {
     const relay = { state: 'running', start: async () => undefined, stop: async () => undefined, onExit: () => () => undefined };
     const service = new BridgeService({
       relay,
-      ipc: { send: message => { if (mode === 'fail') throw new Error('channel-unavailable'); sent.push(message); return true; } },
+      controlReadiness: () => ({ ready: true, reasons: [] }),
+      ipc: { trySend: message => { if (mode === 'fail') throw new Error('channel-unavailable'); sent.push(message); return true; } },
       maxIpcMessages: 1,
     });
     const events: string[] = [];
     service.on(event => events.push(event.type));
     try {
       await service.start();
-      expect(service.armControl('initial')).toBe(true);
+      expect(service.armControl('initial').allowed).toBe(true);
       expect(service.status().admissionOpen).toBe(true);
 
       mode = 'fail';
@@ -397,16 +344,21 @@ describe('Round 5 — arm is refused during an active IPC episode', () => {
       expect(events.filter(type => type === 'ipc-overflow')).toHaveLength(1);
 
       // Re-arming must not reopen admission while the channel is still failing.
-      expect(service.armControl('during-episode')).toBe(false);
+      expect(service.armControl('during-episode').allowed).toBe(false);
       expect(service.status()).toMatchObject({ admissionOpen: false, controlRevoked: true });
       const refused = serviceCommandReply(request('arm'), { sessionEpoch: 'epoch', service });
       expect(refused).toMatchObject({ kind: 'reply', ok: false, error: { code: 'control-arm-refused' } });
 
-      // Successful drain ends the episode; arm is allowed again.
+      const lossRevision = service.status().ipc.lossRevision;
+      expect(service.confirmIpcResync(lossRevision)).toBe(false);
       mode = 'ok';
       service.flush();
-      expect(service.status().ipc).toMatchObject({ globalUnknown: false, backpressured: false });
-      expect(service.armControl('after-recovery')).toBe(true);
+      expect(service.status().ipc).toMatchObject({ globalUnknown: true, backpressured: false });
+      expect(sent).toContainEqual(expect.objectContaining({ type: 'ipc-overflow', lossRevision }));
+      expect(service.confirmIpcResync(lossRevision - 1)).toBe(false);
+      expect(service.confirmIpcResync(lossRevision)).toBe(true);
+      expect(service.status().admissionOpen).toBe(false);
+      expect(service.armControl('after-recovery').allowed).toBe(true);
       expect(service.status().admissionOpen).toBe(true);
 
       // A later drop is a new episode and revokes admission again.
@@ -423,33 +375,30 @@ describe('Round 5 — arm is refused during an active IPC episode', () => {
   });
 });
 
-describe('Round 5 — stopped directions stop producing observations', () => {
-  it('drops worker observations and gaps for a direction stopped by attach backpressure', () => {
+describe('Round 5 — stopped sessions stop producing observations', () => {
+  it('drops both directions of a parked socket and continues delivering for another socket', async () => {
     const worker = new FakeWorker();
     const events: ObserverEvent[] = [];
     const host = new ObserverWorkerHost({
       createWorker: () => worker,
       onEvent: event => events.push(event),
-      maxUnackedFrames: 1,
+      limits: { maxInFlightMessages: 1 },
     });
     host.start();
-    expect(host.attach('client-to-server', new Uint8Array([1]))).toBe(true);
-    expect(host.attach('client-to-server', new Uint8Array([2]))).toBe(false);
-    const stopEvents = events.length;
-    // Late worker traffic for the stopped direction must not be forwarded...
-    worker.emit('message', { type: 'event', event: observation('9', 'client-to-server') });
-    worker.emit('message', {
-      type: 'event',
-      event: { kind: 'observer_gap', source: 'client', sessionEpoch: 's', gap: { scope: 'domain', reason: 'late-gap', direction: 'client-to-server' } },
-    });
-    expect(events).toHaveLength(stopEvents);
-    // ...while the other direction still reports normally.
-    worker.emit('message', { type: 'event', event: observation('1', 'server-to-client') });
-    expect(events.at(-1)).toMatchObject({ kind: 'observation', direction: 'server-to-client' });
-    // A late state report cannot make the stopped direction look available again.
-    worker.emit('message', { type: 'state', direction: 'client-to-server', state: { availability: 'degraded', phase: 'PLAY' } });
-    expect(host.state().directions['client-to-server'].availability).toBe('unknown');
-    expect(host.state().availability).toBe('unknown');
+    try {
+      expect(host.attach('client-to-server', new Uint8Array([1]), 'stale')).toBe(true);
+      expect(host.attach('client-to-server', new Uint8Array([2]), 'stale')).toBe(false);
+      const stopEvents = events.length;
+      for (const direction of ['client-to-server', 'server-to-client'] as const) {
+        worker.emit('message', { type: 'event', event: { ...observation('9', direction), sessionEpoch: 'stale' } });
+      }
+      worker.emit('message', { type: 'state', sessionEpoch: 'stale', direction: 'client-to-server', state: { availability: 'degraded', phase: 'PLAY' } });
+      expect(events).toHaveLength(stopEvents);
+      expect(host.state().availability).toBe('unknown');
+      expect(host.attach('server-to-client', new Uint8Array([1]), 'fresh')).toBe(true);
+      worker.emit('message', { type: 'event', event: { ...observation('1', 'server-to-client'), sessionEpoch: 'fresh' } });
+      expect(events.at(-1)).toMatchObject({ kind: 'observation', sessionEpoch: 'fresh', direction: 'server-to-client' });
+    } finally { await host.stop(); }
   });
 });
 
@@ -462,15 +411,15 @@ describe('Round 5 — ack deadlines track progress, not absolute post time', () 
       createWorker: () => worker,
       onEvent: () => {},
       onFailure: reason => failures.push(reason),
-      ackTimeoutMs: 100,
+      limits: { ackTimeoutMs: 100 },
     });
     host.start();
     // Eight chunks are posted immediately; each ack arrives only 40ms apart. Every chunk's
     // absolute post deadline would be ~100ms, but progress resets the idle deadline.
     for (let index = 0; index < 8; index += 1) expect(host.attach('client-to-server', new Uint8Array([index]))).toBe(true);
-    for (let index = 0; index < 8; index += 1) {
+    for (const chunk of worker.posted as Array<{ chunkId: string }>) {
       await vi.advanceTimersByTimeAsync(40);
-      worker.emit('message', { type: 'ack', direction: 'client-to-server', bytes: 1, frames: 1 });
+      worker.emit('message', { type: 'ack', chunkId: chunk.chunkId });
     }
     await vi.advanceTimersByTimeAsync(500);
     expect(failures).toEqual([]);
@@ -561,7 +510,7 @@ describe('Round 5 — service start failure is not reported as success', () => {
           } else if (request.type === 'request' && request.command === 'start-observer') {
             this.emit('message', {
               type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch: 'relay_child_epoch', ok: true,
-              result: { supported: true, recovered: true, reset: 'all-directions', observerEpoch: 'observer_new_epoch', observer: { running: true, availability: 'degraded', observerEpoch: 'observer_new_epoch', sessions: [] } },
+              result: { accepted: true, completed: true, recovered: true, observer: { running: true, availability: 'degraded', observerEpoch: 'observer_new_epoch', awaitingReconnect: 0 } },
             });
           } else if (request.type === 'request' && request.command === 'shutdown') {
             this.emit('message', { type: 'response', protocolVersion: 1, requestId: request.requestId, sessionEpoch: 'relay_child_epoch', ok: true, result: { stopped: true } });
@@ -602,7 +551,7 @@ describe('Round 5 — service start failure is not reported as success', () => {
       onMessage!({ type: 'request', protocolVersion: 1, requestId: 'recover-1', sessionEpoch: handle.sessionEpoch, command: 'start-observer', payload: {} });
       await waitFor(() => sent.some(message => message.type === 'response' && message.requestId === 'recover-1'), 'observer-recovery-response');
       const recovery = sent.find(message => message.type === 'response' && message.requestId === 'recover-1')!;
-      expect(recovery).toMatchObject({ ok: true, result: { recovered: true, observerEpoch: 'observer_new_epoch', observer: { observerEpoch: 'observer_new_epoch' } } });
+      expect(recovery).toMatchObject({ ok: true, result: { completed: true, recovered: true, observer: { observerEpoch: 'observer_new_epoch' } } });
       // The service forwarded a real relay command rather than returning a local no-op success.
       expect(child.sent.some(message => message.type === 'request' && message.command === 'start-observer')).toBe(true);
     } finally {

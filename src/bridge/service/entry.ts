@@ -8,7 +8,7 @@ import { ProcessSupervisor } from '../supervisor.js';
 import { BridgeService, type ObserverMonitor } from './orchestrator.js';
 
 type ObserverCommand = 'start-observer' | 'stop-observer';
-type ObserverCommandResult = { completed?: boolean; status?: string; observer?: unknown };
+type ObserverCommandResult = { completed?: boolean; recovered?: boolean; observer?: unknown };
 
 const AWAITING_RELAY_STATE = { running: false, stopped: true, availability: 'unknown', limitation: 'awaiting-relay-child' };
 
@@ -47,7 +47,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
   }
 
   /** Explicit control-plane start; failures are surfaced instead of returning a false ack. */
-  async startLive(): Promise<void> {
+  async startLive(): Promise<{ recovered: boolean; observer: unknown }> {
     const generation = ++this.generation;
     if (this.relayRunning && !this.relayRunning()) throw new Error('relay-not-running');
     if (!this.request) throw new Error('observer-control-unavailable');
@@ -62,6 +62,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
     // An explicit start also resumes forwarding for the current generation.
     this.eventsHalted = false;
     if (result.observer !== undefined) this.stateValue = result.observer;
+    return { recovered: result.recovered === true, observer: this.stateValue };
   }
 
   async stop(): Promise<void> {
@@ -123,7 +124,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
     // stop halts them. Boot-enabled observation never calls startLive, so this must not depend
     // on it. Events from an older relay generation are still dropped by the epoch check below.
     if (this.eventsHalted || this.epoch === undefined) return;
-    if (typeof value.sessionEpoch === 'string' && value.sessionEpoch !== this.epoch) return;
+    if (value.sessionEpoch !== this.epoch) return;
     if (value.event === 'observer') {
       try { this.onEvent(value.payload); } catch { /* isolated */ }
       return;
@@ -183,6 +184,8 @@ export type BridgeServiceEntryConfig = {
 
 export type ServiceIpc = {
   send(message: unknown): boolean;
+  /** Present on the real Node adapter so the outbox can wait for native queue progress. */
+  sendWithFeedback?(message: unknown, complete: (error: Error | null) => void): boolean;
   on(event: 'message' | 'disconnect', listener: (value?: unknown) => void): unknown;
   off?(event: 'message' | 'disconnect', listener: (value?: unknown) => void): unknown;
 };
@@ -292,9 +295,9 @@ export async function runBridgeServiceEntry(
   let stopped = false;
   let stopPromise: Promise<{ stopped: boolean; forced: boolean; error?: string }> | undefined;
   let service!: BridgeService;
-  const observerEnabled = config.observer?.enabled !== false;
+  const observerEnabled = config.observer?.enabled !== false && config.relay.observer?.enabled !== false;
   const relay = new ProcessSupervisor({
-    spawn: () => spawnRelayProcess({ ...config.relay, observer: config.relay.observer ?? { enabled: observerEnabled } }),
+    spawn: () => spawnRelayProcess({ ...config.relay, observer: { ...config.relay.observer, enabled: observerEnabled } }),
     maxRestarts: 0,
     ipcTimeoutMs: config.helloTimeoutMs ?? 5_000,
   });
@@ -308,10 +311,26 @@ export async function runBridgeServiceEntry(
       )
     : undefined;
   if (observer) relay.onMessage(message => observer.handle(message));
+  let nativePending = false;
+  const feedback = ipc.sendWithFeedback?.bind(ipc);
+  const output = feedback ? {
+    trySend(message: unknown): boolean {
+      if (nativePending) return false;
+      const queued = feedback(message, error => {
+        queueMicrotask(() => {
+          if (!queued) nativePending = false;
+          if (error) service.onIpcDeliveryFailure();
+          service.flush();
+        });
+      });
+      if (!queued) nativePending = true;
+      return true;
+    },
+  } : ipc;
   service = new BridgeService({
     relay,
     observer,
-    ipc,
+    ipc: output,
     shutdownGraceMs: config.shutdownGraceMs,
     helloTimeoutMs: config.helloTimeoutMs,
     maxRestarts: config.maxRestarts,
@@ -369,7 +388,19 @@ export async function runBridgeServiceEntry(
           true,
           { stopped: result.stopped, ...(result.stopped ? {} : { error: result.error ?? 'shutdown-failed', forced: result.forced }) },
         );
-        if (typeof process.send === 'function') process.exit(result.stopped ? 0 : 1);
+        if (feedback) {
+          process.exitCode = result.stopped ? 0 : 1;
+          const deadline = Date.now() + Math.min(config.shutdownGraceMs ?? 3_000, 1_000);
+          const settle = () => {
+            service.flush();
+            if (!service.status().ipc.backpressured || Date.now() >= deadline) {
+              if (process.connected) process.disconnect?.();
+              return;
+            }
+            setTimeout(settle, 10);
+          };
+          settle();
+        } else if (typeof process.send === 'function') process.exit(result.stopped ? 0 : 1);
       });
       return;
     }
@@ -377,7 +408,7 @@ export async function runBridgeServiceEntry(
       // Forward recovery to the owning relay child. A local no-op success would leave a
       // globally parked/overflowed observer unrecoverable while reporting success.
       void observer!.startLive().then(
-        () => respond(request, true, { accepted: true, completed: true, observer: observer!.state() }),
+        outcome => respond(request, true, { accepted: true, completed: true, ...outcome }),
         error => respond(request, false, undefined, { code: 'observer-recovery-failed', message: errorText(error) }),
       );
       return;
@@ -428,6 +459,7 @@ if (process.send && process.env.FUREVERCRAFT_SERVICE_CONFIG) {
   const config = JSON.parse(process.env.FUREVERCRAFT_SERVICE_CONFIG) as BridgeServiceEntryConfig;
   void runBridgeServiceEntry(config, {
     send: message => process.send!(message),
+    sendWithFeedback: (message, complete) => process.send!(message, complete),
     on: (event, listener) => process.on(event, listener),
     off: (event, listener) => process.off(event, listener),
   }).then(handle => {

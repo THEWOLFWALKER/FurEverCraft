@@ -115,7 +115,7 @@ describe('P09 process orchestration', () => {
     const relay = new FakeRelay();
     const sent: unknown[] = [];
     let accept = false;
-    const service = new BridgeService({ controlReadiness: () => ({ ready: true, reasons: [] }), relay, ipc: { send: message => { if (accept) sent.push(message); return accept; } }, maxIpcMessages: 2 });
+    const service = new BridgeService({ controlReadiness: () => ({ ready: true, reasons: [] }), relay, ipc: { trySend: message => { if (accept) sent.push(message); return accept; } }, maxIpcMessages: 2 });
     await service.start();
     expect(service.status().ipc.messages).toBe(2);
     service.publishObserver({ kind: 'observation', frameSequence: '1' });
@@ -128,7 +128,8 @@ describe('P09 process orchestration', () => {
     expect(overflow.globalUnknown).toBe(true);
     accept = true;
     service.flush();
-    expect(sent).toHaveLength(2);
+    expect(sent).toHaveLength(3);
+    expect(sent.at(-1)).toMatchObject({ type: 'ipc-overflow', globalUnknown: true });
     expect(service.status().ipc).toMatchObject({ messages: 0, bytes: 0 });
   });
 
