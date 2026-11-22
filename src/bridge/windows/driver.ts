@@ -315,6 +315,8 @@ export class WindowsHelperDriver {
   private generation = -1;
   private epoch: string;
   private bound = false;
+  private bindingRevision = 0;
+  private windowQueryRevision = 0;
   private windowState?: WindowState;
   private boundIdentity?: { pid: number; hwnd: string };
   private heartbeatTimer?: ReturnType<typeof setInterval>;
@@ -353,8 +355,7 @@ export class WindowsHelperDriver {
   onExit(listener: (reason: string) => void): () => void {
     return this.transport.onExit?.(reason => {
       this.stopWatchdog();
-      this.bound = false;
-      this.windowState = undefined;
+      this.clearBinding();
       listener(reason);
     }) ?? (() => undefined);
   }
@@ -388,6 +389,7 @@ export class WindowsHelperDriver {
   setEpoch(epoch: string): void {
     if (!epoch || epoch === this.epoch) return;
     this.epoch = epoch;
+    this.windowState = undefined;
     this.resetEpochState();
     if (this.enabled && this.bound) void this.releaseOwnedInputs().catch(() => undefined);
   }
@@ -504,15 +506,18 @@ export class WindowsHelperDriver {
 
   async bindWindow(pid: number, hwnd: string, epoch?: string) {
     if (!Number.isInteger(pid) || pid <= 0 || !hwnd) throw new HelperError('window-identity-required');
+    const bindingRevision = this.clearBinding();
     if (epoch && epoch !== this.epoch) this.epoch = epoch;
-    const result = await this.command('bindWindow', { pid, hwnd, epoch: this.epoch }) as { bound?: unknown; pid?: unknown; hwnd?: unknown; epoch?: unknown } | undefined;
+    const requestedEpoch = this.epoch;
+    const result = await this.command('bindWindow', { pid, hwnd, epoch: requestedEpoch }) as { bound?: unknown; pid?: unknown; hwnd?: unknown; epoch?: unknown } | undefined;
+    if (bindingRevision !== this.bindingRevision || requestedEpoch !== this.epoch) throw new HelperError('window-binding-superseded');
     // The helper must confirm the same identity it was asked to bind.
     if (!result || result.bound !== true) throw new HelperError('window-bind-unconfirmed');
-    if (result.pid !== undefined && Number(result.pid) !== pid) throw new HelperError('window-pid-mismatch');
-    if (result.hwnd !== undefined && String(result.hwnd).toLowerCase() !== String(hwnd).toLowerCase()) throw new HelperError('window-hwnd-mismatch');
+    if (result.pid !== pid) throw new HelperError('window-pid-mismatch');
+    if (typeof result.hwnd !== 'string' || result.hwnd.toLowerCase() !== hwnd.toLowerCase()) throw new HelperError('window-hwnd-mismatch');
+    if (result.epoch !== undefined && result.epoch !== requestedEpoch) throw new HelperError('window-epoch-mismatch');
     this.bound = true;
     this.boundIdentity = { pid, hwnd };
-    this.windowState = { exists: true, focused: true, visible: true, pid, hwnd };
     this.lastHeartbeatAt = this.now();
     this.releasedForStaleHeartbeat = false;
     this.resetEpochState();
@@ -521,8 +526,22 @@ export class WindowsHelperDriver {
   }
 
   async getWindowState() {
-    if (!this.bound) throw new HelperError('window-not-bound');
-    const raw = await this.command('getWindowState') as Partial<WindowState>;
+    const identity = this.boundIdentity;
+    if (!this.bound || !identity) throw new HelperError('window-not-bound');
+    const revision = this.bindingRevision;
+    const queryRevision = ++this.windowQueryRevision;
+    const epoch = this.epoch;
+    const stillBound = () => this.boundIdentity === identity && this.bindingRevision === revision
+      && this.windowQueryRevision === queryRevision && this.epoch === epoch;
+    this.windowState = undefined;
+    let raw: Partial<WindowState>;
+    try {
+      raw = (await this.command('getWindowState') ?? {}) as Partial<WindowState>;
+    } catch (error) {
+      if (stillBound()) await this.releaseOwnedInputs().catch(() => undefined);
+      throw error;
+    }
+    if (!stillBound()) throw new HelperError('window-binding-superseded');
     // Missing identity fields are unknown, never silently filled from the local binding.
     const state: WindowState = {
       exists: raw.exists === true,
@@ -531,11 +550,19 @@ export class WindowsHelperDriver {
       ...(raw.pid === undefined ? {} : { pid: raw.pid }),
       ...(raw.hwnd === undefined ? {} : { hwnd: raw.hwnd }),
     };
-    this.windowState = state;
-    const identityVerified = raw.pid !== undefined && raw.hwnd !== undefined && String(raw.pid) === String(this.boundIdentity?.pid) && String(raw.hwnd).toLowerCase() === String(this.boundIdentity?.hwnd).toLowerCase();
+    const identityVerified = raw.pid === identity.pid && typeof raw.hwnd === 'string' && raw.hwnd.toLowerCase() === identity.hwnd.toLowerCase();
+    if (identityVerified) this.windowState = { ...state, hwnd: identity.hwnd };
     if (!state.exists || !state.focused || !state.visible || !identityVerified) await this.releaseOwnedInputs().catch(() => undefined);
     if (!identityVerified) throw new HelperError('window-identity-unverified');
+    if (!stillBound()) throw new HelperError('window-binding-superseded');
     return state;
+  }
+
+  private clearBinding(): number {
+    this.bound = false;
+    this.boundIdentity = undefined;
+    this.windowState = undefined;
+    return ++this.bindingRevision;
   }
 
   moveRelative(dx: number, dy: number, commandId: string, leaseUntil: number, generation = 0) {
@@ -637,9 +664,7 @@ export class WindowsHelperDriver {
     } catch (error) {
       releaseError = error;
     } finally {
-      this.bound = false;
-      this.boundIdentity = undefined;
-      this.windowState = undefined;
+      this.clearBinding();
     }
     try {
       await this.command('shutdown', {}, { timeoutMs: this.options.shutdownTimeoutMs, timeoutCode: 'helper-shutdown-timeout' });
@@ -654,9 +679,7 @@ export class WindowsHelperDriver {
   /** Hard stop used after the graceful shutdown deadline expires. Never waits unbounded. */
   forceStop(): void {
     this.stopWatchdog();
-    this.bound = false;
-    this.boundIdentity = undefined;
-    this.windowState = undefined;
+    this.clearBinding();
     try { this.transport.forceStop?.(); } catch { /* best effort */ }
     void this.transport.close().catch(() => undefined);
   }

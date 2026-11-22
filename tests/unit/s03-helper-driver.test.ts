@@ -24,11 +24,13 @@ describe('S03 helper driver hardening', () => {
     let clickAttempts = 0;
     const transport = new FakeHelperTransport(request => {
       if (request.command === 'bindWindow') return { requestId: request.requestId, ok: true, result: { bound: true, pid: request.pid, hwnd: request.hwnd } };
+      if (request.command === 'getWindowState') return { requestId: request.requestId, ok: true, result: { exists: true, focused: true, visible: true, pid: 1, hwnd: 'h' } };
       if (request.command === 'click') { clickAttempts += 1; return new Promise(() => undefined); }
       return { requestId: request.requestId, ok: true, result: { command: request.command } };
     });
     const driver = new WindowsHelperDriver(transport, true, () => 1_000, 250, { requestTimeoutMs: 30 });
     await driver.bindWindow(1, 'h');
+    await driver.getWindowState();
     await expect(driver.click('left', 'click-timeout', 5_000)).rejects.toMatchObject({ code: 'helper-response-timeout' });
     expect(clickAttempts).toBe(1);
     // The same command id returns an ambiguous "already attempted" marker instead of
@@ -43,9 +45,12 @@ describe('S03 helper driver hardening', () => {
     let now = 1_000;
     const transport = new FakeHelperTransport(request => request.command === 'bindWindow'
       ? { requestId: request.requestId, ok: true, result: { bound: true, pid: request.pid, hwnd: request.hwnd } }
-      : { requestId: request.requestId, ok: true, result: { command: request.command } });
+      : { requestId: request.requestId, ok: true, result: request.command === 'getWindowState'
+        ? { exists: true, focused: true, visible: true, pid: 1, hwnd: 'h' }
+        : { command: request.command } });
     const driver = new WindowsHelperDriver(transport, true, () => now, 250, { dedupCapacity: 2, dedupTtlMs: 1_000 });
     await driver.bindWindow(1, 'h');
+    await driver.getWindowState();
     const sentClicks = () => transport.requests.filter(request => request.command === 'click').length;
     await driver.click('left', 'c1', 9_000); now = 1_010;
     await driver.click('left', 'c2', 9_000); now = 1_020;

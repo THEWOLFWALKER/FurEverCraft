@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { FakeHelperTransport, WindowsHelperDriver } from '../../src/bridge/windows/driver.js';
+import { FakeHelperTransport, WindowsHelperDriver, type HelperResponse } from '../../src/bridge/windows/driver.js';
 
 describe('Windows helper driver offline contract', () => {
   it('enforces profile gates, bound identity, focus and visible state', async () => {
@@ -10,6 +10,8 @@ describe('Windows helper driver offline contract', () => {
     const boundTransport = new FakeHelperTransport(request => ({ requestId: request.requestId, ok: true, result: request.command === 'getWindowState' ? { exists: true, focused: false, visible: true, pid: 42, hwnd: '0x2a' } : request.command === 'bindWindow' ? { bound: true, pid: request.pid, hwnd: request.hwnd } : undefined }));
     const bound = new WindowsHelperDriver(boundTransport, true, () => 100);
     await bound.bindWindow(42, '0x2a');
+    expect(bound.state()).toMatchObject({ bound: true, window: null });
+    expect(() => bound.moveRelative(1, 2, 'm1', 200)).toThrow('window-state-required');
     await bound.getWindowState();
     expect(() => bound.moveRelative(1, 2, 'm1', 200)).toThrow('window-not-actionable');
     await bound.shutdown();
@@ -65,5 +67,57 @@ describe('Windows helper driver offline contract', () => {
     transport.emitExit('helper-process-exit');
     expect(reasons).toEqual(['helper-process-exit']);
     expect(driver.helperState()).toMatchObject({ bound: false, window: null });
+  });
+
+  it('drops prior focus evidence when a fresh query fails or a new bind lacks identity', async () => {
+    let failQuery = false;
+    const transport = new FakeHelperTransport(request => {
+      if (request.command === 'bindWindow') return { requestId: request.requestId, ok: true, result: request.pid === 12
+        ? { bound: true, pid: request.pid, hwnd: request.hwnd }
+        : { bound: true } };
+      if (request.command === 'getWindowState') return failQuery
+        ? { requestId: request.requestId, ok: false, error: 'query-failed' }
+        : { requestId: request.requestId, ok: true, result: { exists: true, focused: true, visible: true, pid: 12, hwnd: '0xc' } };
+      return { requestId: request.requestId, ok: true };
+    });
+    const driver = new WindowsHelperDriver(transport, true, () => 100);
+    try {
+      await driver.bindWindow(12, '0xc');
+      await driver.getWindowState();
+      failQuery = true;
+      await expect(driver.getWindowState()).rejects.toThrow('query-failed');
+      expect(() => driver.click('left', 'no-focus', 200)).toThrow('window-state-required');
+      expect(transport.requests.at(-1)?.command).toBe('releaseOwnedInputs');
+      await expect(driver.bindWindow(13, '0xd')).rejects.toThrow('window-pid-mismatch');
+      expect(driver.state()).toMatchObject({ bound: false, window: null });
+    } finally {
+      await driver.shutdown();
+    }
+  });
+
+  it('does not let delayed focus evidence reopen a more recent window query', async () => {
+    let replyToOlderQuery: (() => void) | undefined;
+    const transport = new FakeHelperTransport(request => {
+      if (request.command === 'bindWindow') return { requestId: request.requestId, ok: true, result: { bound: true, pid: 12, hwnd: '0xc' } };
+      if (request.command !== 'getWindowState') return { requestId: request.requestId, ok: true };
+      const evidence = (focused: boolean) => ({
+        requestId: request.requestId, ok: true, result: { exists: true, focused, visible: true, pid: 12, hwnd: '0xc' },
+      });
+      if (replyToOlderQuery) return evidence(false);
+      return new Promise<HelperResponse>(resolve => { replyToOlderQuery = () => resolve(evidence(true)); });
+    });
+    const driver = new WindowsHelperDriver(transport, true, () => 100);
+    try {
+      await driver.bindWindow(12, '0xc');
+      const older = driver.getWindowState();
+      const rejected = expect(older).rejects.toThrow('window-binding-superseded');
+      expect((await driver.getWindowState()).focused).toBe(false);
+      replyToOlderQuery!();
+      await rejected;
+      expect(() => driver.click('left', 'stale-focus', 200)).toThrow('window-not-actionable');
+      expect(transport.requests.some(request => request.command === 'click')).toBe(false);
+    } finally {
+      await driver.shutdown();
+    }
   });
 });
