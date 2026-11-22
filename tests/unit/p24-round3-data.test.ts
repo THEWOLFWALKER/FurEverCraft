@@ -63,7 +63,7 @@ const execution = (suffix: string, context: BodyContext) => ({
 });
 
 describe('Round 3 — memory timestamps use the wall clock, not a monotonic runtime clock', () => {
-  it('does not persist 1970 uptime values and treats a restarted process as stale', () => {
+  it('does not persist 1970 uptime values and treats a restarted process as stale', async () => {
     const { dir, db } = tempDb();
     const fakeWall = Date.parse('2026-05-01T00:00:00.000Z');
     const wall = vi.spyOn(Date, 'now').mockReturnValue(fakeWall);
@@ -71,11 +71,12 @@ describe('Round 3 — memory timestamps use the wall clock, not a monotonic runt
       const first = createRuntime({ db, clock: new ManualClock() });
       const scope = first.memoryScope;
       try {
-        const created = first.memory.rememberPlace({ placeId: 'short-lived', context: scope, payload: { x: 3, y: 4 } });
+        const created = first.memory.rememberPlaceFromObservation({ placeId: 'short-lived', context: scope,
+          observation: { source: 'simulated', pose: { x: 3, y: 4 }, evidenceRef: 'fixture:pose' } });
         // A ManualClock at 0 must never become a 1970 timestamp.
         expect(created.lastVerifiedAt).toBe(new Date(fakeWall).toISOString());
         expect(Date.parse(created.lastVerifiedAt!)).toBeGreaterThan(Date.parse('2020-01-01T00:00:00.000Z'));
-      } finally { first.close(); }
+      } finally { await first.close(); }
 
       // The next process has a different monotonic clock and a later wall clock.
       wall.mockReturnValue(fakeWall + 10 * 60_000);
@@ -87,7 +88,7 @@ describe('Round 3 — memory timestamps use the wall clock, not a monotonic runt
         expect(view).toMatchObject({ freshness: 'stale', fresh: false });
         expect(second.memory.returnToPlaceTarget('short-lived', scope)).toBeUndefined();
         expect(second.memory.resolveReturnToPlace('short-lived', scope)).toEqual({ ok: false, reason: 'place-stale' });
-      } finally { second.close(); }
+      } finally { await second.close(); }
     } finally {
       wall.mockRestore();
       rmSync(dir, { recursive: true, force: true });
@@ -112,8 +113,8 @@ describe('Round 3 — control reads and SSE snapshots are stable-scope filtered'
       }
       store.saveEpisode({ episodeId: 'episode-a', context: memoryA, eventRefs: [], summary: { kind: 'note', text: 'A' } });
       store.saveEpisode({ episodeId: 'episode-b', context: memoryB, eventRefs: [], summary: { kind: 'note', text: 'B' } });
-      store.addCriticalEvent({ seq: '1', eventId: 'event-a', kind: 'test.event', context: bodyA, payload: { scope: 'a' } });
-      store.addCriticalEvent({ seq: '2', eventId: 'event-b', kind: 'test.event', context: bodyB, payload: { scope: 'b' } });
+      const eventA = runtime.session.events.publish('test.event', { scope: 'a' }, true, bodyA);
+      runtime.session.events.publish('test.event', { scope: 'b' }, true, bodyB);
 
       // Direct control reads.
       expect(runtime.control.goals().map(goal => goal.goal_id)).toEqual(['goal-a']);
@@ -121,8 +122,8 @@ describe('Round 3 — control reads and SSE snapshots are stable-scope filtered'
       expect(runtime.control.effects().map(item => item.effect_id)).toEqual(['effect-a']);
       expect(runtime.control.status().executions).toBe(1);
       expect(runtime.control.placesPage().items.every(place => place.scope.accountId === 'account-a')).toBe(true);
-      expect(runtime.control.memories().episodes.items.map(episode => episode.episode_id)).toEqual(['episode-a']);
-      expect(runtime.control.events('0', 100).events.map(event => event.eventId)).toEqual(['event-a']);
+      expect(runtime.control.memories().episodes.map(episode => episode.episode_id)).toEqual(['episode-a']);
+      expect(runtime.control.events('0', 100).events.map(event => event.eventId)).toEqual([eventA.eventId]);
 
       // Explicit pagination exposes the remainder instead of silently slicing to 20.
       const firstPage = runtime.control.placesPage();
@@ -139,20 +140,21 @@ describe('Round 3 — control reads and SSE snapshots are stable-scope filtered'
       expect(goals.map(goal => goal.goal_id)).toEqual(['goal-a']);
       const executions = await (await fetch(`${baseUrl}/api/v1/executions`)).json() as Array<{ execution_id: string }>;
       expect(executions.map(item => item.execution_id)).toEqual(['exec-a']);
-      const effects = await (await fetch(`${baseUrl}/api/v1/effects`)).json() as Array<{ effect_id: string }>;
-      expect(effects.map(item => item.effect_id)).toEqual(['effect-a']);
-      const places = await (await fetch(`${baseUrl}/api/v1/places`)).json() as { items: Array<{ placeId: string }>; truncated: boolean; nextCursor?: string };
+      const effects = await (await fetch(`${baseUrl}/api/v1/effects`)).json() as { items: Array<{ effect_id: string }>; total: number };
+      expect(effects.total).toBe(1);
+      expect(effects.items.map(item => item.effect_id)).toEqual(['effect-a']);
+      const places = await (await fetch(`${baseUrl}/api/v1/places?limit=20`)).json() as { items: Array<{ placeId: string }>; truncated: boolean; nextCursor?: string };
       expect(places.items).toHaveLength(20);
       expect(places.truncated).toBe(true);
       expect(places.nextCursor).toBe('20');
       const remainingPlaces = await (await fetch(`${baseUrl}/api/v1/places?cursor=${places.nextCursor}`)).json() as { items: Array<{ placeId: string }>; truncated: boolean };
       expect(remainingPlaces.items).toHaveLength(5);
       expect(remainingPlaces.truncated).toBe(false);
-      const memories = await (await fetch(`${baseUrl}/api/v1/memories`)).json() as { places: { items: unknown[] }; episodes: { items: Array<{ episode_id: string }> } };
-      expect(memories.places.items).toHaveLength(20);
-      expect(memories.episodes.items.map(episode => episode.episode_id)).toEqual(['episode-a']);
+      const memories = await (await fetch(`${baseUrl}/api/v1/memories`)).json() as { places: unknown[]; episodes: Array<{ episode_id: string }> };
+      expect(memories.places).toHaveLength(20);
+      expect(memories.episodes.map(episode => episode.episode_id)).toEqual(['episode-a']);
       const events = await (await fetch(`${baseUrl}/api/v1/events?limit=10`)).json() as { events: Array<{ eventId: string }> };
-      expect(events.events.map(event => event.eventId)).toEqual(['event-a']);
+      expect(events.events.map(event => event.eventId)).toEqual([eventA.eventId]);
 
       // The SSE snapshot carries the same scoped lists and place pagination metadata.
       const snapshot = await snapshotOf(baseUrl, runtime.control.eventsHead());

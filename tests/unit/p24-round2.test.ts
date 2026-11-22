@@ -167,9 +167,10 @@ describe('Round 2 — crash-restart execution settlement', () => {
   it('never suspends an execution this process is actively driving', () => {
     const store = new SQLiteStore(':memory:');
     try {
-      store.saveExecution({ executionId: 'exec-active', proposalId: 'prop-active', proposalHash: 'h1', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'running' });
-      store.saveExecution({ executionId: 'exec-stale', proposalId: 'prop-stale', proposalHash: 'h2', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'verifying' });
-      new SessionRuntime(new FakeClientBridge(), store, { isExecutionActive: id => id === 'exec-active' }).start();
+      const bridge = new FakeClientBridge();
+      store.saveExecution({ executionId: 'exec-active', proposalId: 'prop-active', proposalHash: 'h1', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'running', context: bridge.context });
+      store.saveExecution({ executionId: 'exec-stale', proposalId: 'prop-stale', proposalHash: 'h2', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'verifying', context: bridge.context });
+      new SessionRuntime(bridge, store, { isExecutionActive: id => id === 'exec-active' }).start();
       expect(store.getExecution('exec-active')?.status).toBe('running');
       expect(store.getExecution('exec-stale')).toMatchObject({ status: 'suspended', outcome: 'ambiguous' });
     } finally { store.close(); }

@@ -143,7 +143,7 @@ describe('U01 ControlService', () => {
   it('stop cancels non-terminal executions instead of only flagging', async () => {
     const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
-      runtime.store.saveExecution({ executionId: 'exec-running', proposalId: 'prop-running', proposalHash: 'h', goalId: 'g1', skillId: 'navigate_to', skillVersion: '1.0.0', status: 'running' });
+      runtime.store.saveExecution({ executionId: 'exec-running', proposalId: 'prop-running', proposalHash: 'h', goalId: 'g1', skillId: 'navigate_to', skillVersion: '1.0.0', status: 'running', context: runtime.bridge.context });
       const stopped = await runtime.control.command({ requestId: 'stop', command: 'stop', payload: {} });
       expect(stopped.state).toBe('accepted');
       expect((stopped.result as { canceled?: string[] }).canceled).toContain('exec-running');

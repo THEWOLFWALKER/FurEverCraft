@@ -97,7 +97,7 @@ const scopePredicate = (scope: Partial<Record<(typeof MEMORY_SCOPE_KEYS)[number]
  * a scalar row whose key column was written by an older build still matches. A caller with
  * no resolvable identity must not call these with a guess.
  */
-export type StableScopeRead = { scopeKey: string; scope: StableScope };
+export type StableScopeRead = { scopeKey: string; scope: StableScope; legacyEffectScope?: Partial<StableScope> };
 
 const boundedLimit = (value: number | undefined, fallback = 100, maximum = 500) => {
   if (value === undefined) return Math.min(fallback, maximum);
@@ -657,17 +657,19 @@ export class SQLiteStore {
     return { items: rows.slice(0, limit), truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: String(start + limit) } : {}) };
   }
 
-  /**
-   * Bounded, paginated effect read (G7). Legacy rows written before the scope column existed
-   * (or by a body that omits account identity) have `scope_key IS NULL`; they are included, as
-   * v0.2 matched them with a NULL-matching predicate, so an ambiguous effect the runtime itself
-   * just recorded is never hidden from the control read that must report it.
-   */
+  private effectScopePredicate(scopeKey: string, legacyScope?: Partial<StableScope>) {
+    if (legacyScope === undefined) return { sql: 'scope_key=?', values: [scopeKey] as unknown[] };
+    const legacy = this.columnScopeWhere(legacyScope, 'context');
+    return { sql: `(scope_key=? OR (scope_key IS NULL AND json_valid(context) AND ${legacy.sql}))`, values: [scopeKey, ...legacy.values] };
+  }
+
+  /** Bounded scoped lookup, including legacy simulation only with a matching stored context. */
   listEffectsPageForScope(read: StableScopeRead, options: { executionId?: string; limit?: number; cursor?: string } = {}) {
     const limit = boundedLimit(options.limit);
     const start = boundedCursor(options.cursor);
-    const clauses = ['(scope_key=? OR scope_key IS NULL)'];
-    const values: unknown[] = [read.scopeKey];
+    const scope = this.effectScopePredicate(read.scopeKey, read.legacyEffectScope);
+    const clauses = [scope.sql];
+    const values = [...scope.values];
     if (options.executionId !== undefined) { clauses.push('execution_id=?'); values.push(options.executionId); }
     const rows = (this.db.prepare(`SELECT * FROM effects WHERE ${clauses.join(' AND ')} ORDER BY effect_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)`)
       .all(...values, limit + 1, start) as any[]).map(row => this.effectRow(row));
@@ -694,13 +696,17 @@ export class SQLiteStore {
    * Bounded SQL page; `limit + 1` detects truncation without counting the table (FEC-56).
    * A production caller passes scopeKey so another world's effects never load at all.
    */
-  listEffectsPage(executionId: string | undefined, options: { scopeKey?: string; limit?: number; cursor?: string; maxLimit?: number } = {}) {
+  listEffectsPage(executionId: string | undefined, options: { scopeKey?: string; legacyScope?: Partial<StableScope>; limit?: number; cursor?: string; maxLimit?: number } = {}) {
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), options.maxLimit ?? 100);
     const after = options.cursor ?? '';
     const clauses: string[] = ['effect_id>?'];
     const values: unknown[] = [after];
     if (executionId !== undefined) { clauses.push('execution_id=?'); values.push(executionId); }
-    if (options.scopeKey !== undefined) { clauses.push('scope_key=?'); values.push(options.scopeKey); }
+    if (options.scopeKey !== undefined) {
+      const scope = this.effectScopePredicate(options.scopeKey, options.legacyScope);
+      clauses.push(scope.sql);
+      values.push(...scope.values);
+    }
     values.push(limit + 1);
     const rows = (this.db.prepare(`SELECT * FROM effects WHERE ${clauses.join(' AND ')} ORDER BY effect_id LIMIT CAST(? AS INTEGER)`).all(...values) as any[])
       .map(row => this.effectRow(row));
@@ -708,10 +714,17 @@ export class SQLiteStore {
     return { items, truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: items[items.length - 1]?.effectId } : {}) };
   }
 
-  countEffects(scopeKey?: string) {
-    const row = scopeKey === undefined
-      ? this.db.prepare('SELECT COUNT(*) AS count FROM effects').get()
-      : this.db.prepare('SELECT COUNT(*) AS count FROM effects WHERE scope_key=?').get(scopeKey);
+  countEffects(scopeKey?: string, legacyScope?: Partial<StableScope>, executionId?: string) {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (scopeKey !== undefined) {
+      const scope = this.effectScopePredicate(scopeKey, legacyScope);
+      clauses.push(scope.sql);
+      values.push(...scope.values);
+    }
+    if (executionId !== undefined) { clauses.push('execution_id=?'); values.push(executionId); }
+    const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
+    const row = this.db.prepare(`SELECT COUNT(*) AS count FROM effects${where}`).get(...values);
     return Number((row as { count: number }).count);
   }
 
@@ -1030,7 +1043,7 @@ export class SQLiteStore {
    * field. A stored body context uses `dimension`; a memory scope uses `dimensionId`; both are
    * accepted for the dimension key.
    */
-  private columnScopeWhere(scope: StableScope, column: string): { sql: string; values: unknown[] } {
+  private columnScopeWhere(scope: Partial<StableScope>, column: string): { sql: string; values: unknown[] } {
     const clauses: string[] = []; const values: unknown[] = [];
     const expression = (key: (typeof MEMORY_SCOPE_KEYS)[number]) => key === 'dimensionId'
       ? `COALESCE(json_extract(${column}, '$.dimensionId'), json_extract(${column}, '$.dimension'))`

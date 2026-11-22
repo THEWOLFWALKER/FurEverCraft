@@ -209,33 +209,26 @@ describe('S08 FEC-55: service-wide SSE backpressure and connection cap', () => {
     }
   });
 
-  it('disconnects a slow consumer with an explicit gap once the pending-bytes budget is exceeded', { timeout: 20_000 }, async () => {
+  it('closes with an explicit gap and preserves the cursor when a frame cannot fit the service-wide pending budget', { timeout: 10_000 }, async () => {
     const runtime = createRuntime();
-    // A tiny pending-byte budget with a large event stream forces the slow-consumer path.
-    const server = createControlServer(runtime, { maxSsePendingBytes: 512, maxSseBytes: 1024 * 1024, sseSlowConsumerMs: 100_000, heartbeatMs: 60_000, pollMs: 10 });
+    const server = createControlServer(runtime, { maxSsePendingBytes: 512, maxSseBytes: 1024 * 1024, heartbeatMs: 60_000, pollMs: 10 });
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 4_000);
     try {
       const { baseUrl } = await listen(server);
-      const controller = new AbortController();
       const stream = await fetch(`${baseUrl}/api/v1/events/stream?cursor=0`, { signal: controller.signal });
       expect(stream.status).toBe(200);
-      // Publish a burst of durable events larger than the service-wide pending budget.
-      for (let index = 0; index < 64; index += 1) runtime.session.events.publish('fixture.burst', { index, payload: 'x'.repeat(64) }, true);
-      const reader = stream.body!.getReader();
-      const decoder = new TextDecoder();
-      let body = '';
-      const deadline = Date.now() + 4000;
-      while (Date.now() < deadline) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        body += decoder.decode(chunk.value, { stream: true });
-        // A slow consumer is reported with an explicit gap, never silently dropped.
-        if (body.includes('event: gap')) break;
-      }
-      controller.abort();
-      expect(body).toContain('event: gap');
+      const before = runtime.session.events.head();
+      runtime.session.events.publish('fixture.oversized', { payload: 'x'.repeat(1024) }, true);
+      const body = await stream.text();
+      expect(body).toContain(`id: ${before}\nevent: gap`);
+      expect(body).toContain('"reason":"frame-too-large"');
+      expect(body).not.toContain('event: fixture.oversized');
     } finally {
+      clearTimeout(deadline);
+      controller.abort();
       await server.close();
-      runtime.close();
+      await runtime.close();
     }
   });
 });

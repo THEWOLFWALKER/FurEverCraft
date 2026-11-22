@@ -226,6 +226,15 @@ export class ControlService {
     const read = this.stableScopeRead();
     return read ? this.runtime.store.listEffectsPageForScope(read, { executionId, ...options }).items : [];
   }
+  effectsPage(options: { executionId?: string; limit: number; cursor?: string }) {
+    const read = this.stableScopeRead();
+    if (!read) return { items: [], truncated: false, total: 0, limit: options.limit, cursor: options.cursor, nextCursor: undefined };
+    const page = this.runtime.store.listEffectsPage(options.executionId, {
+      ...options, scopeKey: read.scopeKey, legacyScope: read.legacyEffectScope, maxLimit: 100,
+    });
+    return { ...page, limit: options.limit, cursor: options.cursor,
+      total: this.runtime.store.countEffects(read.scopeKey, read.legacyEffectScope, options.executionId) };
+  }
   /**
    * Scoped memory page (G7), not an unscoped table dump. Pagination metadata is preserved so a
    * caller can page past the first window instead of mistaking a slice for the whole table.
@@ -265,12 +274,14 @@ export class ControlService {
    * account identity), so a read and the write it must find can never disagree. A body that
    * changes account/world/dimension still moves the scope with it.
    */
-  private stableScopeRead(): { scopeKey: string; scope: import('../contracts/context.js').StableScope } | undefined {
+  private stableScopeRead(): import('../persistence/store.js').StableScopeRead | undefined {
     const resolved = resolveStableScope(this.runtime.bridge.context);
     const scopeKey = this.runtime.runtimeScopeKey();
-    return resolved.status === 'resolved'
-      ? { scopeKey, scope: resolved.scope }
-      : { scopeKey, scope: this.runtimeStableScopeFallback() };
+    if (resolved.status === 'resolved') return { scopeKey, scope: resolved.scope };
+    const { serverProfileId, accountId, worldGenerationId, dimension } = this.runtime.bridge.context;
+    const legacyEffectScope = this.runtime.runtimeProfile.startsWith('simulated') && !accountId && serverProfileId && worldGenerationId && dimension
+      ? { serverProfileId, worldGenerationId, dimensionId: dimension } : undefined;
+    return { scopeKey, scope: this.runtimeStableScopeFallback(), legacyEffectScope };
   }
 
   /** The same profile-scoped sentinel the factory uses when the body omits account identity. */

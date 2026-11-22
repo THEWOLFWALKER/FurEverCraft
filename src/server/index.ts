@@ -134,42 +134,12 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
 
   const EFFECT_PAGE_DEFAULT = 20;
   const EFFECT_PAGE_MAX = 100;
-  /**
-   * Effects are read as a bounded SQL page (FEC-56). The production path never materialises the
-   * whole table; a ControlService without an attached store (tests/fixtures) falls back to an
-   * in-memory page with the same shape.
-   */
   const effectsPage = (query: { executionId?: unknown; limit?: unknown; cursor?: unknown } = {}, defaultLimit = EFFECT_PAGE_DEFAULT) => {
     const executionId = typeof query.executionId === 'string' && query.executionId ? query.executionId : undefined;
     const requested = Number(query.limit);
     const limit = Number.isFinite(requested) && requested >= 1 ? Math.min(Math.trunc(requested), EFFECT_PAGE_MAX) : defaultLimit;
     const cursor = typeof query.cursor === 'string' && query.cursor ? query.cursor : undefined;
-    if (runtime) {
-      const page = runtime.store.listEffectsPage(executionId, { limit, ...(cursor === undefined ? {} : { cursor }), maxLimit: EFFECT_PAGE_MAX });
-      return {
-        items: page.items,
-        truncated: page.truncated,
-        ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }),
-        limit,
-        ...(cursor === undefined ? {} : { cursor }),
-        total: runtime.store.countEffects(),
-      };
-    }
-    const all = (control.effects(executionId) as Array<{ effectId?: string; effect_id?: string }>)
-      .slice()
-      .sort((left, right) => String(left.effectId ?? left.effect_id ?? '').localeCompare(String(right.effectId ?? right.effect_id ?? '')));
-    const start = cursor === undefined ? 0 : all.findIndex(item => String(item.effectId ?? item.effect_id ?? '') > cursor);
-    const from = start < 0 ? all.length : start;
-    const items = all.slice(from, from + limit);
-    const truncated = from + items.length < all.length;
-    return {
-      items,
-      truncated,
-      ...(truncated && items.length ? { nextCursor: String(items[items.length - 1]!.effectId ?? items[items.length - 1]!.effect_id ?? '') } : {}),
-      limit,
-      ...(cursor === undefined ? {} : { cursor }),
-      total: all.length,
-    };
+    return control.effectsPage({ executionId, limit, cursor });
   };
 
   const isLoopback = (request: FastifyRequest) => {
@@ -257,7 +227,13 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     try { return redact(effectsPage(request.query as { executionId?: unknown; limit?: unknown; cursor?: unknown })); }
     catch { return reply.code(400).send({ error: { code: 'invalid-effects-query' } }); }
   });
-  app.get('/api/v1/places', async (request, reply) => { if (!authorizeRequest(request, reply)) return reply; return control.places(); });
+  app.get('/api/v1/places', async (request, reply) => {
+    if (!authorizeRequest(request, reply)) return reply;
+    const query = request.query as { cursor?: string; limit?: string };
+    if (query.cursor === undefined && query.limit === undefined) return redact(control.places());
+    try { return redact(control.placesPage({ cursor: query.cursor, limit: query.limit === undefined ? undefined : Number(query.limit) })); }
+    catch { return reply.code(400).send({ error: { code: 'invalid-place-query' } }); }
+  });
   // Both places and episodes are scope-filtered by the attached runtime identity (FEC-46);
   // the unscoped store.listEpisodes() table dump is gone.
   app.get('/api/v1/memories', async (request, reply) => { if (!authorizeRequest(request, reply)) return reply; return redact(control.memories()); });
@@ -362,11 +338,11 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
      * after the chunk is accepted by the kernel, so the total is a real service-wide pending
      * budget rather than a synthetic frame counter.
      */
-    const trackWrite = (frame: string): boolean => {
+    const trackWrite = (frame: string, terminal = false): boolean => {
       if (closed) return false;
       const size = Buffer.byteLength(frame);
       // Always allow one in-flight frame to make progress; otherwise the service-wide cap wins.
-      if (serverState.pendingSseBytes > 0 && serverState.pendingSseBytes + size > maxSsePendingBytes) return false;
+      if (!terminal && serverState.pendingSseBytes > 0 && serverState.pendingSseBytes + size > maxSsePendingBytes) return false;
       serverState.pendingSseBytes += size;
       let settled = false;
       const settle = () => {
@@ -379,12 +355,13 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       try { raw.write(frame, () => settle()); } catch { settle(); return false; }
       return true;
     };
-    type EmitResult = 'sent' | 'skipped' | 'budget' | 'closed';
+    type EmitResult = 'sent' | 'skipped' | 'budget' | 'oversized' | 'closed';
     const emit = (event: string, payload: unknown, id?: string): EmitResult => {
       if (closed) return 'closed';
       const frame = frameOf(event, payload, id);
       const size = Buffer.byteLength(frame);
       if (sent >= maxEvents || bytes + size > maxBytes) return 'budget';
+      if (event !== 'snapshot' && size > maxSsePendingBytes) return 'oversized';
       if (!trackWrite(frame)) {
         skippedFrames += 1;
         blockedSince ??= now();
@@ -407,10 +384,11 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     const snapshot = (cursor: string, gap: boolean, windowed: boolean) => {
       try {
         const page = effectsPage({}, EFFECT_PAGE_DEFAULT);
+        const places = control.placesPage();
         return {
           ...control.status(), capabilities: control.capabilities(), goals: control.goals(), executions: control.executions(),
           effects: page.items, effectPage: { truncated: page.truncated, limit: page.limit, ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }) },
-          places: control.places(), provider: control.provider(), cursor, gap, ...(windowed ? { windowed: true } : {}),
+          places: places.items, placesTruncated: places.truncated, placesNextCursor: places.nextCursor, provider: control.provider(), cursor, gap, ...(windowed ? { windowed: true } : {}),
         };
       } catch (error) {
         // A closed store during shutdown must end as an explicit gap/unknown snapshot, not a
@@ -421,7 +399,12 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     const overflow = (reason: string) => {
       // Reserve a final frame even when the event budget is exhausted, so a truncation is
       // explicit instead of looking like a clean end-of-stream.
-      try { emitCritical('gap', { gap: true, reason, cursor: position, head: head(), availableFrom }, head()); } catch { /* ignore */ }
+      try {
+        const final = frameOf('gap', { gap: true, reason, cursor: position, head: head(), availableFrom }, position);
+        // One bounded terminal record may follow queued data. Its id stays at the last
+        // delivered position so that a reconnect does not silently skip unsent events.
+        if (Buffer.byteLength(final) <= 1024) trackWrite(final, true);
+      } catch { /* The disconnected peer will replay from its own last cursor. */ }
       finish();
     };
     try { availableFrom = String(control.events('0', 1).availableFrom); } catch { availableFrom = '0'; }
@@ -476,6 +459,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
         const result = emit(event.kind, event.payload, event.seq);
         if (result === 'sent') { position = event.seq; continue; }
         if (result === 'closed') return reply;
+        if (result === 'oversized') { overflow('frame-too-large'); return reply; }
         // A connection that cannot accept the remaining replay is reset at head. Slow consumers
         // get an explicit gap and are disconnected rather than left with a partial cursor.
         const reason = result === 'skipped' ? 'slow-consumer' : 'replay-overflow';
@@ -517,12 +501,9 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
           if (result === 'sent') { position = event.seq; continue; }
           if (result === 'closed') return;
           if (result === 'budget') { overflow('stream-budget'); return; }
+          if (result === 'oversized') { overflow('frame-too-large'); return; }
           // Backpressure: skip this and later non-critical frames without advancing the cursor.
-          if (slowConsumer()) {
-            const currentHead = head();
-            emitCritical('gap', { gap: true, reason: 'slow-consumer', cursor: currentHead, from: position, head: currentHead, availableFrom }, currentHead);
-            finish();
-          }
+          if (slowConsumer()) overflow('slow-consumer');
           return;
         }
         // The read may have scanned records outside the current body scope. Advance
