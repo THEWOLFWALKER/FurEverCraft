@@ -27,6 +27,7 @@ export type RelayEntryConfig = RelayConfig & {
 
 type RelayIpc = {
   send(message: unknown): boolean;
+  sendWithFeedback?(message: unknown, complete: (error: Error | null) => void): boolean;
   on(event: 'message' | 'disconnect', listener: (message?: unknown) => void): unknown;
   off?(event: 'message' | 'disconnect', listener: (message?: unknown) => void): unknown;
 };
@@ -44,38 +45,53 @@ export type RelayObserverPublisher = {
  *
  * The channel contract is explicit: `ipc.send()` returning false means the parent channel
  * queued the message; it was handed off once and must not be retried. Observation
- * events are only dropped (and coalesced into one explicit global gap per episode) when the
- * channel rejects synchronously by throwing. Relay forwarding never consults this state.
+ * observations are dropped and coalesced while the real channel is busy or a send fails.
+ * Relay forwarding never consults this state.
  */
 export function createRelayObserverPublisher(
-  ipc: Pick<RelayIpc, 'send'>,
+  ipc: Pick<RelayIpc, 'send' | 'sendWithFeedback'>,
   sessionEpoch: string,
   relaySessionEpoch?: string,
 ): RelayObserverPublisher {
   let pressure: { dropped: number } | undefined;
+  let nativePending = false;
+  const recordDrop = (count = 1) => {
+    pressure ??= { dropped: 0 };
+    pressure.dropped += count;
+  };
   const withIdentity = (event: ObserverEvent): ObserverEvent => (
     relaySessionEpoch === undefined
       ? event
       : ({ ...event, relaySessionEpoch } as ObserverEvent & { relaySessionEpoch: string })
   );
-  const send = (event: string, payload: unknown): boolean => {
+  const send = (event: string, payload: unknown, droppedOnFailure = 1): boolean => {
+    if (nativePending) return false;
+    const message = { type: 'event', protocolVersion: 1, sessionEpoch, ...(relaySessionEpoch === undefined ? {} : { relaySessionEpoch }), event, payload };
     try {
-      // false is a queued delivery, not a rejection: the message is handed off once.
-      ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, ...(relaySessionEpoch === undefined ? {} : { relaySessionEpoch }), event, payload });
+      const feedback = ipc.sendWithFeedback;
+      if (!feedback) {
+        ipc.send(message);
+        return true;
+      }
+      const ready = feedback.call(ipc, message, error => {
+        queueMicrotask(() => {
+          if (!ready) nativePending = false;
+          if (error) recordDrop(droppedOnFailure);
+        });
+      });
+      if (!ready) nativePending = true;
       return true;
     } catch { return false; }
   };
   const sendGap = (dropped: number): boolean => send('observer', withIdentity({
     kind: 'observer_gap', source: 'client', sessionEpoch: `observer_ipc_${relaySessionEpoch ?? sessionEpoch}`,
     gap: { scope: 'global', reason: 'relay-ipc-backpressure', dropped },
-  } satisfies ObserverEvent));
+  } satisfies ObserverEvent), dropped);
   return {
     event(event) {
-      if (pressure && event.kind === 'observation') { pressure.dropped += 1; return; }
+      if (pressure) { recordDrop(); return; }
       if (send('observer', withIdentity(event))) return;
-      pressure = pressure ?? { dropped: 0 };
-      pressure.dropped += 1;
-      if (sendGap(pressure.dropped)) pressure = undefined;
+      recordDrop();
     },
     flushGap() {
       if (!pressure) return;
@@ -274,7 +290,7 @@ export async function runRelayEntry(
 // is merely imported by a test harness that happens to expose an IPC channel.
 if (process.send && process.env.FUREVERCRAFT_RELAY_CONFIG) {
   const config = JSON.parse(process.env.FUREVERCRAFT_RELAY_CONFIG) as RelayEntryConfig;
-  void runRelayEntry(config, { send: message => process.send!(message), on: (event, listener) => process.on(event, listener), off: (event, listener) => process.off(event, listener) }, { exit: code => { process.exitCode = code; if (process.connected) process.disconnect?.(); } }).then(handle => {
+  void runRelayEntry(config, { send: message => process.send!(message, () => undefined), sendWithFeedback: (message, complete) => process.send!(message, complete), on: (event, listener) => process.on(event, listener), off: (event, listener) => process.off(event, listener) }, { exit: code => { process.exitCode = code; if (process.connected) process.disconnect?.(); } }).then(handle => {
     // SIGTERM is a graceful request (flush/close sessions), not an abrupt kill. The supervisor
     // falls back to force-kill only when the bounded grace expires without an exit.
     const shutdown = () => { void handle.stop().then(() => process.exit(0)).catch(() => process.exit(1)); };

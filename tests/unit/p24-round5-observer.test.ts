@@ -270,6 +270,33 @@ describe('Round 5 — IPC channel contract (false means queued)', () => {
     expect(delivered.some(message => message.payload?.kind === 'observer_gap')).toBe(false);
   });
 
+  it('backpressures subsequent relay observations until the native send callback, then emits a gap', async () => {
+    const delivered: unknown[] = [];
+    let drained: ((error: Error | null) => void) | undefined;
+    const publisher = createRelayObserverPublisher({
+      send: () => { throw new Error('fixture bypassed the native callback'); },
+      sendWithFeedback: (message, complete) => {
+        delivered.push(message);
+        if (delivered.length === 1) { drained = complete; return false; }
+        complete(null);
+        return true;
+      },
+    }, 'relay-entry');
+    publisher.event(observation('1'));
+    publisher.event(observation('2'));
+    publisher.event(observation('3'));
+    expect(delivered).toHaveLength(1);
+    expect(publisher.pending()).toMatchObject({ dropped: 2 });
+    drained?.(null);
+    await tick();
+    publisher.flushGap();
+    expect(delivered).toMatchObject([
+      { payload: { kind: 'observation', frameSequence: '1' } },
+      { payload: { kind: 'observer_gap', gap: { dropped: 2 } } },
+    ]);
+    expect(publisher.pending()).toBeUndefined();
+  });
+
   it('supervisor does not reject a request because send() returned false; one request is sent', async () => {
     class QueueingChild implements ChildProcessLike {
       readonly pid = 999;
