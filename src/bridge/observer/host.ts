@@ -43,6 +43,7 @@ export type ObserverHostLimits = {
   maxChunkBytes: number;
   maxSessions: number;
   readyTimeoutMs: number;
+  ackTimeoutMs: number;
 };
 
 export type ObserverWorkerHostOptions = {
@@ -60,13 +61,15 @@ const defaultHostLimits: ObserverHostLimits = {
   maxChunkBytes: 256 * 1024,
   maxSessions: 16,
   readyTimeoutMs: 2_000,
+  ackTimeoutMs: 2_000,
 };
 const directionState = (direction: ObserverDirection): ObserverDirectionState => ({
   direction,
   byteOffset: '0',
   frameSequence: '0',
   phase: 'UNKNOWN',
-  compression: 'disabled',
+  compression: 'unknown',
+  assumedCompression: 'uncompressed',
   compressionThreshold: null,
   payloadKind: PAYLOAD_KIND,
   availability: 'unknown',
@@ -84,7 +87,8 @@ const normalizeDirection = (value: unknown, direction: ObserverDirection): Obser
     byteOffset: typeof input.byteOffset === 'string' ? input.byteOffset : '0',
     frameSequence: typeof input.frameSequence === 'string' ? input.frameSequence : '0',
     phase: typeof input.phase === 'string' ? input.phase as ObserverPhaseState : 'UNKNOWN',
-    compression: typeof input.compression === 'string' ? input.compression as ObserverCompressionState : 'disabled',
+    compression: input.compression === 'enabled' || input.compression === 'disabled' ? input.compression : 'unknown',
+    ...(input.assumedCompression === 'uncompressed' ? { assumedCompression: input.assumedCompression } : {}),
     compressionThreshold: typeof input.compressionThreshold === 'number' && Number.isInteger(input.compressionThreshold)
       ? input.compressionThreshold
       : null,
@@ -100,7 +104,7 @@ export function stoppedObserverState(): ObserverHostState {
     running: false,
     stopped: true,
     phase: 'UNKNOWN',
-    compression: 'disabled',
+    compression: 'unknown',
     compressionThreshold: null,
     payloadKind: PAYLOAD_KIND,
     availability: 'unknown',
@@ -115,11 +119,9 @@ function defaultWorker(): WorkerLike {
 
 type SessionCredit = {
   key: string;
-  inFlightBytes: number;
-  inFlightMessages: number;
   directions: Record<ObserverDirection, ObserverDirectionState>;
 };
-type OutstandingChunk = { session: string; bytes: number };
+type OutstandingChunk = { bytes: number };
 type ReadyWaiter = { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
 
 /**
@@ -135,6 +137,8 @@ export class ObserverWorkerHost {
   private readonly limits: ObserverHostLimits;
   private readonly sessions = new Map<string, SessionCredit>();
   private readonly outstanding = new Map<string, OutstandingChunk>();
+  private outstandingBytes = 0;
+  private ackDeadline?: ReturnType<typeof setTimeout>;
   private readonly closedSessions = new Set<string>();
   private lastStateSession?: string;
   private chunkSequence = 0;
@@ -197,7 +201,6 @@ export class ObserverWorkerHost {
   /** Explicit capability report: framing state comes from the worker; no packet ID decoding. */
   state(): ObserverHostState {
     const running = Boolean(this.worker && !this.stopped && !this.lost);
-    const unavailable = !running;
     const sessionKey = this.lastStateSession && this.sessions.has(this.lastStateSession)
       ? this.lastStateSession
       : [...this.sessions.keys()][0];
@@ -206,22 +209,24 @@ export class ObserverWorkerHost {
     const directions = {
       'client-to-server': {
         ...source['client-to-server'],
-        availability: unavailable ? 'unknown' : source['client-to-server'].availability,
+        availability: running ? source['client-to-server'].availability : 'unknown',
       },
       'server-to-client': {
         ...source['server-to-client'],
-        availability: unavailable ? 'unknown' : source['server-to-client'].availability,
+        availability: running ? source['server-to-client'].availability : 'unknown',
       },
     } satisfies Record<ObserverDirection, ObserverDirectionState>;
+    const unproven = Object.values(directions).some(direction =>
+      direction.availability === 'unknown' || direction.phase === 'UNKNOWN' || direction.compression === 'unknown');
     return {
       running,
       phase: directions['server-to-client'].phase,
       compression: directions['server-to-client'].compression,
       compressionThreshold: directions['server-to-client'].compressionThreshold,
       payloadKind: PAYLOAD_KIND,
-      availability: unavailable ? 'unknown' : 'degraded',
+      availability: unproven ? 'unknown' : 'degraded',
       directions,
-      limitation: 'packet-decoding-unsupported',
+      limitation: unproven ? 'phase-compression-unknown' : 'packet-decoding-unsupported',
     };
   }
 
@@ -234,25 +239,26 @@ export class ObserverWorkerHost {
     const worker = this.worker;
     if (!worker || this.stopped || this.lost) return false;
     const key = sessionEpoch ?? DEFAULT_SESSION_KEY;
-    const session = this.ensureSession(key);
-    if (!session) return false;
+    if (!this.ensureSession(key)) return false;
     if (bytes.length === 0) return true;
     const total = bytes.length;
     for (let offset = 0; offset < total; offset += this.limits.maxChunkBytes) {
       const end = Math.min(total, offset + this.limits.maxChunkBytes);
       const piece = offset === 0 && end === total ? bytes : Uint8Array.prototype.slice.call(bytes, offset, end);
-      if (!this.reserve(session, piece.length)) {
+      if (!this.canPost(piece.length)) {
         this.stopSession(key, 'observer-credit-exhausted');
         return false;
       }
       const chunkId = `chunk_${++this.chunkSequence}`;
-      this.outstanding.set(chunkId, { session: key, bytes: piece.length });
+      this.outstanding.set(chunkId, { bytes: piece.length });
+      this.outstandingBytes += piece.length;
+      if (!this.ackDeadline) this.scheduleAckCheck();
       try {
         worker.postMessage({
           type: 'chunk', direction, bytes: piece, ...(sessionEpoch === undefined ? {} : { sessionEpoch }), chunkId,
         } satisfies WorkerInbound);
       } catch {
-        this.outstanding.delete(chunkId);
+        this.acknowledge(chunkId);
         this.stopSession(key, 'observer-post-failed');
         return false;
       }
@@ -305,6 +311,7 @@ export class ObserverWorkerHost {
     if (payload.type === 'ready') { this.settleReady(); return; }
     if (payload.type === 'ack') { this.acknowledge(payload.chunkId); return; }
     if (payload.type === 'event' && payload.event) {
+      if (this.closedSessions.has(payload.event.sessionEpoch)) return;
       this.options.onEvent(payload.event);
       return;
     }
@@ -333,17 +340,14 @@ export class ObserverWorkerHost {
       const oldest = this.sessions.keys().next().value as string;
       this.stopSession(oldest, 'observer-session-eviction');
     }
-    const session: SessionCredit = { key, inFlightBytes: 0, inFlightMessages: 0, directions: emptyDirections() };
+    const session: SessionCredit = { key, directions: emptyDirections() };
     this.sessions.set(key, session);
     return session;
   }
 
-  private reserve(session: SessionCredit, bytes: number): boolean {
-    if (session.inFlightBytes + bytes > this.limits.maxInFlightBytes) return false;
-    if (session.inFlightMessages + 1 > this.limits.maxInFlightMessages) return false;
-    session.inFlightBytes += bytes;
-    session.inFlightMessages += 1;
-    return true;
+  private canPost(bytes: number): boolean {
+    return this.outstandingBytes + bytes <= this.limits.maxInFlightBytes
+      && this.outstanding.size < this.limits.maxInFlightMessages;
   }
 
   private acknowledge(chunkId: unknown): void {
@@ -351,16 +355,13 @@ export class ObserverWorkerHost {
     const entry = this.outstanding.get(chunkId);
     if (!entry) return;
     this.outstanding.delete(chunkId);
-    const session = this.sessions.get(entry.session);
-    if (!session) return;
-    session.inFlightBytes = Math.max(0, session.inFlightBytes - entry.bytes);
-    session.inFlightMessages = Math.max(0, session.inFlightMessages - 1);
+    this.outstandingBytes -= entry.bytes;
+    this.scheduleAckCheck();
   }
 
   private releaseSession(key: string): void {
-    for (const [id, entry] of this.outstanding) {
-      if (entry.session === key) this.outstanding.delete(id);
-    }
+    // Closing a session cannot reclaim its posted buffers. The worker may still own
+    // them until it acknowledges each copy, so global credit stays charged.
     this.sessions.delete(key);
     if (this.lastStateSession === key) this.lastStateSession = undefined;
   }
@@ -393,8 +394,27 @@ export class ObserverWorkerHost {
     } catch { /* callbacks are isolated */ }
   }
 
+  private scheduleAckCheck(): void {
+    if (this.ackDeadline) clearTimeout(this.ackDeadline);
+    this.ackDeadline = undefined;
+    if (!this.outstanding.size) return;
+    this.ackDeadline = setTimeout(() => {
+      const worker = this.worker;
+      this.worker = undefined;
+      this.lost = true;
+      this.clearCredit();
+      this.settleReady(new Error('observer-ack-timeout'));
+      this.notifyFailure('observer-ack-timeout');
+      try { void Promise.resolve(worker?.terminate()).catch(() => undefined); } catch { /* worker already exited */ }
+    }, this.limits.ackTimeoutMs);
+    this.ackDeadline.unref?.();
+  }
+
   private clearCredit(): void {
+    if (this.ackDeadline) clearTimeout(this.ackDeadline);
+    this.ackDeadline = undefined;
     this.outstanding.clear();
+    this.outstandingBytes = 0;
     this.sessions.clear();
     this.lastStateSession = undefined;
   }

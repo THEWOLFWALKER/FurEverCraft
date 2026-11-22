@@ -414,7 +414,8 @@ describe('provider gate and canonical provider session', () => {
 
 describe('knowledge tools through the public router', () => {
   it('registers the three knowledge tools and respects release, bounds and unknown coverage', async () => {
-    const runtime = track(createRuntime());
+    const bridge = new FakeClientBridge(16, { context: { ...context, accountId: 'knowledge-fixture-account' } });
+    const runtime = track(createRuntime({ bridge }));
     runtime.knowledge.publish(knowledgeRelease('release-int-1', '1', 1.5));
     runtime.knowledge.publish(knowledgeRelease('release-int-2', '2', 2.0), false);
 
@@ -548,8 +549,14 @@ describe('P09 service orchestration exposure and control/server surfacing', () =
       const result = await runBridgeServiceCommand({
         relay: { listenHost: '127.0.0.1', listenPort: 0, targetHost: '127.0.0.1', targetPort, allowMinecraftUpstream: true, heartbeatMs: 60 },
         observer: { enabled: true }, shutdownGraceMs: 1_000, helloTimeoutMs: 5_000, maxRestarts: 1, backoffBaseMs: 10,
-      }, { entryUrl: new URL('../../dist/bridge/service/entry.js', import.meta.url) });
-      expect(result).toMatchObject({ mode: 'service', orchestration: 'bridge-service', network: 'disabled', boundary: 'client-body-unavailable', liveCompatibility: 'not-verified' });
+      }, {
+        entryUrl: new URL('../../dist/bridge/service/entry.js', import.meta.url),
+        source: 'loopback-fixture',
+        target: { host: '127.0.0.1', port: targetPort },
+        network: 'loopback-only',
+      });
+      expect(result).toMatchObject({ mode: 'service', orchestration: 'bridge-service', source: 'loopback-fixture', network: 'loopback-only',
+        target: { host: '127.0.0.1', port: targetPort }, boundary: 'client-body-unavailable', liveCompatibility: 'not-verified' });
       expect((result.status as { state?: string } | null)?.state).toMatch(/running|degraded/);
       expect(result.shutdown).toMatchObject({ stopped: true });
     } finally { await new Promise<void>(resolve => upstream.close(() => resolve())); }

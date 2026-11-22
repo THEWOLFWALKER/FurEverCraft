@@ -398,6 +398,7 @@ export async function runBridgeServiceEntry(
 
   try {
     await service.start();
+    if (service.state !== 'running' && service.state !== 'degraded') throw new Error(`bridge-service-not-ready:${service.state}`);
   } catch (error) {
     log('error', 'service-entry-start-failed', { error: errorText(error) });
     service.emit({ type: 'fatal', reason: 'service-entry-start-failed' }, true);
@@ -405,18 +406,16 @@ export async function runBridgeServiceEntry(
     // the parent's waitForHello must fail so the command exits non-zero instead of
     // reporting an optimistic result. Then release the relay child and exit non-zero.
     await stop('start-failed').catch(() => undefined);
-    process.exitCode = 1;
+    throw error;
   }
   // Advertise the session only after the service actually reached running/degraded.
   // Advertise only capabilities this entry implements. `observe` is not a service command
   // (the observer is passive and `observe` is rejected as unsupported), and `observer` is only
   // advertised when an observer monitor is actually configured.
-  if (process.exitCode !== 1) {
-    ipc.send({
-      type: 'hello', protocolVersion: 1, process: 'runtime', sessionEpoch, bootEpoch,
-      capabilities: ['control', 'relay', ...(observer === undefined ? [] : ['observer'])],
-    });
-  }
+  ipc.send({
+    type: 'hello', protocolVersion: 1, process: 'runtime', sessionEpoch, bootEpoch,
+    capabilities: ['control', 'relay', ...(observer === undefined ? [] : ['observer'])],
+  });
 
   return { sessionEpoch, service, stop };
 }

@@ -1,6 +1,7 @@
+import type { ObserverEvent } from '../observer/bounded.js';
 import { randomUUID } from 'node:crypto';
 import { ObserverWorkerHost, stoppedObserverState, type ObserverHostLimits } from '../observer/host.js';
-import { createRawTcpRelay, type RelayConfig } from './raw.js';
+import { createRawTcpRelay, type RawTcpRelay, type RelayConfig } from './raw.js';
 
 /**
  * Relay child entry. Started by the local supervisor via child_process fork. It owns only the
@@ -30,19 +31,83 @@ type RelayIpc = {
 
 const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
 
+export type RelayObserverPublisher = {
+  /** Forward one observer event, coalescing observations while the IPC channel is unavaliable. */
+  event(event: ObserverEvent): void;
+  /** Retry a pending coalesced gap; called from the bounded heartbeat, never per chunk. */
+  flushGap(): void;
+  pending(): { dropped: number } | undefined;
+};
+
+/**
+ * Bounded relay->service observation bridge.
+ *
+ * The channel contract is explicit: `ipc.send()` returning false means the parent channel
+ * queued the message; it was delivered exactly once and must not be retried. Observation
+ * events are only dropped (and coalesced into one explicit global gap per episode) when the
+ * channel rejects synchronously by throwing. Relay forwarding never consults this state.
+ */
+export function createRelayObserverPublisher(
+  ipc: Pick<RelayIpc, 'send'>,
+  sessionEpoch: string,
+  relaySessionEpoch?: string,
+): RelayObserverPublisher {
+  let pressure: { dropped: number } | undefined;
+  const withIdentity = (event: ObserverEvent): ObserverEvent => (
+    relaySessionEpoch === undefined
+      ? event
+      : ({ ...event, relaySessionEpoch } as ObserverEvent & { relaySessionEpoch: string })
+  );
+  const send = (event: string, payload: unknown): boolean => {
+    try {
+      // false is a queued delivery, not a rejection: the message is handed off once.
+      ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, ...(relaySessionEpoch === undefined ? {} : { relaySessionEpoch }), event, payload });
+      return true;
+    } catch { return false; }
+  };
+  const sendGap = (dropped: number): boolean => send('observer', withIdentity({
+    kind: 'observer_gap', source: 'client', sessionEpoch: `observer_ipc_${relaySessionEpoch ?? sessionEpoch}`,
+    gap: { scope: 'global', reason: 'relay-ipc-backpressure', dropped },
+  } satisfies ObserverEvent));
+  return {
+    event(event) {
+      if (pressure && event.kind === 'observation') { pressure.dropped += 1; return; }
+      if (send('observer', withIdentity(event))) return;
+      pressure = pressure ?? { dropped: 0 };
+      pressure.dropped += 1;
+      if (sendGap(pressure.dropped)) pressure = undefined;
+    },
+    flushGap() {
+      if (!pressure) return;
+      if (sendGap(pressure.dropped)) pressure = undefined;
+    },
+    pending() { return pressure ? { ...pressure } : undefined; },
+  };
+}
+
 export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Promise<{ stop: () => Promise<void> }> {
   const sessionEpoch = `relay_session_${randomUUID()}`;
+  const publisher = createRelayObserverPublisher(ipc, sessionEpoch);
   const { observer: observerConfig, ...relayConfig } = config;
   let observer: ObserverWorkerHost | undefined;
-  const observerState = () => observer?.state() ?? stoppedObserverState();
+  let activeRelay: RawTcpRelay | undefined;
+  const awaitingReconnect = new Set<string>();
+  let startingObserver: Promise<unknown> | undefined;
+  let observerGeneration = 0;
+  const observerState = () => ({ ...(observer?.state() ?? stoppedObserverState()), awaitingReconnect: awaitingReconnect.size });
   const sendDiagnostic = (reason: string) => {
     ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, event: 'diagnostic', payload: { kind: 'observer-failure', reason } });
   };
 
-  const startObserver = async (): Promise<unknown> => {
-    if (observer) return observer.state();
+  const installObserver = async (generation: number): Promise<unknown> => {
+    if (stopping) throw new Error('relay-stopping');
+    if (observer?.state().running) return observerState();
+    if (observer) {
+      await observer.stop();
+      observer = undefined;
+    }
     const host = new ObserverWorkerHost({
-      onEvent: event => { ipc.send({ type: 'event', protocolVersion: 1, sessionEpoch, event: 'observer', payload: event }); },
+      onEvent: event => publisher.event(event),
       onFailure: reason => { sendDiagnostic(reason); },
       limits: observerConfig?.limits,
     });
@@ -53,20 +118,29 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
       await host.stop().catch(() => undefined);
       throw error;
     }
-    if (stopping) {
+    if (stopping || generation !== observerGeneration) {
       await host.stop().catch(() => undefined);
-      throw new Error('relay-stopping');
+      throw new Error(stopping ? 'relay-stopping' : 'observer-start-superseded');
     }
+    // A new worker cannot infer framing from a TCP stream it joined midway through.
+    for (const session of activeRelay?.sessions() ?? []) awaitingReconnect.add(session.sessionEpoch);
     observer = host;
-    return observer.state();
+    return observerState();
+  };
+
+  const startObserver = (): Promise<unknown> => {
+    if (!startingObserver) {
+      startingObserver = installObserver(++observerGeneration).finally(() => { startingObserver = undefined; });
+    }
+    return startingObserver;
   };
 
   const stopObserver = async (): Promise<unknown> => {
+    observerGeneration++;
     const current = observer;
     observer = undefined;
-    if (current) {
-      try { await current.stop(); } catch { /* terminate is best effort */ }
-    }
+    if (current) await current.stop();
+    await startingObserver?.catch(() => undefined);
     return observerState();
   };
 
@@ -82,13 +156,19 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
     ...relayConfig,
     onChunk: (direction, chunk, relaySessionEpoch) => {
       // The worker owns bounded framing; a failure here degrades observation only.
-      try { observer?.attach(direction, chunk, relaySessionEpoch); } catch { /* never block forwarding */ }
+      try { if (!awaitingReconnect.has(relaySessionEpoch)) observer?.attach(direction, chunk, relaySessionEpoch); } catch { /* never block forwarding */ }
     },
     onSessionClose: relaySessionEpoch => {
+      awaitingReconnect.delete(relaySessionEpoch);
       try { observer?.closeSession(relaySessionEpoch); } catch { /* never block teardown */ }
     },
   });
-  await relay.start();
+  activeRelay = relay;
+  try { await relay.start(); }
+  catch (error) {
+    await stopObserver();
+    throw error;
+  }
   // Advertise only commands this entry actually implements. `observe` is not an IPC command
   // here (observation is passive); advertising it invites a caller to request an operation
   // that can only fail with command-unsupported. `observer` is advertised when observation is
@@ -98,6 +178,7 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
     capabilities: observerConfig?.enabled === true ? ['control', 'observer'] : ['control'],
   });
   const heartbeat = setInterval(() => {
+    publisher.flushGap();
     ipc.send({
       type: 'event', protocolVersion: 1, sessionEpoch, event: 'relay-state',
       payload: { sessions: relay.sessions().length, quota: relay.quota(), observer: observerState() },
@@ -108,8 +189,7 @@ export async function runRelayEntry(config: RelayEntryConfig, ipc: RelayIpc): Pr
     if (stopping) return;
     stopping = true;
     clearInterval(heartbeat);
-    try { await observer?.stop(); } catch { /* best effort */ }
-    observer = undefined;
+    await stopObserver();
     await relay.stop().catch(() => undefined);
   };
   ipc.on('message', (value?: unknown) => {

@@ -32,6 +32,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run typecheck
+      - run: npm run build
       - run: npm run test:offline
       # FEC-60: native/config bytes are hashed during verification, so a CRLF checkout must
       # fail loudly instead of producing a different manifest/hash on Windows.

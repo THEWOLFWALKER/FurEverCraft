@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { IpcMessage } from './ipc/protocol.js';
+import type { IpcMessage, IpcRequest } from './ipc/protocol.js';
 
 /**
  * Local process supervisor. It owns child process lifecycle separately from the Runtime so a
@@ -7,7 +7,7 @@ import type { IpcMessage } from './ipc/protocol.js';
  * offline tests never launch a real child process.
  */
 export type ChildProcessLike = {
-  send(message: unknown): boolean;
+  send(message: unknown, callback?: (error: Error | null) => void): boolean;
   on(event: 'message' | 'exit' | 'error', listener: (value?: unknown) => void): unknown;
   kill(signal?: string): boolean;
   readonly pid?: number;
@@ -121,9 +121,19 @@ export class ProcessSupervisor {
       this.notifyExit(child);
     });
     const hello: IpcMessage = { type: 'hello', protocolVersion: 1, process: 'runtime', sessionEpoch: this.ownerEpoch, bootEpoch: randomUUID(), capabilities: ['control', 'observe'] };
-    if (!child.send(hello)) { this.stateValue = 'failed'; throw new Error('supervisor-hello-backpressure'); }
-    // Do not claim running until the child confirms its session with a hello.
-    this.stateValue = 'starting';
+    // Node can return false after enqueueing a message. A send error, child exit or
+    // hello deadline is evidence of failure; the queue hint is not.
+    try {
+      child.send(hello, error => {
+        if (!error || this.child !== child || this.stateValue !== 'starting') return;
+        this.stateValue = 'failed';
+        child.kill();
+      });
+    } catch {
+      this.stateValue = 'failed';
+      child.kill();
+      throw new Error('supervisor-hello-send-failed');
+    }
     void this.promoteWhenReady();
   }
 
@@ -144,7 +154,7 @@ export class ProcessSupervisor {
   }
 
   /** Send a control request to the child and await its correlated response. */
-  async request<T = unknown>(command: 'status' | 'shutdown' | 'capabilities' | 'observe' | 'start-observer' | 'stop-observer', payload: unknown = {}): Promise<T> {
+  async request<T = unknown>(command: IpcRequest['command'], payload: unknown = {}): Promise<T> {
     const child = this.child;
     if (!child) return Promise.reject(new Error('supervisor-no-child'));
     // Owner loss revokes control: a paused/failed supervisor must not keep driving the child.
@@ -152,12 +162,22 @@ export class ProcessSupervisor {
     // A request before the child hello would carry the owner epoch and be rejected as stale.
     const epoch = await this.waitForHello().catch(() => { throw new Error('supervisor-hello-unavailable'); });
     if (this.child !== child) return Promise.reject(new Error('supervisor-child-replaced'));
+    if (this.pending.size >= 256) throw new Error('ipc-request-capacity');
     const requestId = `sup_${randomUUID()}`;
     const message = { type: 'request', protocolVersion: 1, requestId, sessionEpoch: epoch, command, payload, timeoutMs: this.ipcTimeoutMs } satisfies IpcMessage;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(requestId); reject(new Error('ipc-timeout')); }, this.ipcTimeoutMs);
       this.pending.set(requestId, { timer, resolve: value => resolve(value as T), reject });
-      if (!child.send(message)) { clearTimeout(timer); this.pending.delete(requestId); reject(new Error('ipc-backpressure')); }
+      const onSendFailure = () => {
+        if (!this.pending.delete(requestId)) return;
+        clearTimeout(timer);
+        reject(new Error('ipc-send-failed'));
+      };
+      try {
+        child.send(message, error => { if (error) onSendFailure(); });
+      } catch {
+        onSendFailure();
+      }
     });
   }
 
@@ -243,7 +263,7 @@ export class ProcessSupervisor {
       child.on('exit', () => finish(true));
       child.on('error', () => finish(true));
     });
-    try { child.send({ type: 'request', protocolVersion: 1, requestId: `stop-${reason}`, sessionEpoch: epoch, command: 'shutdown', payload: {}, timeoutMs: 1_000 } satisfies IpcMessage); } catch { /* fall through to kill */ }
+    try { child.send({ type: 'request', protocolVersion: 1, requestId: `stop-${reason}`, sessionEpoch: epoch, command: 'shutdown', payload: {}, timeoutMs: 1_000 } satisfies IpcMessage, () => undefined); } catch { /* fall through to kill */ }
     if (!await exited) { try { child.kill(); } catch { /* best effort */ } }
     if (this.child === child) this.child = undefined;
   }

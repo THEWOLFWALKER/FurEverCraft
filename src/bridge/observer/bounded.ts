@@ -68,7 +68,7 @@ export type ObserverEvent =
       kind: 'observer_gap';
       source: 'client';
       sessionEpoch: string;
-      gap: { scope: 'global' | 'domain'; reason: string; direction?: ObserverDirection; fromFrame?: string; toFrame?: string };
+      gap: { scope: 'global' | 'domain'; reason: string; direction?: ObserverDirection; fromFrame?: string; toFrame?: string; dropped?: number };
     };
 export type ObserverListener = (event: ObserverEvent) => unknown;
 type PendingFrame = DecodedFrame;
@@ -376,6 +376,6 @@ export class BoundedObserver {
   }
 }
 
-export function createBoundedObserver(limits: Partial<ObserverLimits> = {}): BoundedObserver {
+export function createBoundedObserver(limits: ConstructorParameters<typeof BoundedObserver>[0] = {}): BoundedObserver {
   return new BoundedObserver(limits);
 }

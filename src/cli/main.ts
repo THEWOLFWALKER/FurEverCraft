@@ -14,12 +14,12 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Server } from 'node:http';
-import { loadProfileConfig } from '../config/profile.js';
+import { loadProfileConfig, type ProfileConfig } from '../config/profile.js';
 import { getGameVersionProfile, versionProfileSummary } from '../bridge/version-profile.js';
 import { createControlServer, generatePairingCode } from '../server/index.js';
 import { replayTrace, exportTraceFromStore, readTraceFile, TRACE_REPLAY_LIMITS, type ReplayLimits } from '../diagnostics/trace.js';
 import { collectDoctorReport, unavailableDoctorReport, type DoctorReport } from '../diagnostics/doctor.js';
-import { ProcessSupervisor } from '../bridge/supervisor.js';
+import { ProcessSupervisor, type ChildProcessLike } from '../bridge/supervisor.js';
 import { spawnBridgeServiceProcess } from '../bridge/service/spawn.js';
 import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
 
@@ -552,28 +552,108 @@ export async function runServe(options: { db?: string; host?: string; port?: str
   }
 }
 
+export type BridgeArmSupervisor = { request<T = unknown>(command: 'arm' | 'status', payload?: unknown): Promise<T> };
+
+export type BridgeArmReport = {
+  requested: boolean;
+  admissionOpen: boolean;
+  result?: unknown;
+  error?: string;
+};
+
+/**
+ * Send `arm` only when explicitly requested, then re-read the service status so the caller
+ * reports the actual admission state instead of assuming the request succeeded.
+ */
+export async function armBridgeService(supervisor: BridgeArmSupervisor, requested: boolean): Promise<BridgeArmReport> {
+  if (!requested) return { requested: false, admissionOpen: false };
+  let result: unknown;
+  let error: string | undefined;
+  try {
+    // The literal `arm` request is only sent when the operator passed --arm.
+    result = await supervisor.request('arm', { reason: 'cli-arm' });
+  } catch (caught) {
+    error = caught instanceof Error ? caught.message : String(caught);
+  }
+  const status = await supervisor.request<{ admissionOpen?: unknown }>('status').catch(() => undefined);
+  return {
+    requested: true,
+    admissionOpen: status?.admissionOpen === true,
+    ...(error === undefined ? { result } : { error }),
+  };
+}
+
+export type BridgeServiceCommandOptions = {
+  entryUrl?: URL;
+  /** Explicit operator arming after start. Never enabled implicitly. */
+  arm?: boolean;
+  /** Truthful reporting of which target the relay child was configured with. */
+  source?: 'loopback-fixture' | 'configured-target';
+  target?: { host: string; port: number };
+  network?: string;
+  /**
+   * Fork replacement for tests. It receives the effective child config so a regression can
+   * prove exactly what crosses the process boundary. Production always forks the real entry.
+   */
+  spawn?: (config: BridgeServiceChildConfig) => ChildProcessLike;
+};
+
+/**
+ * The child config also carries the caller's target provenance. The service entry only reads
+ * the documented `BridgeServiceEntryConfig` fields, but keeping the provenance here lets the
+ * CLI report the same truthful profile/network/source it actually started with instead of
+ * inventing defaults.
+ */
+export type BridgeServiceChildConfig = BridgeServiceEntryConfig & {
+  source?: 'loopback-fixture' | 'configured-target';
+};
+
 /**
  * Run the P09 bridge-service orchestration from the CLI (not just a bare raw relay).
- * This is a real service child + relay child over loopback; external network gates stay off
- * and no real client body is invented.
+ * This is a real service child + relay child; the caller supplies the relay target so service
+ * mode can use the configured upstream while fixture mode keeps its loopback echo. No real
+ * client body is invented.
  */
-export async function runBridgeServiceCommand(config: BridgeServiceEntryConfig, options: { entryUrl?: URL } = {}): Promise<Record<string, unknown>> {
-  const supervisor = new ProcessSupervisor({ spawn: () => spawnBridgeServiceProcess(config, options.entryUrl ? { entryUrl: options.entryUrl } : {}), ipcTimeoutMs: 10_000 });
+export async function runBridgeServiceCommand(config: BridgeServiceEntryConfig, options: BridgeServiceCommandOptions = {}): Promise<Record<string, unknown>> {
+  // Carry the caller's real labels into the child. Never substitute 'client-offline' or a
+  // 'disabled' network here: an omitted profile stays omitted and the child reports
+  // `unspecified`; an omitted network is derived from the relay gate it was actually given.
+  const serviceConfig: BridgeServiceChildConfig = {
+    ...config,
+    ...(options.network === undefined ? {} : { network: options.network }),
+    ...(options.source === undefined ? {} : { source: options.source }),
+  };
+  const supervisor = new ProcessSupervisor({
+    spawn: () => (options.spawn ?? (() => spawnBridgeServiceProcess(serviceConfig, options.entryUrl ? { entryUrl: options.entryUrl } : {})))(serviceConfig),
+    ipcTimeoutMs: 10_000,
+  });
   try {
     await supervisor.start();
     const sessionEpoch = await supervisor.waitForHello(10_000);
     let status: Record<string, unknown> | undefined;
-    for (let attempt = 0; attempt < 100; attempt++) {
+    const readyUntil = performance.now() + 2_000;
+    do {
       status = await supervisor.request<Record<string, unknown>>('status').catch(() => undefined);
-      if (status?.state === 'running' || status?.state === 'degraded') break;
+      if (status?.state === 'running' || status?.state === 'degraded' || status?.state === 'failed' || status?.state === 'stopped') break;
       await new Promise(resolve => setTimeout(resolve, 20));
-    }
+    } while (performance.now() < readyUntil);
+    const arming = await armBridgeService(supervisor, options.arm === true);
+    // Re-read status after arming so the result reflects what actually happened.
+    if (options.arm) status = await supervisor.request<Record<string, unknown>>('status').catch(() => status);
     const shutdown = await supervisor.request<{ stopped: boolean }>('shutdown').catch(error => ({ stopped: false, error: error instanceof Error ? error.message : String(error) }));
+    // A service that never confirmed running/degraded must not be reported as a normal result:
+    // the CLI would otherwise exit 0 while the child never became usable. The supervisor wait
+    // above stays bounded; this is the explicit failure gate after that wait.
+    if (status?.state !== 'running' && status?.state !== 'degraded') {
+      throw new Error(`bridge-service-not-ready:${typeof status?.state === 'string' ? status.state : 'unknown'}`);
+    }
     return {
       mode: 'service',
       orchestration: 'bridge-service',
-      source: 'loopback-fixture',
-      network: 'disabled',
+      source: options.source ?? 'unspecified',
+      network: options.network ?? config.network ?? (config.relay.allowMinecraftUpstream ? 'upstream-explicit' : 'disabled'),
+      ...(options.target ? { target: { ...options.target, source: options.source ?? 'loopback-fixture' } } : {}),
+      arm: { ...arming, ...(status?.admissionOpen === undefined ? {} : { admissionOpen: status.admissionOpen === true }) },
       // There is no real Minecraft client process/world in this environment. Report the boundary
       // instead of substituting a simulated body for a live one.
       boundary: 'client-body-unavailable',
@@ -584,6 +664,135 @@ export async function runBridgeServiceCommand(config: BridgeServiceEntryConfig, 
     };
   } finally {
     await supervisor.stop().catch(() => undefined);
+  }
+}
+
+export type BridgeMode = 'fixture' | 'inspect' | 'service' | 'live';
+export type BridgeCommandOptions = { config?: string; mode?: string; arm?: boolean; output?: (value: unknown) => void };
+export type BridgeFixtureUpstream = { port: number; close(): Promise<void> };
+export type BridgeCommandDependencies = {
+  runService?: typeof runBridgeServiceCommand;
+  fixtureUpstream?: () => Promise<BridgeFixtureUpstream>;
+};
+
+/** Service mode connects to the operator-configured target; a missing target is an error. */
+export function bridgeServiceTarget(config: ProfileConfig): { host: string; port: number } {
+  if (config.targetHost === undefined || config.targetPort === undefined) throw new Error('config-key-missing:targetHost-or-targetPort');
+  return { host: config.targetHost, port: config.targetPort };
+}
+
+async function startEchoUpstream(): Promise<BridgeFixtureUpstream> {
+  const upstream = net.createServer(socket => { socket.on('data', chunk => socket.write(chunk)); });
+  await new Promise<void>((resolve, reject) => { upstream.once('error', reject); upstream.listen(0, '127.0.0.1', resolve); });
+  return {
+    port: (upstream.address() as import('node:net').AddressInfo).port,
+    close: () => new Promise<void>(resolve => upstream.close(() => resolve())),
+  };
+}
+
+/**
+ * Bridge modes with one strict loader. Fixture mode always uses a loopback echo target that is
+ * reported as fixture, never the configured real target; service mode is the only mode that
+ * uses targetHost/targetPort. The upstream gate must be explicitly true in both modes.
+ */
+export async function runBridgeCommand(options: BridgeCommandOptions = {}, deps: BridgeCommandDependencies = {}): Promise<void> {
+  // The default command is the offline fixture. `client-offline.example.json` has the
+  // upstream gate closed by design, so it can never run the default mode; the dedicated
+  // fixture config is the only shipped file whose true gate authorizes the loopback echo.
+  const file = resolve(options.config ?? 'configs/bridge-fixture.example.json');
+  const config = loadProfileConfig(file, 'bridge');
+  const mode = (options.mode ?? 'fixture') as BridgeMode;
+  const write = options.output ?? ((value: unknown) => console.log(JSON.stringify(redact(value))));
+  if (!['fixture', 'inspect', 'service', 'live'].includes(mode)) throw new Error('invalid-bridge-mode');
+  if (options.arm && mode !== 'service') throw new Error('arm-requires-service-mode');
+  const profile = getGameVersionProfile();
+  const configuredTarget = config.targetHost !== undefined && config.targetPort !== undefined
+    ? { host: config.targetHost, port: config.targetPort }
+    : undefined;
+  const configReport = {
+    path: file,
+    profile: config.profile ?? null,
+    allowMinecraftUpstream: config.allowMinecraftUpstream ?? false,
+    ...(configuredTarget ? { target: configuredTarget } : {}),
+    ...(config.listenHost === undefined ? {} : { listenHost: config.listenHost }),
+    ...(config.listenPort === undefined ? {} : { listenPort: config.listenPort }),
+    ...(config.rewriteHandshake === undefined ? {} : { rewriteHandshake: config.rewriteHandshake }),
+    ...(config.handshakeLimitBytes === undefined ? {} : { handshakeLimitBytes: config.handshakeLimitBytes }),
+    ...(config.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: config.handshakeTimeoutMs }),
+  };
+
+  if (mode === 'live') {
+    if (config.allowMinecraftUpstream !== true) throw new Error('live-mode-requires-explicit-upstream-gate');
+    throw new Error('live-mode-requires-real-client-environment');
+  }
+  if (mode === 'inspect') {
+    write({
+      mode, source: 'fixture', network: 'disabled',
+      profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile },
+      target: configuredTarget ? { ...configuredTarget, source: 'configured-target', connected: false } : null,
+      config: configReport,
+    });
+    return;
+  }
+  if (mode === 'service') {
+    if (config.allowMinecraftUpstream !== true) throw new Error('service-mode-requires-explicit-upstream-gate');
+    const target = bridgeServiceTarget(config);
+    // This config is also handed to the service child, so it carries the real loaded profile
+    // instead of leaving the child to guess or report `unspecified` for a known profile.
+    const serviceConfig: BridgeServiceChildConfig = {
+      relay: {
+        listenHost: config.listenHost ?? '127.0.0.1',
+        listenPort: config.listenPort ?? 0,
+        targetHost: target.host,
+        targetPort: target.port,
+        allowMinecraftUpstream: true,
+        heartbeatMs: 60,
+        ...(config.rewriteHandshake === undefined ? {} : { rewriteHandshake: config.rewriteHandshake }),
+        ...(config.handshakeLimitBytes === undefined ? {} : { handshakeLimitBytes: config.handshakeLimitBytes }),
+        ...(config.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: config.handshakeTimeoutMs }),
+      },
+      observer: { enabled: true },
+      ...(config.profile === undefined ? {} : { profile: config.profile }),
+      network: 'upstream-explicit',
+      source: 'configured-target',
+      shutdownGraceMs: 1_000, helloTimeoutMs: 5_000, maxRestarts: 1, backoffBaseMs: 10, maxIpcMessages: 256,
+    };
+    const result = await (deps.runService ?? runBridgeServiceCommand)(serviceConfig, { arm: options.arm === true, source: 'configured-target', target, network: 'upstream-explicit' });
+    write({ ...result, profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile }, config: configReport });
+    return;
+  }
+
+  // Fixture: the configured target is deliberately not used. The loopback echo is reported
+  // as the fixture target so it can never be mistaken for a live server connection.
+  if (config.allowMinecraftUpstream !== true) throw new Error('fixture-mode-requires-explicit-upstream-gate');
+  const upstream = await (deps.fixtureUpstream ?? startEchoUpstream)();
+  const relay = createRawTcpRelay({ listenHost: '127.0.0.1', listenPort: 0, targetHost: '127.0.0.1', targetPort: upstream.port, allowMinecraftUpstream: true });
+  try {
+    await relay.start();
+    const client = net.createConnection(relay.address.port, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => { client.once('connect', resolve); client.once('error', reject); });
+    const payload = Buffer.from('furevercraft-relay-fixture');
+    const response = new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      client.on('data', chunk => { chunks.push(Buffer.from(chunk)); if (Buffer.concat(chunks).length >= payload.length) resolve(Buffer.concat(chunks)); });
+      client.once('error', reject);
+    });
+    client.write(payload);
+    const echoed = await response;
+    client.end();
+    if (!echoed.equals(payload)) throw new Error('relay-fixture-byte-mismatch');
+    write({
+      mode, source: 'fixture', network: 'loopback-only',
+      target: { host: '127.0.0.1', port: upstream.port, source: 'loopback-fixture' },
+      ...(configuredTarget ? { configuredTarget: { ...configuredTarget, used: false } } : {}),
+      profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile },
+      scenario: { transport: 'raw-tcp', echoBytes: echoed.length, byteEquality: true, termination: 'none' },
+      sessions: relay.sessions().length,
+      config: configReport,
+    });
+  } finally {
+    await relay.stop();
+    await upstream.close();
   }
 }
 
@@ -711,26 +920,11 @@ export function main(argv = process.argv) {
     const db = options.db ?? command.parent?.opts().db;
     console.log(JSON.stringify(redact(runDoctorCommand({ profile, ...(db ? { db } : {}) }))));
   });
-  program.command('bridge').option('--config <path>', 'profile config').option('--mode <mode>', 'fixture|inspect|service|live', 'fixture').action(async (options) => { const mode = options.mode as string;
-    const file = resolve(options.config ?? (mode === 'fixture' ? 'configs/bridge-fixture.example.json' : 'configs/client-offline.example.json'));
-    const config = mode === 'fixture' ? loadProfileConfig(file, 'bridge') : JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; if (!['fixture', 'inspect', 'service', 'live'].includes(mode)) throw new Error('invalid-bridge-mode'); if (mode === 'live') { if (config.allowMinecraftUpstream !== true) throw new Error('live-mode-requires-explicit-upstream-gate'); throw new Error('live-mode-requires-real-client-environment'); } const profile=getGameVersionProfile(); if (mode === 'inspect') { console.log(JSON.stringify(redact({ mode, source: 'fixture', network: 'disabled', profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile }, config }))); return; }
-    if (mode === 'fixture' && config.allowMinecraftUpstream !== true) throw new Error('fixture-mode-requires-explicit-upstream-gate');
-    if (mode === 'service' && config.allowMinecraftUpstream !== true) throw new Error('service-mode-requires-explicit-upstream-gate');
-    const upstream=net.createServer(socket=>{socket.on('data',chunk=>socket.write(chunk));}); await new Promise<void>((resolve,reject)=>{upstream.once('error',reject);upstream.listen(0,'127.0.0.1',resolve);}); const targetPort=(upstream.address() as import('node:net').AddressInfo).port;
-    if (mode === 'service') {
-      try {
-        // The service child owns the relay child + observer; the Runtime/CLI only sees IPC.
-        const result = await runBridgeServiceCommand({
-          relay: { listenHost: '127.0.0.1', listenPort: 0, targetHost: '127.0.0.1', targetPort, allowMinecraftUpstream: true, heartbeatMs: 60 },
-          observer: { enabled: true }, shutdownGraceMs: 1_000, helloTimeoutMs: 5_000, maxRestarts: 1, backoffBaseMs: 10, maxIpcMessages: 256,
-        });
-        console.log(JSON.stringify(redact({ ...result, profile: versionProfileSummary(profile), protocol: { legacyCodecFixture: minecraftDataSummary(), target: profile } })));
-      } finally { await new Promise<void>(resolve=>upstream.close(()=>resolve())); }
-      return;
-    }
-    const relay=createRawTcpRelay({listenHost:'127.0.0.1',listenPort:0,targetHost:'127.0.0.1',targetPort,allowMinecraftUpstream:true});
-    try { await relay.start(); const client=net.createConnection(relay.address.port,'127.0.0.1'); await new Promise<void>((resolve,reject)=>{client.once('connect',resolve);client.once('error',reject);}); const payload=Buffer.from('furevercraft-relay-fixture'); const response=new Promise<Buffer>((resolve,reject)=>{const chunks:Buffer[]=[];client.on('data',chunk=>{chunks.push(Buffer.from(chunk));if(Buffer.concat(chunks).length>=payload.length)resolve(Buffer.concat(chunks));});client.once('error',reject);}); client.write(payload); const echoed=await response; client.end(); if(!echoed.equals(payload)) throw new Error('relay-fixture-byte-mismatch'); console.log(JSON.stringify(redact({mode,source:'fixture',network:'loopback-only',profile:versionProfileSummary(profile),protocol:{legacyCodecFixture:minecraftDataSummary(),target:profile},config:{path:file,profile:config.profile,allowMinecraftUpstream:config.allowMinecraftUpstream},scenario:{transport:'raw-tcp',echoBytes:echoed.length,byteEquality:true,termination:'none'},sessions:relay.sessions().length}))); } finally { await relay.stop(); await new Promise<void>(resolve=>upstream.close(()=>resolve())); }
-  });
+  program.command('bridge')
+    .option('--config <path>', 'profile config')
+    .option('--mode <mode>', 'fixture|inspect|service|live', 'fixture')
+    .option('--arm', 'request control admission after starting the bridge service')
+    .action(options => runBridgeCommand(options));
   program.command('goal:revise').requiredOption('--id <goalId>').requiredOption('--revision <revision>').requiredOption('--change <change>').option('--db <path>').action((options, command) => {
     const db = options.db ?? command.optsWithGlobals().db ?? process.env.MINECRAFT_AGENT_DB;
     console.log(JSON.stringify(redact(runGoalReviseCommand({ db, id: options.id, revision: Number(options.revision), change: options.change }))));

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ObserverWorkerHost, type WorkerLike } from '../../src/bridge/observer/host.js';
 import type { ObserverEvent } from '../../src/bridge/observer/bounded.js';
 
@@ -75,4 +75,40 @@ describe('observer worker host', () => {
     expect(host.state().directions['client-to-server'].availability).toBe('unknown');
     await host.stop();
   });
+});
+
+it('keeps aggregate worker credit charged after a TCP session closes until its chunk is acknowledged', async () => {
+  const worker = new FakeWorker();
+  const events: ObserverEvent[] = [];
+  const host = new ObserverWorkerHost({
+    createWorker: () => worker,
+    onEvent: event => events.push(event),
+    limits: { maxInFlightBytes: 2, maxInFlightMessages: 1 },
+  });
+  host.start();
+  try {
+    expect(host.attach('client-to-server', new Uint8Array([1, 2]), 'tcp-a')).toBe(true);
+    const first = worker.posted[0] as { chunkId: string };
+    host.closeSession('tcp-a');
+    expect(host.attach('client-to-server', new Uint8Array([3]), 'tcp-b')).toBe(false);
+    expect(events).toMatchObject([{ kind: 'observer_gap', sessionEpoch: 'tcp-b' }]);
+    worker.emit('message', { type: 'ack', chunkId: first.chunkId });
+    expect(host.attach('client-to-server', new Uint8Array([4]), 'tcp-c')).toBe(true);
+  } finally { await host.stop(); }
+});
+
+it('retires an observer whose worker stops acknowledging chunks', async () => {
+  vi.useFakeTimers();
+  const worker = new FakeWorker();
+  const failures: string[] = [];
+  const host = new ObserverWorkerHost({ createWorker: () => worker, onEvent: () => undefined,
+    onFailure: reason => failures.push(reason), limits: { ackTimeoutMs: 50 } });
+  host.start();
+  try {
+    expect(host.attach('client-to-server', new Uint8Array([1]), 'tcp-a')).toBe(true);
+    await vi.advanceTimersByTimeAsync(51);
+    expect(failures).toEqual(['observer-ack-timeout']);
+    expect(worker.terminated).toBe(true);
+    expect(host.state()).toMatchObject({ running: false, availability: 'unknown' });
+  } finally { await host.stop(); vi.useRealTimers(); }
 });
