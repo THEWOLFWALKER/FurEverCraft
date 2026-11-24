@@ -184,7 +184,12 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
       ...(observation ? { observation: { revision: observation.revision, freshness: observation.freshness, gap: observation.gap } } : {}),
     };
   }
-  // No adapter: the assembled body is the explicit legacy planar bridge. Planar
+  if (runtime.runtimeProfile === 'client-offline') return {
+    state: 'unavailable', reason: 'verified-client-body-unavailable', mode: 'unknown', threeDimensional: false,
+    legacy2d: false, source: 'unknown', dimension: runtime.bridge.context.dimension,
+    inputs: { state: 'disabled', reason: 'input-gate-disabled' }, jump: 'unknown', capabilities: {},
+  };
+  // Without an adapter, the simulated body is the explicit legacy planar bridge. Planar
   // x/y is never promoted to a 3D pose.
   const bridge = runtime.bridge as unknown as {
     lookAt?: unknown; walk?: unknown; dig?: unknown;
@@ -384,7 +389,7 @@ export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOpt
   };
   check('provider', provider); check('network', network); check('body', body);
   // A legacy body is usable but cannot serve 3D actions; keep that boundary visible.
-  if (!body.threeDimensional) warnings.push(`body:${body.reason ?? 'legacy-2d-body'}`);
+  if (body.state === 'available' && !body.threeDimensional) warnings.push(`body:${body.reason ?? 'legacy-2d-body'}`);
   check('body-inputs', body.inputs); check('ownership', ownership); check('recovery', recovery);
   check('knowledge', knowledge); check('bridge-service', bridgeService); check('store', store);
   check('os-input', external.osInput); check('screen-capture', external.screenCapture);
@@ -403,7 +408,8 @@ export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOpt
     profile: {
       id: context.serverProfileId,
       simulated: context.serverProfileId === 'simulated',
-      source: String((runtime.bridge as { capabilities?: { source?: string } }).capabilities?.source ?? 'simulated'),
+      source: runtime.runtimeProfile === 'client-offline' ? body.source
+        : String((runtime.bridge as { capabilities?: { source?: string } }).capabilities?.source ?? 'simulated'),
       dimension: context.dimension,
       ...(context.worldGenerationId ? { worldGenerationId: context.worldGenerationId } : {}),
       connectionEpoch: context.connectionEpoch,

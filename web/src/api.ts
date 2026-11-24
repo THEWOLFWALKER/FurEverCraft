@@ -22,6 +22,7 @@ export type Status = {
   ui?: string;
   observation?: Observation;
   session?: SessionInfo;
+  gameInput?: { allowed: boolean; generation: number; reasons: string[] };
 };
 export type Goal = { goal_id: string; revision: number; status: string; text?: string; spec?: { text?: string }; updated_at?: string };
 export type Execution = { execution_id: string; skill_id: string; status: string; outcome?: string; reason?: string; goal_id?: string; proposal_id?: string };

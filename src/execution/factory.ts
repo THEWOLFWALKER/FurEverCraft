@@ -85,6 +85,8 @@ export type RuntimeFactoryOptions = {
   bridgeService?: { service: BridgeService; autostart?: boolean };
   /** Connection and observation lifecycle for the same body supplied above. */
   clientLifecycle?: ClientLifecycleAdapter;
+  /** Trusted composition can keep all runtime observation consumers closed while awaiting evidence. */
+  observationReady?: () => boolean;
   /** Reconnect managed observations after a lost session. Input authority is independent. */
   autoReconnect?: boolean;
   /** Whether body input may be dispatched. Defaults to on for the simulated profile only. */
@@ -324,7 +326,8 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     // reporting it. Without an attached service the runtime's own inputs setting is authoritative.
     let closing = false;
     let recovering = false;
-    const observationAvailable = () => !closing && (!sessionSupervisor.managed || sessionSupervisor.state === 'ready');
+    const observationAvailable = () => !closing && (options.observationReady?.() ?? true)
+      && (!sessionSupervisor.managed || sessionSupervisor.state === 'ready');
     const controlOpen = (): boolean => !recovering && observationAvailable() && (!sessionSupervisor.managed || session.state === 'running')
       && (!bridgeService || bridgeService.status().admissionOpen)
       && (simulatedProfile || gameBundle.assess(['protocol.decode', 'control.motion']).available);
@@ -399,11 +402,12 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       reconnectTimer = undefined;
     }
     function scheduleReconnect() {
-      if (!options.autoReconnect || !started || closing || control.stoppingValue || reconnectTimer || recovery
+      if (!options.autoReconnect || !started || closing || control.pausedValue || control.stoppingValue || reconnectTimer || recovery
         || sessionSupervisor.state !== 'disconnected' || reconnectAttempts >= (options.maxRecoveryAttempts ?? 3)) return;
       const wait = Math.min(2_000, 100 * 2 ** reconnectAttempts);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
+        if (closing || control.pausedValue || control.stoppingValue) return;
         reconnectAttempts++;
         void recoverRuntime().catch(() => { scheduleReconnect(); });
       }, wait);
@@ -461,7 +465,13 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         return startPromise ??= (async () => {
           if (startBridgeService) await startBridgeService();
           if (closing) throw new Error('runtime-closed');
-          await sessionSupervisor.start();
+          try { await sessionSupervisor.start(); }
+          catch (error) {
+            if (!options.autoReconnect || sessionSupervisor.state !== 'disconnected' || closing) throw error;
+            started = true;
+            scheduleReconnect();
+            return;
+          }
           if (closing) throw new Error('runtime-closed');
           session.start();
           started = true;

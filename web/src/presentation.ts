@@ -16,6 +16,7 @@ export function sessionPresentation(input: {
   if (input.closed) return { headline: 'Closed', tone: 'idle' };
   if (input.stopping) return { headline: 'Stopping', tone: 'warn' };
   if (input.paused) return { headline: 'Paused', tone: 'warn' };
+  if (input.state === 'read-only') return { headline: 'Client diagnostics · read only', tone: 'idle' };
   if (input.clientState === 'disconnected') return { headline: 'Client disconnected', tone: 'warn' };
   if (input.clientState === 'suspended') return { headline: 'Client recovery suspended', tone: 'warn' };
   if (input.clientState && input.clientState !== 'ready') return { headline: 'Waiting for client observation', tone: 'warn' };

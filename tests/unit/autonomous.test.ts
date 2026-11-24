@@ -64,4 +64,76 @@ describe('A01-A05 autonomous modules', () => {
     expect(auth.observe('password', secretRef)).toMatchObject({ status: 'blocked', reason: 'attempt-budget-exhausted' });
     expect(auth.nextCommand()).toBeUndefined();
   });
+
+  it('expires login requests while waiting on a slow session', () => {
+    let now = 50;
+    const auth = new AuthCoordinator([{ id: 'login', promptPattern: /^login$/, response: 'secretRef', allowed: true }],
+      { now: () => now, maxPromptAgeMs: 20 });
+    const secret = { ref: 'fixture-secret-ref', configured: true };
+    expect(auth.observe('login', secret).status).toBe('ready');
+    now += 21;
+    expect(auth.nextCommand()).toBeUndefined();
+    expect(auth.observe('login', secret).status).toBe('ready');
+    expect(auth.nextCommand()?.templateId).toBe('login');
+  });
+
+  it('does not overlap reconnect or accept an observation from a timed-out session', async () => {
+    const context = (epoch: string) => ({ serverProfileId: 'fixture', connectionEpoch: epoch, bodyEpoch: epoch, dimension: 'overworld' });
+    let release!: (value: { context: ReturnType<typeof context> }) => void;
+    const first = new Promise<{ context: ReturnType<typeof context> }>(resolve => { release = resolve; });
+    const adapter = {
+      connect: vi.fn(async () => undefined),
+      observe: vi.fn(async () => ({ context: context('fresh') })).mockReturnValueOnce(first),
+      disconnect: vi.fn(async () => undefined),
+    };
+    const accepted = vi.fn(() => true);
+    const supervisor = new SessionSupervisor(new EventHub(), adapter, 3, accepted, { openMs: 20, shutdownMs: 20 });
+    await expect(supervisor.start()).rejects.toThrow('session-observation-deadline');
+    expect(supervisor.state).toBe('disconnected');
+    await expect(supervisor.recover()).rejects.toThrow('session-connect-deadline');
+    expect(adapter.connect).toHaveBeenCalledOnce();
+    expect(adapter.disconnect).not.toHaveBeenCalled();
+    expect(accepted).not.toHaveBeenCalled();
+    release({ context: context('old') });
+    await expect(supervisor.recover()).resolves.toBe(true);
+    expect(accepted.mock.calls).toHaveLength(1);
+    expect(accepted).toHaveBeenCalledWith(context('fresh'), expect.any(AbortSignal));
+    await supervisor.stop();
+  });
+
+  it('reports shutdown uncertainty when a noncooperative connect has not exited', async () => {
+    let started!: () => void;
+    const startedPromise = new Promise<void>(resolve => { started = resolve; });
+    const adapter = {
+      connect: () => { started(); return new Promise<void>(() => undefined); },
+      observe: vi.fn(), disconnect: vi.fn(async () => undefined),
+    };
+    const supervisor = new SessionSupervisor(new EventHub(), adapter, 3, undefined, { openMs: 100, shutdownMs: 20 });
+    const run = supervisor.start().catch(error => error);
+    await startedPromise;
+    await expect(supervisor.stop()).rejects.toThrow('session-shutdown-deadline');
+    expect(await run).toMatchObject({ name: 'AbortError' });
+    expect(adapter.disconnect).not.toHaveBeenCalled();
+    expect(adapter.observe).not.toHaveBeenCalled();
+  });
+
+  it('keeps the runtime available for diagnosis and retries a failed first connection', async () => {
+    const bridge = new FakeClientBridge();
+    const connect = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('fixture-upstream-unavailable'));
+    const runtime = createRuntime({ bridge, autoReconnect: true, clientLifecycle: {
+      connect, async disconnect() {}, async observe() { return { context: bridge.context }; },
+    } });
+    let unsubscribe: (() => void) | undefined;
+    try {
+      const recovered = new Promise<void>(resolve => {
+        unsubscribe = runtime.session.events.subscribe(event => { if (event.kind === 'runtime.recovered') resolve(); });
+      });
+      await runtime.start();
+      expect(runtime.sessionSupervisor.state).toBe('disconnected');
+      expect(runtime.observationAvailable()).toBe(false);
+      await recovered;
+      expect(connect).toHaveBeenCalledTimes(2);
+      expect(runtime.observationAvailable()).toBe(true);
+    } finally { unsubscribe?.(); await runtime.close(); }
+  });
 });

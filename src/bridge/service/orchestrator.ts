@@ -33,6 +33,7 @@ export type ObserverMonitor = {
 };
 
 export type HelperMonitor = {
+  start?(): Promise<void>;
   shutdown(): Promise<void>;
   forceStop?(): void | Promise<void>;
   releaseOwnedInputs?(): Promise<unknown>;
@@ -158,6 +159,8 @@ export class BridgeService {
     this.emitState();
     try {
       await Promise.resolve(this.options.observer?.start());
+      if (this.isStopping()) throw new Error('bridge-service-stopped');
+      await this.options.helper?.start?.();
       if (this.isStopping()) throw new Error('bridge-service-stopped');
       if (this.options.relay) {
         await this.options.relay.start();

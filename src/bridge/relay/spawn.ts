@@ -30,6 +30,8 @@ export function spawnRelayProcess(config: RelayEntryConfig, options: RelaySpawne
   const entry = options.entryUrl ?? new URL('./entry.js', import.meta.url);
   const child: ChildProcess = fork(fileURLToPath(entry), [], {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    // Chunk section events contain packed typed arrays, which JSON IPC turns into objects.
+    ...(config.observer?.candidatePlay ? { serialization: 'advanced' as const } : {}),
     env: { ...minimalChildEnvironment(options.env), FUREVERCRAFT_RELAY_CONFIG: JSON.stringify(config) },
     cwd: options.cwd ?? process.cwd(),
     execArgv: [],

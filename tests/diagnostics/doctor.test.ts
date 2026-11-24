@@ -93,15 +93,17 @@ describe('P21 doctor reports actual Runtime/Store capabilities', () => {
     } finally { runtime.close(); }
   });
 
-  it('reports a runtime that cannot be assembled, and CLI doctor fails honestly for client-offline', () => {
+  it('reports assembly failures and distinguishes client-offline diagnostics from a usable body', () => {
     const direct = unavailableDoctorReport({ profile: 'client-offline', reason: 'client-offline-body-unavailable', dbPath: '/tmp/x.sqlite', generatedAt: 1 });
     expect(direct).toMatchObject({ status: 'unavailable', profile: { id: 'client-offline', simulated: false }, store: { state: 'unavailable' } });
     expect(direct.warnings).toContain('runtime:client-offline-body-unavailable');
 
     const cli = runDoctorCommand({ profile: 'client-offline', generatedAt: 2 });
-    expect(cli.status).toBe('unavailable');
+    expect(cli.status).toBe('degraded');
     expect(cli.provider.state).toBe('unavailable');
-    expect(cli.warnings.some(warning => warning.startsWith('runtime:'))).toBe(true);
+    expect(cli.profile).toMatchObject({ simulated: false, source: 'unknown' });
+    expect(cli.body).toMatchObject({ state: 'unavailable', reason: 'verified-client-body-unavailable', legacy2d: false });
+    expect(cli.bridgeService).toMatchObject({ attached: true });
   });
 
   it('reads the active knowledge release rather than claiming a default knowledge base', () => {

@@ -26,6 +26,8 @@ const ProfileConfigSchema = z.object({
   targetPort: z.number().int().min(1).max(65_535).optional(),
   /** Independent upstream gate. Required explicitly by every bridge mode that uses a relay. */
   allowMinecraftUpstream: z.boolean().optional(),
+  /** Unverified 26.3 decoding for the client-offline diagnostic projection. */
+  observeCandidate: z.boolean().optional(),
   /** Local relay listener. Honored by `bridge --mode service`. Port 0 asks the OS to choose. */
   listenHost: z.string().min(1).optional(),
   listenPort: z.number().int().min(0).max(65_535).optional(),
@@ -39,12 +41,10 @@ const ProfileConfigSchema = z.object({
   handshakeTimeoutMs: z.number().int().min(1).max(600_000).optional(),
   /** Provider network gate. Honored by `serve` when it assembles the Runtime. */
   allowModelNetwork: z.boolean().optional(),
-  /**
-   * Recognized so a stale config gets a precise `config-key-unused` error. No shipped
-   * entrypoint assembles the Windows helper yet (the service entry owns relay/observer only),
-   * so this key is not honored anywhere and is deliberately not in any consumer's used set.
-   */
+  /** Client-offline diagnostics may boot the pinned helper in native dry-run mode. */
   windowsHelper: WindowsHelperSchema.optional(),
+  allowOsInput: z.boolean().optional(),
+  allowScreenCapture: z.boolean().optional(),
 }).strict();
 
 export type ProfileConfig = z.infer<typeof ProfileConfigSchema>;
@@ -57,7 +57,9 @@ const CONSUMER_KEYS: Record<ProfileConfigConsumer, ReadonlySet<string>> = {
     'profile', 'targetHost', 'targetPort', 'allowMinecraftUpstream',
     'listenHost', 'listenPort', 'rewriteHandshake', 'handshakeLimitBytes', 'handshakeTimeoutMs',
   ]),
-  serve: new Set(['profile', 'allowModelNetwork']),
+  serve: new Set(['profile', 'allowModelNetwork', 'targetHost', 'targetPort', 'allowMinecraftUpstream',
+    'listenHost', 'listenPort', 'rewriteHandshake', 'handshakeLimitBytes', 'handshakeTimeoutMs', 'observeCandidate', 'windowsHelper',
+    'allowOsInput', 'allowScreenCapture']),
 };
 
 export class ProfileConfigError extends Error {
@@ -81,6 +83,9 @@ export function parseProfileConfig(value: unknown, consumer: ProfileConfigConsum
   }
   for (const key of Object.keys(parsed.data)) {
     if (!CONSUMER_KEYS[consumer].has(key)) {
+      throw new ProfileConfigError('config-key-unused', `config-key-unused:${key}`);
+    }
+    if (consumer === 'serve' && parsed.data.profile !== 'client-offline' && key !== 'profile' && key !== 'allowModelNetwork') {
       throw new ProfileConfigError('config-key-unused', `config-key-unused:${key}`);
     }
   }

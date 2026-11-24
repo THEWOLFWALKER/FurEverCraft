@@ -19,6 +19,22 @@ function enterPlay(session: CandidatePlayStream) {
 }
 
 describe('26.3 candidate observer session transitions', () => {
+  it('projects only dimension layout from configuration and keeps status pings out of PLAY', () => {
+    const events: CandidatePlayEvent[] = [];
+    const ping = bind(events, 'ping');
+    expect(ping.attach(fromClient, Buffer.from('08008906017863dd010100', 'hex'))).toBeUndefined();
+    expect(events).toEqual([]);
+    const session = bind(events, 'configured');
+    session.attach(fromClient, Buffer.concat([hello, login]));
+    session.attach(fromServer, success);
+    session.attach(fromClient, finish);
+    const file = Buffer.from('07186d696e6563726166743a64696d656e73696f6e5f74797065' + '01136d696e6563726166743a6f766572776f726c64' + '010a0300056d696e5f79ffffffc00300066865696768740000018000', 'hex');
+    expect(session.attach(fromServer, Buffer.concat([Buffer.from([file.length]), file, finish]))).toBeUndefined();
+    expect(session.attach(fromClient, finish)).toBeUndefined();
+    expect(events).toEqual([expect.objectContaining({ kind: 'play-baseline', dimensionLayouts: [{ minSectionY: -4, sectionCount: 24 }] })]);
+    expect(JSON.stringify(events)).not.toContain('minecraft:overworld');
+  });
+
   it('keeps independent sequence boundaries through reconfiguration and filters empty keepalive evidence', () => {
     const events: CandidatePlayEvent[] = [];
     const session = bind(events, 'one');

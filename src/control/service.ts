@@ -43,7 +43,7 @@ const legacyCommandScopeFor = (context: Partial<BodyContext> | undefined) => `co
 
 const terminal = new Set(['succeeded', 'failed', 'canceled']);
 /** Operator lifecycle commands must take effect even while paused; a replay after stop must not unpause. */
-const lifecycleCommands = new Set<CommandRequest['command']>(['pause', 'resume', 'stop', 'quit']);
+const lifecycleCommands = new Set<CommandRequest['command']>(['disarm', 'pause', 'resume', 'stop', 'quit']);
 
 export class ControlService {
   private paused = false;
@@ -132,15 +132,19 @@ export class ControlService {
     if (this.closed) return { state: 'closed', paused: this.paused, stopping: true, closed: true, goal: null, executions: 0, context: { ...this.runtime.bridge.context }, body: this.bodyState(), observation: { source: 'unknown', freshness: 'unknown', gap: true, reason: 'runtime-closed' }, session: { state: 'closed', recoveryAttempts: 0, recoveryBudget: 0 }, position: undefined, inventory: undefined, ui: undefined };
     const goal = this.goals().find(item => item.status === 'active' || item.status === 'paused');
     const read = this.stableScopeRead();
+    const bridge = this.runtime.bridgeService?.status();
     const base = {
       paused: this.paused,
       stopping: this.stopping,
       goal,
       executions: read ? this.runtime.store.countExecutions(read.scopeKey) : 0,
       context: { ...this.runtime.bridge.context },
+      ...(bridge ? { gameInput: bridge.control, bridgeStatus: { state: bridge.state, observer: bridge.observer,
+        ...(this.runtime.runtimeProfile === 'client-offline' ? { helper: bridge.helper } : {}) } } : {}),
       session: {
         state: this.runtime.session.state,
-        ...(this.runtime.sessionSupervisor.managed ? { clientState: this.runtime.sessionSupervisor.state } : {}),
+        ...(this.runtime.sessionSupervisor.managed ? { clientState: this.runtime.sessionSupervisor.state,
+          clientRecoveryAttempts: this.runtime.sessionSupervisor.retryCount } : {}),
         recoveryAttempts: this.runtime.session.recoveryAttempts,
         recoveryBudget: this.runtime.session.recoveryBudget,
       },
@@ -182,7 +186,7 @@ export class ControlService {
     }
     if (!snapshot) {
       // A failed observation is unknown, not an empty world. Never turn a read error into cells={}.
-      return { ...base, body, state: this.stopping ? 'closing' : this.paused ? 'paused' : this.runtime.session.state, observation: { source: 'unknown', freshness: 'unknown', gap: true, ...(observationError ? { error: redact(observationError) } : {}) }, position: undefined, inventory: undefined, ui: undefined };
+      return { ...base, body, state: this.stopping ? 'closing' : this.paused ? 'paused' : this.runtime.runtimeProfile === 'client-offline' ? 'read-only' : this.runtime.session.state, observation: { source: 'unknown', freshness: 'unknown', gap: true, ...(observationError ? { error: redact(observationError) } : {}) }, position: undefined, inventory: undefined, ui: undefined };
     }
     // Expose the observed cells so the top-down view reads real state instead of an absent field.
     return {
@@ -223,7 +227,7 @@ export class ControlService {
       body: body ? { threeDimensional: body.threeDimensional, mode: body.mode, source: body.source, dimension: body.dimension } : { threeDimensional: false, mode: 'unknown', source: 'unknown', dimension: this.runtime.bridge.context.dimension },
       limitations: [
         ...(this.providerMetadata.transport === 'unavailable' ? ['provider-unavailable'] : []),
-        ...(this.runtime.bodyAdapter ? [] : ['legacy-2d-body']),
+        ...(this.runtime.bodyAdapter ? [] : [this.runtime.runtimeProfile === 'client-offline' ? 'verified-client-body-unavailable' : 'legacy-2d-body']),
         ...(this.runtime.bridge.lookAt ? [] : ['look-at-unavailable']),
         ...(this.runtime.bridge.dig ? [] : ['dig-unavailable']),
         ...(this.runtime.bridge.findPlace || this.runtime.bodyAdapter ? [] : ['place-navigation-unavailable']),
@@ -423,6 +427,23 @@ export class ControlService {
   private async execute(request: CommandRequest, receipt: { scope: string; context: BodyContext; requestJsonHash: string; contextStatus: string }): Promise<CommandResult> {
     const payload = request.payload;
     switch (request.command) {
+      case 'arm': {
+        z.object({}).strict().parse(payload);
+        const service = this.runtime.bridgeService;
+        if (!service || this.paused || this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: !service ? 'bridge-control-unavailable' : this.stopping ? 'stopping' : 'paused', payloadHash: '' };
+        const result = service.armControl();
+        if (result.allowed) this.runtime.scheduler.wake('control-armed');
+        return { requestId: request.requestId, command: request.command, state: result.allowed ? 'terminal' : 'rejected',
+          ...(result.allowed ? {} : { code: 'bridge-control-not-ready' }), result, payloadHash: '' };
+      }
+      case 'disarm': {
+        z.object({}).strict().parse(payload);
+        const service = this.runtime.bridgeService;
+        if (!service) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'bridge-control-unavailable', payloadHash: '' };
+        await service.revokeControl('operator-disarm');
+        const status = service.status();
+        return { requestId: request.requestId, command: request.command, state: status.shutdown.releaseUncertain ? 'unknown' : 'terminal', result: status.control, payloadHash: '' };
+      }
       case 'goal.set': {
         const p = GoalSetPayloadSchema.parse(payload);
         // A goal id is only writable inside the scope that already owns it. Reusing an id from
@@ -456,6 +477,7 @@ export class ControlService {
         try { this.runtime.scheduler.pause(); } catch { /* scheduler already stopped */ }
         try { this.runtime.lifecycle.humanControl('pause'); } catch { /* lifecycle already terminal */ }
         try {
+          if (this.runtime.runtimeProfile === 'client-offline') await this.runtime.bridgeService?.revokeControl('operator-pause');
           // Abort the runs that already started and cancel their executions so paused means every
           // in-flight write has stopped, not merely that new ones are refused.
           await this.settled([...this.activeRuns.values()]); await this.interruptExecutions();
@@ -483,6 +505,7 @@ export class ControlService {
         // Recovery is deliberately explicit: it re-observes the body and reconciles pending
         // effects through the session's bounded budget. It never fabricates a successful state.
         try {
+          if (this.runtime.runtimeProfile === 'client-offline' && !this.runtime.observationAvailable()) throw new Error('verified-client-body-unavailable');
           const result = await this.runtime.recover();
           return { requestId: request.requestId, command: request.command, state: 'terminal', result, payloadHash: '' };
         } catch (error) {

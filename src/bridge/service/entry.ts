@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { redact } from '../../diagnostics/redaction.js';
 import { stoppedObserverState } from '../observer/host.js';
-import { IpcRequestSchema, type IpcRequest } from '../ipc/protocol.js';
+import { IpcEventSchema, IpcRequestSchema, type IpcRequest } from '../ipc/protocol.js';
 import { spawnRelayProcess } from '../relay/spawn.js';
 import type { RelayEntryConfig } from '../relay/entry.js';
 import { ProcessSupervisor } from '../supervisor.js';
@@ -24,6 +24,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
   private stopped = true;
   private epoch?: string;
   private generation = 0;
+  private listenPort?: number;
   /**
    * Whether observer events from the current relay generation are dropped. Distinct from the
    * reported worker `stopped` state: a monitor is only constructed when observation is enabled,
@@ -37,6 +38,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
     private readonly onEvent: (event: unknown) => void,
     private readonly request?: (command: ObserverCommand, payload?: unknown) => Promise<unknown>,
     private readonly relayRunning?: () => boolean,
+    private readonly onCandidatePlay?: (event: unknown) => void,
   ) {}
 
   async start(): Promise<void> {
@@ -93,6 +95,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
   }
 
   state(): unknown { return this.stateValue; }
+  localPort(): number | undefined { return this.listenPort; }
   onFailure(listener: (reason: string) => void): () => void { this.failures.add(listener); return () => this.failures.delete(listener); }
   forceStop(): void { this.stopped = true; this.eventsHalted = true; this.stateValue = stoppedObserverState(); }
 
@@ -111,6 +114,7 @@ export class RelayObserverMonitor implements ObserverMonitor {
         // A new relay generation cannot inherit the old worker's state. A restart re-arms the
         // worker from the relay config, so forwarding resumes for the new generation.
         this.epoch = value.sessionEpoch;
+        this.listenPort = undefined;
         this.generation += 1;
         this.eventsHalted = false;
         if (!this.stopped) this.stateValue = AWAITING_RELAY_STATE;
@@ -129,6 +133,11 @@ export class RelayObserverMonitor implements ObserverMonitor {
       try { this.onEvent(value.payload); } catch { /* isolated */ }
       return;
     }
+    if (value.event === 'candidate-play') {
+      const parsed = IpcEventSchema.safeParse(message);
+      if (parsed.success) try { this.onCandidatePlay?.(parsed.data.payload); } catch { /* isolated */ }
+      return;
+    }
     if (value.event === 'diagnostic') {
       const payload = value.payload as { kind?: string; reason?: string } | undefined;
       if (payload?.kind === 'observer-failure') {
@@ -137,8 +146,9 @@ export class RelayObserverMonitor implements ObserverMonitor {
       return;
     }
     if (value.event === 'relay-state') {
-      const payload = value.payload as { observer?: unknown } | undefined;
+      const payload = value.payload as { observer?: unknown; listenPort?: number } | undefined;
       if (payload?.observer !== undefined) this.stateValue = payload.observer;
+      if (payload?.listenPort !== undefined && Number.isInteger(payload.listenPort) && payload.listenPort > 0 && payload.listenPort <= 65535) this.listenPort = payload.listenPort;
     }
   }
 

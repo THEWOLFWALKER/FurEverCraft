@@ -129,8 +129,11 @@ export class JsonlHelperTransport implements HelperTransport {
   private stderrDropped = 0;
   private closed = false;
   private exitNotified = false;
+  private readonly exited: Promise<void>;
+  private closePromise?: Promise<void>;
 
   constructor(private readonly process: ChildProcessWithoutNullStreams, options: JsonlHelperTransportOptions = {}) {
+    this.exited = new Promise(resolve => process.once('close', () => resolve()));
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxLineBytes = options.maxLineBytes ?? MAX_JSONL_LINE_BYTES;
     this.maxInFlight = options.maxInFlight ?? 32;
@@ -151,6 +154,7 @@ export class JsonlHelperTransport implements HelperTransport {
     };
     process.once('exit', () => fail('helper-process-exit'));
     process.once('error', () => fail('helper-process-error'));
+    process.stdin.on('error', () => fail('helper-stdin-error'));
   }
 
   onExit(listener: (reason: string) => void): () => void { this.exitListeners.add(listener); return () => this.exitListeners.delete(listener); }
@@ -159,7 +163,12 @@ export class JsonlHelperTransport implements HelperTransport {
     if (process.platform !== 'win32') throw new Error('windows-helper-requires-windows');
     const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath];
     if (dryRun) args.push('-DryRun');
-    return new JsonlHelperTransport(spawn('powershell.exe', args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true }), options);
+    const env: NodeJS.ProcessEnv = {};
+    // The helper needs Windows process plumbing, never account/provider secrets.
+    for (const [key, value] of Object.entries(process.env)) {
+      if (['path', 'systemroot', 'systemdrive', 'windir', 'temp', 'tmp', 'comspec', 'pathext'].includes(key.toLowerCase())) env[key] = value;
+    }
+    return new JsonlHelperTransport(spawn('powershell.exe', args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env }), options);
   }
 
   private onStdout(chunk: string): void {
@@ -260,8 +269,11 @@ export class JsonlHelperTransport implements HelperTransport {
     try { this.process.kill(); } catch { /* already gone */ }
   }
 
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    return this.closePromise ??= this.closeOwned();
+  }
+
+  private async closeOwned(): Promise<void> {
     this.closed = true;
     const error = new HelperError('helper-closed');
     for (const waiter of this.pending.values()) {
@@ -270,7 +282,11 @@ export class JsonlHelperTransport implements HelperTransport {
     }
     this.pending.clear();
     try { this.process.stdin.end(); } catch { /* best effort */ }
-    try { this.process.kill(); } catch { /* best effort */ }
+    try { await withTimeout(this.exited, 250, 'helper-graceful-exit-timeout'); }
+    catch {
+      this.forceStop();
+      await withTimeout(this.exited, 500, 'helper-exit-unverified');
+    }
   }
 }
 
@@ -675,7 +691,7 @@ export class WindowsHelperDriver {
     } catch (error) {
       if (!releaseError) releaseError = error;
     } finally {
-      await this.transport.close().catch(() => undefined);
+      try { await this.transport.close(); } catch (error) { releaseError ??= error; }
     }
     if (releaseError) throw releaseError;
   }

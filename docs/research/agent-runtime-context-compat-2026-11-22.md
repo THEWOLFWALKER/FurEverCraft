@@ -45,3 +45,7 @@ Node 子进程 IPC 的 `send()` 返回 false 可能只是原生发送队列积�
 区段部分与两个公开实现互证。新版按容器尺寸推导打包长整数个数，区段开头读取固体和流体计数。使用明确的维度布局，限制尺寸与可见体积。校验正负坐标列、单值 palette、卸载、缺失库存组件和截断包。此证据只覆盖候选区块子集。[PrismarineJS PaletteChunkSection](https://github.com/PrismarineJS/prismarine-chunk/blob/7d9f6f3bd6aaaf30e52c207111bb1a98ee9202fc/src/pc/common/PaletteChunkSection.js) [MCProtocolLib MinecraftTypes](https://github.com/GeyserMC/MCProtocolLib/blob/3fbc5a07a364c2f6882d7f2d1e0b400ee2770c0d/protocol/src/main/java/org/geysermc/mcprotocollib/protocol/codec/MinecraftTypes.java)
 
 原 18 个知识样本全部通过 hash 检查和临时 SQLite 导入。新增 11 个 tag 与 1 个 predicate 引用，全部固定到原 `26.3-data` 提交。扩展样本共 30 个文件、3,344 条事实，样本内必需引用已闭合。重复发布使用同一 release `e306d0e635f94d7dd09f8d73fdce3874ed8f7ffd24f78dcf871feaf9ced92bf7`。本轮只提交来源和哈希记录。[扩展核验证据](26.3-evidence-recheck-2026-11-24.json)
+
+### 维度、生命周期与区块复核
+
+重新获取固定 schema 并复算 SHA-256。CONFIGURATION 下行 `0x07` 读取 `minecraft:dimension_type` 的有序条目，仅提取可证的 `min_y` 与 `height`。PLAY 的 `0x32`、`0x54` 与 `0x6a` 分别解析进入世界、复活及自身死亡证据。`map_chunk` 的方块实体按本地 x/z、短整型 y、类型 ID 和可选匿名 NBT 确定边界，其内容不发布。证据来自固定源码和独立构造的字节，仍标为候选。[固定 schema](https://github.com/DallasCarraher/minecraft-data/blob/924e26d6b3bb8f97a5d1e73d6190b09879c2e1e2/data/pc/26.3/protocol.json)

@@ -155,6 +155,23 @@ describe('P17 shared bounded request runtime', () => {
     await expect(new AnthropicProvider(truncatedAnthropic, 'http://offline', 'm').stream([], [])).rejects.toThrow('provider-stream-truncated');
   });
 
+  it('retains the shared slot until a timed-out transport actually settles', async () => {
+    const shared = new SharedProviderRuntime({ maxConcurrent: 1, maxQueued: 1 });
+    let finish!: (value: unknown) => void;
+    const transport: HttpTransport = { post: () => new Promise(resolve => { finish = resolve; }) };
+    const stalled = new OpenAIProvider(transport, 'http://offline', 'm', undefined, { shared, timeoutMs: 20 });
+    const alternative = new RecordingTransport(() => completion('available'));
+    const provider = new OpenAIProvider(alternative, 'http://offline', 'm', undefined, { shared, timeoutMs: 20 });
+    await expect(stalled.complete([], [])).rejects.toThrow('provider-request-deadline');
+    expect(shared.inFlight).toBe(1);
+    await expect(provider.complete([], [])).rejects.toThrow('provider-request-deadline');
+    expect(alternative.requests).toHaveLength(0);
+    expect(shared.queued).toBe(0);
+    finish(completion());
+    await expect(provider.complete([], [])).resolves.toMatchObject({ text: 'available' });
+    expect(shared.inFlight).toBe(0);
+  });
+
   it('refuses a provider switch with an open tool turn and fences goal revision changes', async () => {
     const transport = new RecordingTransport(() => completion('ok'));
     const provider = new OpenAIProvider(transport, 'http://offline', 'm');

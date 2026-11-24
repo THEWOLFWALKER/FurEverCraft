@@ -179,7 +179,11 @@ if (parentPort) {
       taskTimeoutMs: 2_000,
     },
     onEvent: event => post({ type: 'event', event }),
-    ...(workerData?.candidatePlay === true ? { onCandidatePlay: (event: CandidatePlayEvent) => post({ type: 'play', event }) } : {}),
+    ...(workerData?.candidatePlay === true ? { onCandidatePlay: (event: CandidatePlayEvent) => {
+      const safe = workerData.suppressCandidateChat === true && event.kind === 'play-packet' && event.result.status === 'decoded'
+        ? { ...event, result: { ...event.result, events: event.result.events.filter(item => item.domain !== 'chat') } } : event;
+      post({ type: 'play', event: safe });
+    } } : {}),
   });
   const postState = (sessionEpoch: string | undefined, direction: ObserverDirection, observer: BoundedObserver) => {
     const state = observer.state();

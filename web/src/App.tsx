@@ -218,6 +218,7 @@ export default function App() {
   const terminalStatuses = ['succeeded', 'failed', 'canceled'];
 
   const blocked = pairingRequired ? 'Pair this browser first' : !status || error ? 'Current status is unavailable' : status?.closed ? 'Runtime is closed' : status?.stopping ? 'Runtime is stopping' : undefined;
+  const gameInput = status?.gameInput;
   const actionReasons = {
     goal: busy ? 'A command is in flight' : blocked ?? (!goalId.trim() || !goalText.trim() ? 'Goal id and text are required' : undefined),
     revise: busy ? 'A command is in flight' : blocked ?? (!activeGoal ? 'No active goal to revise' : undefined),
@@ -332,6 +333,13 @@ export default function App() {
                 <button disabled={Boolean(actionReasons.save)} title={actionReasons.save ?? 'Save checkpoint'} onClick={() => void run('save', {})}>Save checkpoint</button>
                 <button className="danger-quiet" disabled={Boolean(actionReasons.stop)} title={actionReasons.stop ?? 'Stop runtime'} onClick={() => setConfirmStop(true)}>Stop</button>
               </div>
+              {gameInput && <>
+                <p className="notice" role="status">Game input {gameInput.allowed ? 'armed' : 'disarmed'}{gameInput.reasons.length ? ` · ${gameInput.reasons.join(', ')}` : ''}</p>
+                <div className="actions">
+                  <button disabled={Boolean(busy || blocked || status?.paused || gameInput.allowed)} onClick={() => void run('arm', {})}>Arm game input</button>
+                  <button disabled={Boolean(busy || blocked || !gameInput.allowed)} onClick={() => void run('disarm', {})}>Disarm game input</button>
+                </div>
+              </>}
               {confirmStop && <div className="confirmation" role="group" aria-label="Confirm stop">
                 <p>Stop autonomous work? Actions already sent to the game cannot be undone.</p>
                 <div className="actions"><button className="danger" disabled={busy} onClick={() => { setConfirmStop(false); void run('stop', {}); }}>Confirm stop</button><button onClick={() => setConfirmStop(false)}>Keep working</button></div>

@@ -54,6 +54,7 @@ export type ObserverWorkerHostOptions = {
   onEvent: (event: ObserverEvent) => void;
   /** Explicit offline candidate channel, separate from diagnostic metadata. */
   onCandidatePlay?: (event: CandidatePlayEvent) => void;
+  suppressCandidateChat?: boolean;
   onFailure?: (reason: string) => void;
   limits?: Partial<ObserverHostLimits>;
 };
@@ -120,8 +121,8 @@ export function stoppedObserverState(): ObserverHostState {
   };
 }
 
-function defaultWorker(candidatePlay: boolean): WorkerLike {
-  return new Worker(new URL('./worker.js', import.meta.url), { workerData: { candidatePlay } }) as unknown as WorkerLike;
+function defaultWorker(candidatePlay: boolean, suppressCandidateChat: boolean): WorkerLike {
+  return new Worker(new URL('./worker.js', import.meta.url), { workerData: { candidatePlay, suppressCandidateChat } }) as unknown as WorkerLike;
 }
 
 type SessionCredit = {
@@ -167,7 +168,7 @@ export class ObserverWorkerHost {
 
   start(): void {
     if (this.worker || this.stopped || this.retirement) return;
-    const worker = this.options.createWorker?.() ?? defaultWorker(Boolean(this.options.onCandidatePlay));
+    const worker = this.options.createWorker?.() ?? defaultWorker(Boolean(this.options.onCandidatePlay), this.options.suppressCandidateChat === true);
     this.worker = worker;
     this.lost = false;
     this.readyValue = false;

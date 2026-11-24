@@ -12,7 +12,7 @@ export type AuthDecision =
   | { status: 'blocked'; reason: string; attempts: number }
   | { status: 'ready'; templateId: string; secretRef?: string; observationId: string; observedAt: number; attempts: number };
 export type AuthCommand = { templateId: string; response: AuthTemplate['response']; secretRef?: string; observationId: string };
-export type AuthPolicy = { maxAttempts?: number; requireObservedPrompt?: boolean; now?: () => number };
+export type AuthPolicy = { maxAttempts?: number; maxPromptAgeMs?: number; requireObservedPrompt?: boolean; now?: () => number };
 
 /**
  * Bounded authentication flow. A command is only produced for an explicit, allow-listed
@@ -25,11 +25,14 @@ export class AuthCoordinator {
   private last?: { decision: AuthDecision; template?: AuthTemplate; commandEmitted: boolean };
   private readonly maxAttempts: number;
   private readonly requireObservedPrompt: boolean;
+  private readonly maxPromptAgeMs: number;
   private readonly now: () => number;
   constructor(private readonly templates: readonly AuthTemplate[] = [], policy: AuthPolicy = {}) {
     const maxAttempts = policy.maxAttempts ?? 3;
     this.maxAttempts = Number.isSafeInteger(maxAttempts) && maxAttempts > 0 ? maxAttempts : 3;
     this.requireObservedPrompt = policy.requireObservedPrompt ?? true;
+    const maxAge = policy.maxPromptAgeMs ?? 15_000;
+    this.maxPromptAgeMs = Number.isFinite(maxAge) && maxAge > 0 ? maxAge : 15_000;
     this.now = policy.now ?? (() => Date.now());
   }
   get attemptCount() { return this.attempts; }
@@ -67,6 +70,8 @@ export class AuthCoordinator {
    */
   nextCommand(): AuthCommand | undefined {
     if (!this.last || this.last.commandEmitted || this.last.decision.status !== 'ready') return undefined;
+    const age = this.now() - this.last.decision.observedAt;
+    if (!Number.isFinite(age) || age < 0 || age > this.maxPromptAgeMs) { this.last = undefined; return undefined; }
     this.last.commandEmitted = true;
     return {
       templateId: this.last.decision.templateId,
@@ -86,8 +91,18 @@ export class AuthCoordinator {
 }
 export interface ClientLifecycleAdapter {
   connect(signal?: AbortSignal): Promise<void>;
-  disconnect(): Promise<void>;
+  disconnect(signal?: AbortSignal): Promise<void>;
   observe(signal?: AbortSignal): Promise<{ context: BodyContext }>;
+}
+
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    void work.then(value => { signal.removeEventListener('abort', abort); resolve(value); },
+      error => { signal.removeEventListener('abort', abort); reject(error); });
+  });
 }
 
 export class SessionSupervisor {
@@ -97,13 +112,26 @@ export class SessionSupervisor {
   private connection = new AbortController();
   private shutdown?: Promise<void>;
   private readyIdentity?: string;
+  private adapterWork?: Promise<unknown>;
 
   constructor(
     private readonly events: EventHub,
     private readonly adapter?: ClientLifecycleAdapter,
     private readonly maxAttempts = 8,
     private readonly acceptObservation?: (context: BodyContext, signal: AbortSignal) => boolean | Promise<boolean>,
+    private readonly deadlines = { openMs: 15_000, shutdownMs: 2_000 },
   ) {}
+
+  /** A timed-out adapter may still own resources if it ignores AbortSignal. Hold its slot. */
+  private async runAdapter<T>(signal: AbortSignal, work: () => T | Promise<T>): Promise<T> {
+    if (this.adapterWork) await untilAborted(this.adapterWork.then(() => undefined, () => undefined), signal);
+    signal.throwIfAborted();
+    const current = Promise.resolve().then(() => { signal.throwIfAborted(); return work(); });
+    this.adapterWork = current;
+    const clear = () => { if (this.adapterWork === current) this.adapterWork = undefined; };
+    void current.then(clear, clear);
+    return untilAborted(current, signal);
+  }
 
   start(): Promise<void> {
     if (this.shutdown) return Promise.reject(new Error('session-stopped'));
@@ -127,32 +155,36 @@ export class SessionSupervisor {
     this.state = reconnect ? 'reconnecting' : 'connecting';
     this.connection.abort();
     this.connection = new AbortController();
-    const { signal } = this.connection;
+    const connection = this.connection;
+    const { signal } = connection;
+    let timeoutReason = 'session-connect-deadline';
+    const deadline = setTimeout(() => connection.abort(new Error(timeoutReason)), this.deadlines.openMs);
     const operation = Promise.resolve().then(async () => {
       signal.throwIfAborted();
       this.events.publish('session.connecting', { reconnect });
-      if (reconnect) await adapter.disconnect();
-      signal.throwIfAborted();
-      await adapter.connect(signal);
+      if (reconnect) await this.runAdapter(signal, () => adapter.disconnect(signal));
+      await this.runAdapter(signal, () => adapter.connect(signal));
       signal.throwIfAborted();
       this.state = 'observing';
-      const observation = await adapter.observe(signal);
+      timeoutReason = 'session-observation-deadline';
+      const observation = await this.runAdapter(signal, () => adapter.observe(signal));
       signal.throwIfAborted();
       const identity = bodyContextKey(observation.context);
       if (identity === this.readyIdentity) throw new Error('session-observation-epoch-unchanged');
-      if (this.acceptObservation && !await this.acceptObservation(observation.context, signal)) throw new Error('session-observation-unavailable');
+      if (this.acceptObservation && !await this.runAdapter(signal, () => this.acceptObservation!(observation.context, signal))) throw new Error('session-observation-unavailable');
       signal.throwIfAborted();
       this.readyIdentity = identity;
       this.state = 'ready';
       this.attempts = 0;
       this.events.publish('session.ready', { reconnect }, false, observation.context);
     }).catch(error => {
-      if (!signal.aborted) {
+      const deadlineFailure = signal.aborted && signal.reason instanceof Error && signal.reason.message === timeoutReason;
+      if (this.connection === connection && !this.shutdown && (!signal.aborted || deadlineFailure)) {
         this.state = 'disconnected';
-        this.events.publish('session.failed', { reason: 'client-session-unavailable' }, true);
+        this.events.publish('session.failed', { reason: deadlineFailure ? timeoutReason : 'client-session-unavailable' }, true);
       }
       throw error;
-    }).finally(() => { this.pending = undefined; });
+    }).finally(() => { clearTimeout(deadline); this.pending = undefined; });
     this.pending = operation;
     return operation;
   }
@@ -174,7 +206,12 @@ export class SessionSupervisor {
     }
     this.shutdown = Promise.resolve().then(async () => {
       if (pending) await pending.catch(() => undefined);
-      if (this.adapter) await this.adapter.disconnect();
+      if (this.adapter) {
+        const cleanup = new AbortController();
+        const deadline = setTimeout(() => cleanup.abort(new Error('session-shutdown-deadline')), this.deadlines.shutdownMs);
+        try { await this.runAdapter(cleanup.signal, () => this.adapter!.disconnect(cleanup.signal)); }
+        finally { clearTimeout(deadline); }
+      }
       this.events.publish('session.stopped', {});
     });
     return this.shutdown;

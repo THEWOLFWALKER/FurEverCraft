@@ -14,10 +14,9 @@ import { AdapterRegistry } from '../compat/registry.js';
 import { registerTargetLifecycleCandidate } from '../compat/target-lifecycle.js';
 import { createRuntime } from '../execution/factory.js';
 import { SystemClock } from '../contracts/index.js';
-import { bodyContextKey } from '../contracts/context.js';
 import type { BodyAdapter, MotionPlan } from '../motor/contracts.js';
 import type { Pose3D } from '../motor/types.js';
-import { yawDelta } from '../motor/route.js';
+import { createWindowsMotionSink } from '../bridge/windows/motion-sink.js';
 import type { ModelProvider } from '../providers/scripted/index.js';
 import { AuthCoordinator } from '../autonomous/session.js';
 
@@ -111,7 +110,6 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
   let sessionId: string | undefined;
   let active = false;
   let closing = false;
-  let heldOwner: string | undefined;
   let steps = 0;
   let disconnecting: Promise<void> | undefined;
   let pulse: AbortController | undefined;
@@ -138,10 +136,8 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     pulse?.abort();
     projection?.invalidate();
     const context = { ...bridge.context };
-    void helper.releaseOwnedInputs().then(receipt => {
-      if ((receipt as { released?: boolean } | undefined)?.released === true) {
-        runtime.session.events.publish('fixture.input-released', { reason }, true, context);
-      }
+    void motionSink.releaseAll().then(() => {
+      runtime.session.events.publish('fixture.input-released', { reason }, true, context);
     }).catch(() => undefined);
     service.publishObserver({ kind: 'observer_gap', reason });
   }
@@ -190,6 +186,8 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     // The fixture simulates a client driven by the fake sink. Its wire evidence remains synthetic.
     return { ...projection.peek(), source: 'simulated' as const };
   };
+  const motionSink = createWindowsMotionSink({ driver: helper, clock, peek, authority: () => service.status().control,
+    calibration: { forward: '87', backward: '83', left: '65', right: '68', mouseCountsPerDegree: 1, maxTurnCounts: 180 } });
   const body: BodyAdapter = {
     get context() { return bridge.context; },
     source: 'simulated',
@@ -233,7 +231,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       readOptions?.signal?.throwIfAborted();
       if (readOptions?.deadline !== undefined && clock.now() >= readOptions.deadline) throw new Error('fixture-observation-deadline');
       const sample = peek();
-      if (!heldOwner && clock.now() - sample.observedAt > 200) {
+      if (!motionSink.owner && clock.now() - sample.observedAt > 200) {
         idleRefresh ??= (async () => {
           await transfer(client!, upstream!, position(pose, 'motion'));
           await waitFor(() => !active || peek().revision !== sample.revision);
@@ -244,50 +242,20 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       return peek();
     },
     async release(owner) {
-      if (heldOwner !== owner) return;
-      pulse?.abort();
-      await helper.releaseOwnedInputs();
-      if (heldOwner === owner) heldOwner = undefined;
+      if (motionSink.owner === owner) pulse?.abort();
+      await motionSink.release(owner);
     },
     async submit(plan: MotionPlan) {
-      const result = (accepted: boolean, observedRevision: string, reason?: string) => ({ accepted, commandId: plan.commandId, observedRevision, reason });
-      if (plan.intent.kind === 'stop') {
-        await body.release(plan.ownerToken);
-        return result(true, 'unobserved');
-      }
-      if (plan.intent.kind === 'jump') return result(false, 'unobserved', 'fixture-jump-disabled');
-      const before = peek();
-      if (plan.observationRef !== before.revision || bodyContextKey(plan.context) !== bodyContextKey(bridge.context)
-        || plan.deadline <= clock.now() || (heldOwner !== undefined && heldOwner !== plan.ownerToken)) {
-        return result(false, before.revision, 'fixture-motion-fenced');
-      }
-      const window = await helper.getWindowState();
-      const authority = service.status().control;
-      if (!window.focused || !active || !authority.allowed || bodyContextKey(plan.context) !== bodyContextKey(bridge.context)
-        || peek().revision !== before.revision) return result(false, before.revision, 'fixture-window-unavailable');
-      const remaining = Math.floor(Math.min(plan.deadline - clock.now(), 100));
-      if (remaining < 1) return result(false, before.revision, 'fixture-input-expired');
-      const lease = Date.now() + remaining;
-      const generation = authority.generation;
       pulse?.abort();
-      heldOwner = plan.ownerToken;
-      if (plan.intent.kind === 'turn') {
-        const dx = Math.round(yawDelta(pose.yaw, plan.intent.targetYaw));
-        await helper.moveRelative(dx, 0, plan.commandId, lease, generation);
-      } else {
-        const axis = horizontalAxes();
-        const forward = plan.intent.direction.x * axis.x + plan.intent.direction.z * axis.z;
-        const strafe = plan.intent.direction.z * axis.x - plan.intent.direction.x * axis.z;
-        const threshold = Math.max(Math.abs(forward), Math.abs(strafe)) * 0.35;
-        const targetKeys: Record<string, boolean> = {};
-        if (Math.abs(forward) > threshold) targetKeys[forward > 0 ? '87' : '83'] = true;
-        if (Math.abs(strafe) > threshold) targetKeys[strafe > 0 ? '68' : '65'] = true;
-        if (Object.keys(targetKeys).length === 0) return result(false, before.revision, 'fixture-zero-direction');
-        await helper.setHeldInputs(targetKeys, generation, lease);
+      const response = await motionSink.submit(plan);
+      if (!response.accepted || !response.dispatchedUntil) return response;
+      const lease = response.dispatchedUntil;
+      const result = (accepted: boolean, reason?: string) => ({ ...response, accepted, reason });
+      if (plan.intent.kind === 'walk') {
         if (++steps === options.disconnectOnWalk) {
           client?.destroy();
           lose('fixture-injected-disconnect');
-          return result(false, before.revision, 'fixture-link-lost');
+          return result(false, 'fixture-link-lost');
         }
         const { toward } = plan.intent;
         const motion = new AbortController();
@@ -314,11 +282,11 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
             await delay(12, undefined, { signal: motion.signal });
           }
         })().catch(() => { if (!motion.signal.aborted) lose('fixture-motion-feedback-lost'); });
-        return result(true, before.revision);
+        return result(true);
       }
       await transfer(client!, upstream!, position(pose, 'motion'));
-      await waitFor(() => !active || peek().revision !== before.revision);
-      return result(active, before.revision, active ? undefined : 'fixture-link-lost');
+      await waitFor(() => !active || peek().revision !== response.observedRevision);
+      return result(active, active ? undefined : 'fixture-link-lost');
     },
   };
 
@@ -336,8 +304,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     sessionId = undefined;
     observedChat = undefined;
     typedText = undefined;
-    await helper.releaseOwnedInputs().catch(() => undefined);
-    heldOwner = undefined;
+    await motionSink.releaseAll().catch(() => undefined);
     client?.destroy();
     upstream?.destroy();
     await idleRefresh?.catch(() => undefined);
@@ -483,7 +450,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
   Object.assign(bridge, {
     dispatchChat: undefined,
     dispatchChatAsync,
-    releaseOwnedInputs: () => helper.releaseOwnedInputs(),
+    releaseOwnedInputs: async () => { await motionSink.releaseAll(); return { released: true }; },
     shutdown: async () => {
       closing = true;
       try { await disconnect(); } finally {

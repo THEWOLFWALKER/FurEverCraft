@@ -30,7 +30,7 @@ const packet = (hex: string, direction: ProtocolFrame['direction'] = 'server-to-
   sessionId: 'replay-session', registryEpoch: 'registry-1', connectionEpoch: context.connectionEpoch, direction,
   payload: Buffer.from(hex.replaceAll(' ', ''), 'hex'),
 });
-function makeProjection(options: { synthetic?: boolean; maxCells?: number; columnLayout?: { minSectionY: number; sectionCount: number } } = {}) {
+function makeProjection(options: { synthetic?: boolean; syntheticContinuousMotion?: boolean; maxCells?: number; columnLayout?: { minSectionY: number; sectionCount: number } } = {}) {
   const clock = new ManualClock();
   const projection = new ProtocolBodyProjection({
     ...options, clock, context, sessionId: 'replay-session', registryEpoch: 'registry-1',
@@ -74,6 +74,25 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     projection.accept(packet('6e 00 01 01 01'), '3');
     expect(projection.playerSlotCount(0)).toBeUndefined();
   });
+
+  it('materializes already-loaded neighboring columns as the body moves and retires them on unload', () => {
+    const { projection } = makeProjection({ syntheticContinuousMotion: true, columnLayout: { minSectionY: 3, sectionCount: 2 } });
+    anchor(projection);
+    const baseline = '2e 00000000 ffffffff 00 10 1000000000010000 0000000000000000 00000000000000';
+    expect(projection.accept(packet(baseline), '2').status).toBe('decoded');
+    expect(projection.peek().cells.has('8,63,-2')).toBe(false);
+    const movement = Buffer.alloc(26);
+    movement[0] = 0x1e;
+    movement.writeDoubleBE(7.0, 1);
+    movement.writeDoubleBE(64, 9);
+    movement.writeDoubleBE(-1.5, 17);
+    movement[25] = 1;
+    expect(projection.accept(packet(movement.toString('hex'), 'client-to-server'), '2').status).toBe('decoded');
+    expect(projection.peek().poseEvidence).toBe('client-feedback');
+    expect(projection.peek().cells.get('8,63,-2')).toMatchObject({ shape: 'full_cube' });
+    expect(projection.accept(packet('26 ffffffff 00000000'), '3').status).toBe('decoded');
+    expect(projection.peek().cells.has('8,63,-2')).toBe(false);
+  });
   it('decodes movement and signed geometry vectors, while leaving production capability unavailable', () => {
     expect(bundle.decode(packet(correction), fixtureOptions)).toMatchObject({
       status: 'decoded', consumedBytes: 62, events: [{ source: 'synthetic', kind: 'position.correction', payload: {
@@ -103,7 +122,7 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     expect(bundle.decode(packet(correction.replace('bf e0', '7f f8')), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'non-finite-motion-value' });
     expect(bundle.decode(packet('21 04', 'client-to-server'), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'unknown-movement-flags' });
     expect(bundle.decode(packet('56 00 00 00 00 00 00 00 00 81 20'), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'invalid-section-update-count' });
-    expect(bundle.decode(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), fixtureOptions)).toMatchObject({ status: 'unsupported', affectedDomains: ['blocks'] });
+    expect(bundle.decode(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), fixtureOptions).status).toBe('invalid');
   });
 
   it('does not publish a wrong confirmation, a relative pose, or a client-only movement as server position', () => {
@@ -139,7 +158,20 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     expect(() => next.peek()).toThrow('body-pose-unavailable');
   });
 
-  it('drops geometry on unload, capacity and undecoded chunk replacement', () => {
+  it('stales a silent pose and resumes only bounded contiguous feedback after brief lag', () => {
+    const { projection, clock } = makeProjection({ syntheticContinuousMotion: true });
+    anchor(projection);
+    clock.advance(1_000);
+    expect(projection.peek().freshness).toBe('stale');
+    projection.accept(packet(move, 'client-to-server'), '2');
+    expect(projection.peek()).toMatchObject({ freshness: 'current', poseEvidence: 'client-feedback', pose: { x: 0.5 } });
+    clock.advance(5_001);
+    expect(projection.peek().freshness).toBe('stale');
+    projection.accept(packet(move.replace('3f e0', '3f d0'), 'client-to-server'), '3');
+    expect(() => projection.peek()).toThrow('body-pose-unavailable');
+  });
+
+  it('drops geometry on unload and capacity, then retires on a truncated chunk replacement', () => {
     const { projection } = makeProjection({ maxCells: 1 });
     anchor(projection);
     projection.accept(packet(floor), '2');
@@ -152,8 +184,28 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     projection.accept(packet(unload), '5');
     expect(projection.peek().cells.size).toBe(0);
     projection.accept(packet(floor), '6');
-    expect(projection.accept(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), '7').status).toBe('unsupported');
-    expect(projection.peek().cells.size).toBe(0);
+    expect(projection.accept(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), '7').status).toBe('invalid');
+    expect(() => projection.peek()).toThrow('body-pose-unavailable');
+  });
+
+  it('fences dead-body evidence and requires a fresh correction and inventory after respawn', () => {
+    const { projection } = makeProjection();
+    anchor(projection);
+    projection.accept(packet(floor), '2');
+    projection.accept(packet('6e 00 02 01 00 00'), '3');
+    expect(projection.playerSlotCount(0)).toBe(2);
+    expect(projection.accept(packet('6a 00 00 00 00 14 00 00 00 00'), '4').status).toBe('decoded');
+    expect(() => projection.peek()).toThrow('body-pose-unavailable');
+    expect(projection.playerSlotCount(0)).toBeUndefined();
+    projection.accept(packet(correction), '5');
+    projection.accept(packet(confirm, 'client-to-server'), '2');
+    expect(() => projection.peek()).toThrow('body-pose-unavailable');
+    const respawn = '54 00 13 6d696e6563726166743a6f766572776f726c64 0000000000000000 00 ff 00 00 00 00 3f 00';
+    expect(projection.accept(packet(respawn), '6')).toMatchObject({ status: 'decoded', events: [{ kind: 'lifecycle.respawn' }] });
+    projection.accept(packet(correction), '7');
+    projection.accept(packet(confirm, 'client-to-server'), '3');
+    expect(projection.peek().support).toBe('unknown');
+    expect(projection.playerSlotCount(0)).toBeUndefined();
   });
 
   it('feeds a fragmented compressed frame through the existing framing port and rejects assumed framing', () => {

@@ -2,6 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { describe, expect, it } from 'vitest';
+import { createWindowsDryRunMonitor } from '../../src/bridge/windows/dry-run-monitor.js';
 
 /**
  * Real Windows-only dry-run subprocess tests.
@@ -84,6 +85,16 @@ async function bind(helper: HelperProcess, epoch = 'test-epoch', pid = 4242) {
 const futureLease = () => Date.now() + 5_000;
 
 describe.skipIf(!isWindows)('Windows helper dry-run subprocess', () => {
+  it('starts and releases the pinned diagnostic helper through the runtime monitor', async () => {
+    const monitor = createWindowsDryRunMonitor({ scriptPath: 'native/windows/FurEverCraft.Helper.ps1', heartbeatIntervalMs: 250, dryRun: true });
+    try {
+      await monitor.start?.();
+      expect(monitor.state?.()).toEqual({ state: 'running', mode: 'dry-run', controlEligible: false });
+      expect(await monitor.releaseOwnedInputs?.()).toMatchObject({ released: true, heldCount: 0, sendInputCalls: 0 });
+    } finally { await monitor.shutdown(); }
+    expect(monitor.state?.()).toMatchObject({ state: 'stopped' });
+  }, 20_000);
+
   it('probes without touching SendInput', async () => {
     await withHelper(async helper => {
       const response = await helper.request('probe');

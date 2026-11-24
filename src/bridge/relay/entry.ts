@@ -4,6 +4,9 @@ import { ObserverWorkerHost, stoppedObserverState, type ObserverHostLimits, type
 import { IpcRequestSchema } from '../ipc/protocol.js';
 import { redactError } from '../../diagnostics/redaction.js';
 import { createRawTcpRelay, type RelayConfig } from './raw.js';
+import type { CandidatePlayEvent } from '../observer/candidate-play.js';
+
+export type RelayCandidateEvent = (CandidatePlayEvent | { kind: 'session-open' | 'session-close'; sessionEpoch: string }) & { observerEpoch: string };
 
 /**
  * Relay child entry. Started by the local supervisor via child_process fork. It owns only the
@@ -22,6 +25,8 @@ export type RelayEntryConfig = RelayConfig & {
     maxSessions?: number;
     limits?: Partial<ObserverHostLimits>;
     readyTimeoutMs?: number;
+    /** Explicit unverified 26.3 observation channel. Never grants control. */
+    candidatePlay?: boolean;
   };
 };
 
@@ -35,6 +40,7 @@ type RelayIpc = {
 export type RelayObserverPublisher = {
   /** Forward one observer event, coalescing observations while the IPC channel is unavailable. */
   event(event: ObserverEvent): void;
+  candidate(event: RelayCandidateEvent): void;
   /** Retry a pending coalesced gap; called from the bounded heartbeat, never per chunk. */
   flushGap(): void;
   pending(): { dropped: number } | undefined;
@@ -93,6 +99,9 @@ export function createRelayObserverPublisher(
       if (send('observer', withIdentity(event))) return;
       recordDrop();
     },
+    candidate(event) {
+      if (pressure || !send('candidate-play', event)) recordDrop();
+    },
     flushGap() {
       if (!pressure) return;
       if (sendGap(pressure.dropped)) pressure = undefined;
@@ -135,11 +144,21 @@ export async function runRelayEntry(
     }
     const host = new ObserverWorkerHost({
       createWorker: options.createWorker,
+      suppressCandidateChat: true,
       onEvent: event => {
         if (observer !== host || !activeSessions.has(event.sessionEpoch) || awaitingReconnect.has(event.sessionEpoch)) return;
         if (event.kind === 'observer_gap' && event.gap.scope === 'global') awaitingReconnect.add(event.sessionEpoch);
         publisher.event(event);
       },
+      ...(observerConfig?.candidatePlay === true ? { onCandidatePlay: (event: CandidatePlayEvent) => {
+        if (observer !== host || !observerEpoch || !activeSessions.has(event.sessionEpoch) || awaitingReconnect.has(event.sessionEpoch)) return;
+        // Server chat can echo credentials. Keep free-form text inside the observer until
+        // the authenticated action broker can classify and redact it in the correct scope.
+        const safeEvent = event.kind === 'play-packet' && event.result.status === 'decoded'
+          ? { ...event, result: { ...event.result, events: event.result.events.filter(item => item.domain !== 'chat') } }
+          : event;
+        publisher.candidate({ ...safeEvent, observerEpoch });
+      } } : {}),
       onFailure: reason => {
         if (observer !== host) return;
         for (const epoch of activeSessions) awaitingReconnect.add(epoch);
@@ -198,12 +217,16 @@ export async function runRelayEntry(
       try { if (!awaitingReconnect.has(relaySessionEpoch)) observer?.attach(direction, chunk, relaySessionEpoch); } catch { /* never block forwarding */ }
     },
     onSessionClose: relaySessionEpoch => {
+      if (observerConfig?.candidatePlay && observerEpoch) publisher.candidate({ kind: 'session-close', sessionEpoch: relaySessionEpoch, observerEpoch });
       activeSessions.delete(relaySessionEpoch);
       awaitingReconnect.delete(relaySessionEpoch);
       try { observer?.closeSession(relaySessionEpoch); } catch { /* never block teardown */ }
     },
   });
-  const unsubscribeSessions = relay.onSession(session => { activeSessions.add(session.sessionEpoch); });
+  const unsubscribeSessions = relay.onSession(session => {
+    activeSessions.add(session.sessionEpoch);
+    if (observerConfig?.candidatePlay && observerEpoch) publisher.candidate({ kind: 'session-open', sessionEpoch: session.sessionEpoch, observerEpoch });
+  });
   try { await relay.start(); }
   catch (error) {
     await stopObserver();
@@ -221,7 +244,7 @@ export async function runRelayEntry(
     publisher.flushGap();
     try { ipc.send({
       type: 'event', protocolVersion: 1, sessionEpoch, event: 'relay-state',
-      payload: { sessions: relay.sessions().length, quota: relay.quota(), observer: observerState() },
+      payload: { sessions: relay.sessions().length, listenPort: relay.address.port, quota: relay.quota(), observer: observerState() },
     }); } catch { /* disconnect owns shutdown */ }
   }, config.heartbeatMs ?? 250);
 

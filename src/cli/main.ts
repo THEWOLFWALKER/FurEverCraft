@@ -26,6 +26,7 @@ import { spawnBridgeServiceProcess } from '../bridge/service/spawn.js';
 import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
 import { runPlayReplay } from './play-replay.js';
 import { createLoopbackPlayer } from '../fixtures/loopback-player.js';
+import { createClientOfflineBridge } from '../bridge/client-offline.js';
 
 /**
  * Credentials must never arrive as argv values: they are visible in process listings and shell
@@ -378,7 +379,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       printJson(output, { commands: [
         'help', 'status', 'doctor', 'pair <code>',
         'goal show [id]', 'goal set <id> <text>', 'goal revise <id> <revision> <change>',
-        'message <text>', 'chat <text>', 'pause', 'resume', 'recover', 'stop', 'save',
+        'message <text>', 'chat <text>', 'arm', 'disarm', 'pause', 'resume', 'recover', 'stop', 'save',
         'cancel <executionId>', 'executions', 'effects [executionId]', 'events [cursor] [limit]',
         'places', 'provider', 'capabilities', 'config',
         'subscribe [cursor]', 'disconnect', 'reconnect', 'stream',
@@ -443,7 +444,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       if (!text) throw new Error(`usage: ${verb} <text>`);
       printJson(output, (await postCommand(verb, { text })).body); return {};
     }
-    if (['pause', 'resume', 'recover', 'stop', 'save'].includes(verb)) { printJson(output, (await postCommand(verb, {})).body); return {}; }
+    if (['arm', 'disarm', 'pause', 'resume', 'recover', 'stop', 'save'].includes(verb)) { printJson(output, (await postCommand(verb, {})).body); return {}; }
     if (verb === 'cancel') {
       if (!subverb) throw new Error('usage: cancel <executionId>');
       printJson(output, (await postCommand('cancel', { executionId: subverb })).body); return {};
@@ -541,6 +542,10 @@ export async function runServe(options: { db?: string; host?: string; port?: str
   const host = options.host ?? '127.0.0.1';
   const profile = options.profile ?? profileConfig?.profile ?? 'simulated';
   const pairing = options.pairing ?? true;
+  if (profile === 'client-offline' && (host !== '127.0.0.1' || !pairing)) throw new Error('client-offline-requires-paired-loopback-control');
+  if (profile !== 'client-offline' && profileConfig && Object.keys(profileConfig).some(key => key !== 'profile' && key !== 'allowModelNetwork')) {
+    throw new Error('client-offline-config-requires-client-offline-profile');
+  }
   const isTty = process.stdout.isTTY === true;
   const codes = resolveServePairingCode({ pairing, isTty, explicit: options.pairingCode ?? process.env.MINECRAFT_AGENT_PAIRING_CODE });
   const cliBearer = options.cliBearer ?? process.env.MINECRAFT_AGENT_CLI_TOKEN;
@@ -560,9 +565,11 @@ export async function runServe(options: { db?: string; host?: string; port?: str
     throw new Error('invalid-loopback-player-disconnect-step');
   }
   if (options.fixtureAutoReconnect && !options.loopbackPlayer) throw new Error('fixture-auto-reconnect-requires-loopback-player');
+  const clientOffline = profile === 'client-offline' ? createClientOfflineBridge(profileConfig) : undefined;
   const runtime = options.loopbackPlayer ? createLoopbackPlayer(db, { disconnectOnWalk, autoReconnect: options.fixtureAutoReconnect }).runtime : createRuntime({
     profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', db,
     allowModelNetwork, modelProvider: provider, model: options.model, baseUrl: options.baseUrl, apiKey,
+    ...clientOffline,
   });
   let server: ReturnType<typeof createControlServer> | undefined;
   try {
@@ -592,7 +599,10 @@ export async function runServe(options: { db?: string; host?: string; port?: str
       process.once('SIGTERM', finish);
     });
   } finally {
-    try { await server?.close(); } finally { await runtime.close(); }
+    try { await server?.close(); } finally {
+      const shutdown = await runtime.close();
+      if (!shutdown.complete) throw new Error(`runtime-shutdown-uncertain:${shutdown.uncertain.join(',')}`);
+    }
   }
 }
 
@@ -850,14 +860,15 @@ export type DoctorCommandOptions = { profile?: string; db?: string; generatedAt?
 
 /**
  * Assemble the requested profile and report what it actually has. A profile that
- * cannot be assembled (for example client-offline with no real body) is reported
- * as unavailable with the real reason instead of a static optimistic answer.
+ * cannot be assembled is reported as unavailable with its real reason. Client
+ * diagnostics use the same composition as serve with external capabilities disabled.
  */
 export function runDoctorCommand(options: DoctorCommandOptions = {}): DoctorReport {
   const profile = options.profile ?? 'simulated';
   let runtime: ReturnType<typeof createRuntime> | undefined;
   try {
-    runtime = createRuntime({ profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', ...(options.db ? { db: options.db } : {}) });
+    runtime = createRuntime({ profile: profile as 'simulated' | 'simulated-3d' | 'client-offline',
+      ...(options.db ? { db: options.db } : {}), ...(profile === 'client-offline' ? createClientOfflineBridge() : {}) });
     return collectDoctorReport(runtime, options.generatedAt === undefined ? {} : { generatedAt: options.generatedAt });
   } catch (error) {
     return unavailableDoctorReport({

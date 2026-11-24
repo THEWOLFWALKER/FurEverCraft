@@ -282,6 +282,7 @@ export class ProviderRequestRunner {
     let timedOut = false;
     const deadline = setTimeout(() => { timedOut = true; own.abort(); }, this.options.timeoutMs);
     let release: (() => void) | undefined;
+    let activeRequest: Promise<T> | undefined;
     let attempt = 0;
     try {
       release = this.shared.tryAcquire() ?? await this.shared.acquire(own.signal);
@@ -289,7 +290,11 @@ export class ProviderRequestRunner {
         if (externalSignal?.aborted) throw abortError();
         if (own.signal.aborted) throw abortError();
         try {
-          const result = await raceAbort(fn(own.signal), own.signal);
+          const request = fn(own.signal);
+          activeRequest = request;
+          const clear = () => { if (activeRequest === request) activeRequest = undefined; };
+          void request.then(clear, clear);
+          const result = await raceAbort(request, own.signal);
           if (externalSignal?.aborted) throw abortError();
           return result;
         } catch (error) {
@@ -316,7 +321,10 @@ export class ProviderRequestRunner {
       externalSignal?.removeEventListener('abort', relay);
       this.shared.unregister(own);
       this.requests.delete(own);
-      release?.();
+      // A transport that ignores abort still occupies its physical concurrency slot.
+      // Its caller gets the deadline error, but new requests cannot pile up behind it.
+      if (release && activeRequest) void activeRequest.then(release, release);
+      else release?.();
     }
   }
 }

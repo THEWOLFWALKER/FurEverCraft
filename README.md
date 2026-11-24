@@ -24,7 +24,7 @@ npm run test:offline -- --maxWorkers=1 --minWorkers=1
 ## 当前实现与待完成
 
 - 已有框架：版本兼容 registry/port、候选 bundle、撤权和停机、模型上下文注入与 compact、工具结果配对、模型请求重试及控制台。验证以 [当前进度](PROGRESS.md) 为准。
-- 待完成：S01–S09 剩余迁移以进度表为准。协议上已有只读 PLAY 离线回放和三维观测接线。生产侧仍需完整的 26.3 注册表与区块基线、持续位姿观测、正式客户端装配和 Motor 输入校准。
+- `client-offline` 已有统一的只读启动入口。候选协议从受监督的 relay 进入隔离投影，未验证的身体、输入和动作在控制面保持不可用。生产能力与其证据见[当前进度](PROGRESS.md)。
 
 现有界面语言为英文，保持一致，不另造营销首页。按用户 frontend-design-style 保留蓝白克制视觉、信息层级、未知计数、状态色、焦点与 reduced-motion。前端已类型检查/构建与展示逻辑验证，**未做浏览器视觉验收**。
 
@@ -56,6 +56,7 @@ npm run cli -- bridge --mode inspect --config configs/client-offline.example.jso
 npm run cli -- bridge --mode play-replay --input configs/java-26.3-play-replay.fixture.json
 npm run serve -- --loopback-player --no-pairing
 npm run serve -- --profile simulated --config configs/serve-offline.example.json
+npm run serve -- --profile client-offline --config configs/client-offline.example.json
 npm run cli -- attach --url http://127.0.0.1:3000
 ```
 
@@ -70,7 +71,14 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - `serve --loopback-player` 使用本地 TCP 双端夹具、观察 worker、固定三维地形、脚本模型和假 helper。默认数据库为 `:memory:`。启动后用控制台发送 `message walk 0 3`，或用 `goal set walk-test walk 0 3` 保存目标。坐标是夹具中的 x/z，范围为 0–5。可通过 `chat hello` 验证普通聊天，或通过 `message gather stone` 采集夹具里的石块。首次连接使用夹具凭据模拟注册，重连模拟登录。
 - 加上 `--fixture-disconnect-on-walk 2` 可在第二次走路派发后切断回环连接。等待状态显示 disconnected 后执行 `recover`，已保存目标会在新连接上重新规划，旧执行可以在 `executions` 中查看。程序限制此夹具在 `127.0.0.1` 的 simulated 模式启动。
 - 若同时指定 `--fixture-auto-reconnect`，回环夹具会按有限的退避预算重连，无需手动发送 `recover`。
+- 已装配的会话适配器把连接与首份可信观测限制在 15 秒内，结束阶段有 2 秒期限。失去当前观测时，旧输入不得继续；卡住的适配器在真正结束前不与新会话重叠。模型请求共享队列及重试预算，供应商挂起时保留并发占位直到请求结束，已派发的游戏动作继续按回执对账。
 - 有持久化数据库和异步控制资源的 Runtime 在启动时记录停机围栏。停机证据不足的库拒绝新 Runtime 接管。可以用只读 `status --db <path>` 查看围栏状态。
+
+### 原版客户端诊断
+
+`client-offline` 的 HTTP 控制台只绑定 `127.0.0.1`，并要求配对。示例配置关闭上游，直接运行可检查只读服务和门禁。`attach` 的 `arm`、`disarm` 与网页共用同一授权决策。当前 `arm` 会返回缺少经验证的身体和输入校准。`doctor --profile client-offline` 使用同一装配，保持外部开关关闭。
+
+仅在已有授权的目标配置中，显式开启 `allowMinecraftUpstream` 并填写 `targetHost`/`targetPort` 后才启动 relay。`observeCandidate: true` 启用候选诊断；它只显示锚点、等待或缺口状态，不发布坐标或聊天内容。`windowsHelper` 可配置仓库内固定的 `native/windows/FurEverCraft.Helper.ps1`、`heartbeatIntervalMs: 250` 和 `dryRun: true`；该路径验证原生文件哈希并禁用原生输入。`allowOsInput` 和 `allowScreenCapture` 保持关闭。
 
 ## 配置模型供应商
 
@@ -85,7 +93,7 @@ npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research
 npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json --db /path/to/runtime.sqlite --publish
 ```
 
-补齐引用后的 30 文件样本可额外传入 `--recheck docs/research/26.3-evidence-recheck-2026-11-24.json`，按固定哈希核对新增文件。原始样本的来源记录在[接口核验记录](docs/research/agent-runtime-context-compat-2026-11-22.md)。
+复现 30 文件样本时，按复核清单中每项的 `immutable_url` 获取原始字节，放到样本根目录下的 `path`，检查长度和 SHA-256。导入时加上 `--recheck docs/research/26.3-evidence-recheck-2026-11-24.json`。发布需要已初始化的数据库。可以先用 `npm run doctor -- --db /path/to/runtime.sqlite` 初始化临时库，再运行两次发布，核对 release ID 和 3,344 条事实是否一致。[原始样本清单](docs/research/26.3-evidence-recheck-2026-11-24.json)
 
 ## 当前进度与验证
 

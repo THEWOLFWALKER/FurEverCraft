@@ -53,10 +53,11 @@ type SpawnedServe = {
 };
 
 /** Spawn the public CLI exactly as an operator would, with globals before the subcommand. */
-function startServe(globalArgs: string[], serveArgs: string[]): SpawnedServe {
+function startServe(globalArgs: string[], serveArgs: string[], env?: NodeJS.ProcessEnv): SpawnedServe {
   const child = spawn(process.execPath, [cliMain, ...globalArgs, 'serve', ...serveArgs], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...env },
   });
   children.add(child);
   let stdout = '';
@@ -240,7 +241,113 @@ describe('Round 4 — default bridge command is runnable', () => {
   }, 30_000);
 });
 
+it('runs the client-offline serve relay and fences the candidate body across IPC and disconnect', async () => {
+  const config = join(tempDir(), 'client.json');
+  const upstream = net.createServer();
+  await listen(upstream);
+  const sockets: net.Socket[] = [];
+  const token = 'loopback-cli-test-bearer';
+  const auth = { authorization: `Bearer ${token}` };
+  writeFileSync(config, JSON.stringify({ profile: 'client-offline', targetHost: '127.0.0.1',
+    targetPort: (upstream.address() as AddressInfo).port, listenPort: 0, allowMinecraftUpstream: true, observeCandidate: true }));
+  const serving = startServe([], ['--config', config, '--db', ':memory:', '--port', '0'], {
+    MINECRAFT_AGENT_PAIRING_CODE: 'candidate-fixture-pairing', MINECRAFT_AGENT_CLI_TOKEN: token,
+  });
+  try {
+    const { listening: url } = await serving.ready;
+    async function stateWhere(check: (status: any) => boolean) {
+      const deadline = Date.now() + 4_000;
+      let status: any;
+      do {
+        const response = await fetch(url + '/api/v1/status', { headers: auth });
+        expect(response.ok).toBe(true);
+        status = await response.json();
+        if (check(status)) return status;
+        await delay(20);
+      } while (Date.now() < deadline);
+      throw new Error('client-offline-status-timeout: ' + JSON.stringify(status));
+    }
+    const ready = await stateWhere(status => Number.isInteger(status.bridgeStatus?.observer?.listenPort));
+    const incoming = once(upstream, 'connection');
+    const client = net.connect(ready.bridgeStatus.observer.listenPort, '127.0.0.1');
+    sockets.push(client);
+    const [server] = await incoming as [net.Socket];
+    sockets.push(server);
+    async function transfer(from: net.Socket, to: net.Socket, bytes: Buffer) {
+      const data = (async () => {
+        let observed = Buffer.alloc(0);
+        while (observed.length < bytes.length) {
+          const [chunk] = await once(to, 'data') as [Buffer];
+          observed = Buffer.concat([observed, chunk]);
+        }
+        return observed;
+      })();
+      from.write(bytes);
+      expect(await data).toEqual(bytes);
+    }
+    const hello = Buffer.from('08008906017863dd0213000178' + '00'.repeat(16), 'hex');
+    const success = Buffer.from('2402' + '00'.repeat(16) + '017800' + '00'.repeat(16), 'hex');
+    const finish = Buffer.from('0103', 'hex');
+    await transfer(client, server, hello);
+    await transfer(server, client, success);
+    await transfer(client, server, finish);
+    await transfer(server, client, finish);
+    await transfer(client, server, finish);
+    await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-anchor');
+    const correction = Buffer.from('3e4942bfe00000000000004050000000000000bff8000000000000' + '00'.repeat(24) + '42b400000000000000000000', 'hex');
+    const confirm = Buffer.from('220042bfe00000000000004050000000000000bff800000000000042b4000000000000', 'hex');
+    await transfer(server, client, correction);
+    await transfer(client, server, confirm);
+    const candidate = await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'candidate-anchor');
+    expect(candidate).toMatchObject({ state: 'read-only', observation: { source: 'unknown', gap: true }, gameInput: { allowed: false } });
+    expect(candidate.body).toBeUndefined();
+    const arm = await fetch(url + '/api/v1/commands', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'unverified-arm', command: 'arm', payload: {} }) });
+    expect(await arm.json()).toMatchObject({ state: 'rejected', result: { allowed: false, reasons: expect.arrayContaining(['verified-26.3-body-unavailable']) } });
+    // The same socket survives opaque chat bytes without exposing secret text in APIs or logs.
+    const text = Buffer.from('this could be an echoed password');
+    await transfer(server, client, Buffer.concat([Buffer.from([text.length + 5, 0x7c, 8, 0, text.length]), text, Buffer.from([0])]));
+    expect(JSON.stringify(await stateWhere(status => status.state === 'read-only'))).not.toContain(text.toString());
+    client.destroy(); server.destroy();
+    await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-play');
+    expect(serving.stderr()).not.toContain(text.toString());
+  } finally {
+    sockets.forEach(socket => socket.destroy());
+    await stopChild(serving.child);
+    await closeServer(upstream);
+  }
+}, 20_000);
+
 describe('offline protocol player through the public serve entry point', () => {
+  it('restores a saved goal from SQLite and plans against a fresh body after restarting serve', async () => {
+    const db = join(tempDir(), 'restart.sqlite');
+    const start = () => startServe([], ['--loopback-player', '--no-pairing', '--port', '0', '--db', db]);
+    const first = start();
+    const firstUrl = (await first.ready).listening;
+    const post = async (command: string, payload: object) => {
+      const response = await fetch(firstUrl + '/api/v1/commands', { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestId: `restart-${command}`, command, payload }) });
+      expect(response.ok).toBe(true);
+      return response.json();
+    };
+    expect(await post('pause', {})).toMatchObject({ state: 'terminal' });
+    expect(await post('goal.set', { goalId: 'persisted', text: 'walk 0 2' })).toMatchObject({ state: 'terminal' });
+    expect(await fetch(firstUrl + '/api/v1/executions').then(response => response.json())).toEqual([]);
+    await stopChild(first.child);
+    const second = start();
+    const secondUrl = (await second.ready).listening;
+    let executions: any[] = [];
+    for (let attempt = 0; attempt < 100; attempt++) {
+      executions = await fetch(secondUrl + '/api/v1/executions').then(response => response.json());
+      if (executions.some(item => item.status === 'succeeded')) break;
+      await delay(30);
+    }
+    expect(executions).toEqual([expect.objectContaining({ goalId: 'persisted', status: 'succeeded' })]);
+    const state = await fetch(secondUrl + '/api/v1/status').then(response => response.json());
+    expect(state.body).toMatchObject({ source: 'simulated', x: 0.5 });
+    expect(Math.abs(state.body.z - 2.5)).toBeLessThanOrEqual(0.25);
+  }, 20_000);
+
   it('automatically reconnects the fixture and starts a new attempt on the same goal', async () => {
     const serving = startServe([], [
       '--loopback-player', '--fixture-disconnect-on-walk', '1', '--fixture-auto-reconnect', '--no-pairing', '--port', '0',

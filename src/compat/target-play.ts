@@ -1,9 +1,10 @@
 import type { PacketDecodeResult, ProtocolFrame, CanonicalObservation } from './ports.js';
+import { readNetworkNbt } from './target-registry-data.js';
 
 /** PLAY subset from the hash-locked 26.3 candidate in target-lifecycle.ts. */
 export const TARGET_PLAY_LAYOUTS = [
   'clientbound:08/block_change', 'clientbound:26/unload_chunk', 'clientbound:49/position',
-  'clientbound:2e/map_chunk_without_block_entities',
+  'clientbound:2e/map_chunk', 'clientbound:32/login', 'clientbound:54/respawn', 'clientbound:6a/update_health',
   'clientbound:56/multi_block_change', 'clientbound:78/start_configuration',
   'clientbound:6e/set_player_inventory', 'clientbound:7c/system_chat_literal',
   'serverbound:00/teleport_confirm', 'serverbound:1e/position', 'serverbound:1f/position_look',
@@ -36,6 +37,13 @@ export class PacketReader {
     );
   }
   varInt() { return this.unsignedVar(31); }
+  signedVarInt() { return this.unsignedVar(32) | 0; }
+  boolean() { const value = this.byte(); if (value > 1) throw new Error('invalid-boolean'); return value === 1; }
+  identifier() {
+    const value = this.text(this.varInt());
+    if (!/^[a-z0-9_.-]+:[a-z0-9_./-]+$/.test(value)) throw new Error('invalid-resource-identifier');
+    return value;
+  }
   /** A packed section record has a non-negative 31-bit state ID and a 12-bit local position. */
   sectionRecord() { return this.unsignedVar(43); }
   private unsignedVar(bits: number) {
@@ -68,6 +76,18 @@ const omitted = (dependency: string, affectedDomains: string[]): PacketDecodeRes
   ({ status: 'unsupported', dependency, affectedDomains });
 
 type Payload = Pick<CanonicalObservation, 'domain' | 'kind' | 'payload'>;
+
+// These are confirmed IDs from the pinned map. Leave payloads opaque, and degrade
+// only the relevant projection. Unclassified server packets still invalidate all.
+const opaqueClientbound = new Map<string, Set<number>>([
+  ['entities', new Set([0x01, 0x02, 0x19, 0x22, 0x23, 0x2b, 0x36, 0x37, 0x38, 0x39, 0x46, 0x47, 0x4e, 0x4f, 0x55, 0x65, 0x68, 0x76, 0x7b, 0x7f, 0x80, 0x87])],
+  ['inventory', new Set([0x11, 0x12, 0x13, 0x14, 0x2a, 0x35, 0x3b, 0x3c, 0x40, 0x62, 0x6b])],
+  ['chat', new Set([0x1f, 0x21, 0x42])],
+]);
+const opaqueMetadata = new Set([0x03, 0x04, 0x05, 0x06, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+  0x0f, 0x10, 0x16, 0x17, 0x28, 0x29, 0x30, 0x31, 0x33, 0x34, 0x3e, 0x3f, 0x43, 0x44, 0x4b, 0x4c,
+  0x4d, 0x50, 0x53, 0x57, 0x58, 0x59, 0x60, 0x61, 0x63, 0x64, 0x69, 0x6c, 0x6f, 0x70, 0x71, 0x72,
+  0x73, 0x74, 0x75, 0x77, 0x79, 0x7d, 0x7e, 0x85, 0x88, 0x89, 0x8b, 0x8c]);
 
 /** 26.3 inherits fixed-length packed words and the separate fluid count from 26.1. */
 function readPalette(reader: PacketReader, entries: number, minimum: number, maximum: number): Uint32Array {
@@ -111,7 +131,13 @@ function readChunk(reader: PacketReader): Payload | PacketDecodeResult {
   const size = reader.varInt();
   if (size > 384 * 1024) throw new Error('chunk-data-too-large');
   const chunkData = reader.slice(size);
-  if (reader.varInt() !== 0) return omitted('26.3-chunk-block-entities-not-enabled', ['blocks']);
+  const entities = reader.varInt();
+  if (entities > 1024 || reader.remaining > 512 * 1024) throw new Error('chunk-block-entities-outside-budget');
+  for (let index = 0; index < entities; index++) {
+    reader.skip(3); // Packed local x/z plus i16 y.
+    reader.varInt();
+    readNetworkNbt(reader); // Inventory and other block entity contents stay opaque.
+  }
   for (let index = 0; index < 4; index++) {
     const maskBytes = reader.varInt();
     if (maskBytes > 32) throw new Error('chunk-light-mask-too-large');
@@ -135,8 +161,47 @@ function readChunk(reader: PacketReader): Payload | PacketDecodeResult {
   return { domain: 'blocks', kind: 'blocks.column', payload: { x, z, sections } };
 }
 
+function spawnDimension(reader: PacketReader) {
+  const dimensionType = reader.varInt();
+  const dimension = reader.identifier();
+  reader.skip(8); // The hashed world seed is not needed for observation.
+  const mode = reader.byte();
+  const previous = reader.byte();
+  if (mode > 3 || (previous > 3 && previous !== 255)) throw new Error('invalid-spawn-gamemode');
+  reader.boolean();
+  reader.boolean();
+  if (reader.boolean()) { reader.identifier(); reader.skip(8); }
+  reader.varInt();
+  reader.signedVarInt();
+  return { dimension, dimensionType };
+}
+
 function readClientbound(reader: PacketReader, id: number): Payload | PacketDecodeResult {
   switch (id) {
+    case 0x32: {
+      reader.i32();
+      reader.boolean();
+      const worldCount = reader.varInt();
+      if (worldCount > 128) throw new Error('world-count-too-large');
+      for (let i = 0; i < worldCount; i++) reader.identifier();
+      for (let i = 0; i < 3; i++) reader.varInt();
+      for (let i = 0; i < 3; i++) reader.boolean();
+      const payload = spawnDimension(reader);
+      reader.boolean();
+      reader.boolean();
+      return { domain: 'lifecycle', kind: 'lifecycle.join-world', payload };
+    }
+    case 0x54: {
+      const payload = spawnDimension(reader);
+      if (reader.byte() > 3) throw new Error('invalid-respawn-flags');
+      return { domain: 'lifecycle', kind: 'lifecycle.respawn', payload };
+    }
+    case 0x6a: {
+      const health = reader.f32();
+      reader.varInt();
+      reader.f32();
+      return { domain: 'lifecycle', kind: 'lifecycle.health', payload: { dead: health <= 0 } };
+    }
     case 0x08: {
       const packed = reader.u64();
       return { domain: 'blocks', kind: 'blocks.delta', payload: { cells: [
@@ -189,9 +254,13 @@ function readClientbound(reader: PacketReader, id: number): Payload | PacketDeco
     }
     case 0x2e: return readChunk(reader);
     case 0x20:
-    case 0x32:
-    case 0x54: return omitted('26.3-play-lifecycle-layout-not-enabled', ['position', 'blocks', 'lifecycle']);
-    default: return omitted('26.3-play-packet-layout-not-enabled', ['all']);
+    case 0x84: return omitted('26.3-play-lifecycle-layout-not-enabled', ['lifecycle']);
+    case 0x24: return omitted('26.3-explosion-layout-not-enabled', ['position', 'blocks']);
+    case 0x25: return omitted('26.3-transient-block-layout-not-enabled', ['blocks']);
+    default: {
+      for (const [domain, known] of opaqueClientbound) if (known.has(id)) return omitted('26.3-opaque-packet', [domain]);
+      return omitted('26.3-play-packet-layout-not-enabled', opaqueMetadata.has(id) ? [] : ['all']);
+    }
   }
 }
 
