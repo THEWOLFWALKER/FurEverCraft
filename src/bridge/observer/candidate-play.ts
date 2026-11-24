@@ -161,8 +161,9 @@ export class CandidatePlayStream {
     if (result.status === 'decoded') {
       for (const event of result.events) {
         if (event.kind === 'blocks.delta' && Array.isArray(event.payload.cells)) this.emittedCells += event.payload.cells.length;
+        if (event.kind === 'blocks.column' && Array.isArray(event.payload.sections)) this.emittedCells += event.payload.sections.length * 4096;
       }
-      if (this.emittedCells > 8192) throw new Error('candidate-cell-burst');
+      if (this.emittedCells > 32 * 4096) throw new Error('candidate-cell-burst');
     }
     this.publish({
       kind: 'play-packet', source: 'synthetic', sessionEpoch: this.sessionEpoch, phaseGeneration: this.generation,

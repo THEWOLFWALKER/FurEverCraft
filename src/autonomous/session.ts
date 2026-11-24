@@ -27,14 +27,19 @@ export class AuthCoordinator {
   private readonly requireObservedPrompt: boolean;
   private readonly now: () => number;
   constructor(private readonly templates: readonly AuthTemplate[] = [], policy: AuthPolicy = {}) {
-    this.maxAttempts = Math.max(1, policy.maxAttempts ?? 3);
+    const maxAttempts = policy.maxAttempts ?? 3;
+    this.maxAttempts = Number.isSafeInteger(maxAttempts) && maxAttempts > 0 ? maxAttempts : 3;
     this.requireObservedPrompt = policy.requireObservedPrompt ?? true;
     this.now = policy.now ?? (() => Date.now());
   }
   get attemptCount() { return this.attempts; }
   get blocked() { return this.blockedReason !== undefined; }
-  match(prompt: string) { return this.templates.find(template => template.allowed && template.promptPattern.test(prompt)); }
+  match(prompt: string) {
+    return this.templates.find(template => template.allowed && new RegExp(template.promptPattern).test(prompt));
+  }
   observe(prompt: string, secretRef?: SecretRef): AuthDecision {
+    this.last = undefined;
+    if (!this.blockedReason && this.attempts >= this.maxAttempts) this.blockedReason = 'attempt-budget-exhausted';
     if (this.blockedReason) return { status: 'blocked', reason: this.blockedReason, attempts: this.attempts };
     if (this.requireObservedPrompt && (typeof prompt !== 'string' || prompt.trim().length === 0)) return { status: 'waiting-observation', reason: 'no-observed-prompt', attempts: this.attempts };
     const template = this.match(prompt);

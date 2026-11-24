@@ -95,7 +95,7 @@ export function missingSkillCapability(body: ClientBridgeCapabilities, skillId: 
     case 'gather_blocks': return body.digBlock && body.adjacentBlock ? undefined : 'gather-capability-unavailable';
     case 'collect_nearby': return body.collectNearby ? undefined : 'collection-capability-unavailable';
     case 'return_to_place': return body.findPlace ? undefined : 'place-navigation-capability-unavailable';
-    case 'send_chat': return body.dispatchChat ? undefined : 'chat-dispatch-unavailable';
+    case 'send_chat': return body.dispatchChatAsync || body.dispatchChat ? undefined : 'chat-dispatch-unavailable';
     // The public navigate_to tool requires world x/y/z, so it cannot fall back
     // to the planar bridge. A legacy body therefore does not advertise it.
     case 'navigate_to': return 'movement-unavailable';

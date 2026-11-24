@@ -1,6 +1,8 @@
+import { resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createModelContextProvider } from '../agent/model-context.js';
-import { createTargetRegistry } from '../compat/target.js';
-import type { AdapterRegistry, ResolvedBundle } from '../compat/registry.js';
+import { createTargetRegistry, TARGET_BUNDLE_ID, TARGET_GAME } from '../compat/target.js';
+import type { AdapterRegistry, BundleManifest, ResolvedBundle } from '../compat/registry.js';
 import { FakeClientBridge } from '../bridge/fake/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import { SQLiteStore } from '../persistence/store.js';
@@ -51,6 +53,8 @@ export type RuntimeDependencies = {
 export type RuntimeFactoryOptions = {
   adapterRegistry?: AdapterRegistry;
   gameBundleId?: string;
+  /** Trusted composition may select another exact version together with its registered bundle. */
+  gameVersion?: Readonly<Omit<BundleManifest['game'], 'edition'>>;
   profile?: RuntimeProfile;
   db?: string;
   clock?: Clock;
@@ -81,6 +85,8 @@ export type RuntimeFactoryOptions = {
   bridgeService?: { service: BridgeService; autostart?: boolean };
   /** Connection and observation lifecycle for the same body supplied above. */
   clientLifecycle?: ClientLifecycleAdapter;
+  /** Reconnect managed observations after a lost session. Input authority is independent. */
+  autoReconnect?: boolean;
   /** Whether body input may be dispatched. Defaults to on for the simulated profile only. */
   inputsEnabled?: boolean;
   /** Execution lease/watchdog window in clock milliseconds. */
@@ -244,7 +250,10 @@ function resolveProvider(options: RuntimeFactoryOptions): ResolvedProvider {
 
 export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssembly {
   const profile = options.profile ?? 'simulated';
-  const gameBundle = (options.adapterRegistry ?? createTargetRegistry()).resolve(options.gameBundleId ?? 'java-26.3-candidate', { release: '26.3', protocol: 777, dataVersion: 5023 });
+  const gameBundle = (options.adapterRegistry ?? createTargetRegistry()).resolve(
+    options.gameBundleId ?? TARGET_BUNDLE_ID,
+    options.gameVersion ?? TARGET_GAME,
+  );
   if (!['simulated', 'simulated-3d', 'client-offline', 'unsupported'].includes(profile)) throw new Error(`unknown-profile:${profile}`);
   if (profile === 'unsupported') throw new Error('unsupported-profile');
   const providedBody = options.body ?? options.bridge;
@@ -273,12 +282,17 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
   // An injected persistent store is still one storage path and must be protected by the same
   // cross-process owner lock as a store this factory opens itself.
   const injectedDb = options.store?.db.name;
+  if (injectedDb && options.db && (injectedDb === ':memory:' || options.db === ':memory:'
+    ? injectedDb !== options.db : resolve(injectedDb) !== resolve(options.db))) throw new Error('runtime-store-path-mismatch');
   const dbPath = options.db ?? (injectedDb && injectedDb !== ':memory:' ? injectedDb : ':memory:');
   const ownsStore = options.store === undefined;
   const ownership = dbPath !== ':memory:' ? new RuntimeOwnershipLock(dbPath, options.lockOptions) : undefined;
   // Acquire cross-process ownership before touching the shared store so a second instance fails
   // closed instead of racing migrations. Releasing is only allowed for the record we wrote.
   ownership?.acquire();
+  const shutdown = (bridge as { shutdown?: () => Promise<void> }).shutdown;
+  const bridgeService = options.bridgeService?.service;
+  const persistControlInterlock = Boolean(ownership && (bridgeService || options.clientLifecycle || shutdown || !simulatedProfile));
   let store: SQLiteStore;
   try {
     store = options.store ?? new SQLiteStore(dbPath);
@@ -287,13 +301,16 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     throw error;
   }
   try {
+    if (ownership) {
+      const previous = store.getRuntimeInterlock();
+      if (previous && previous.status !== 'clean') throw new Error('runtime-control-interlock-unclean');
+    }
     // A fresh owner is the only process allowed on this store. Any receipt still pending was
     // written by a dead process, so settle it as unknown before commands can be replayed.
     // A failure here must fail construction (and release ownership) rather than replay accepted.
     store.recoverPendingReceipts();
     const events = options.events ?? new EventHub(1024, store, bridge.context);
     const inputsEnabled = bodyAdapter?.source !== 'synthetic' && (options.inputsEnabled ?? simulatedProfile);
-    const bridgeService = options.bridgeService?.service;
     const sessionSupervisor = new SessionSupervisor(events, options.clientLifecycle, options.maxRecoveryAttempts, async (context, signal) => {
       const identity = leaseContextEpoch(context);
       if (identity !== leaseContextEpoch(bridge.context)) return false;
@@ -306,8 +323,9 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     // closed and a failure re-closes it; the runtime must enforce that state instead of only
     // reporting it. Without an attached service the runtime's own inputs setting is authoritative.
     let closing = false;
+    let recovering = false;
     const observationAvailable = () => !closing && (!sessionSupervisor.managed || sessionSupervisor.state === 'ready');
-    const controlOpen = (): boolean => observationAvailable() && (!sessionSupervisor.managed || session.state === 'running')
+    const controlOpen = (): boolean => !recovering && observationAvailable() && (!sessionSupervisor.managed || session.state === 'running')
       && (!bridgeService || bridgeService.status().admissionOpen)
       && (simulatedProfile || gameBundle.assess(['protocol.decode', 'control.motion']).available);
     const arbiter = new InputArbiter(() => clock.now(), () => leaseContextEpoch(bridge.context));
@@ -372,6 +390,45 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     // Wire the scheduler to the event stream so goal/execution/effect/session events coalesce
     // into a single wake instead of a per-tick model call.
     const unsubscribeScheduler = session.events.subscribe(event => scheduler.observe(event));
+    let started = false;
+    let reconnectAttempts = 0;
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let recovery: Promise<import('./session.js').RecoveryResult> | undefined;
+    function cancelReconnect() {
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    }
+    function scheduleReconnect() {
+      if (!options.autoReconnect || !started || closing || control.stoppingValue || reconnectTimer || recovery
+        || sessionSupervisor.state !== 'disconnected' || reconnectAttempts >= (options.maxRecoveryAttempts ?? 3)) return;
+      const wait = Math.min(2_000, 100 * 2 ** reconnectAttempts);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = undefined;
+        reconnectAttempts++;
+        void recoverRuntime().catch(() => { scheduleReconnect(); });
+      }, wait);
+    }
+    function recoverRuntime(): Promise<import('./session.js').RecoveryResult> {
+      if (closing || control.stoppingValue) return Promise.reject(new Error('runtime-closed'));
+      cancelReconnect();
+      if (recovery) return recovery;
+      recovering = true;
+      recovery = (async () => {
+        if (options.clientLifecycle && sessionSupervisor.state !== 'ready') {
+          const settled = await Promise.race([executor.whenIdle().then(() => true),
+            delay(500, false, { ref: false })]);
+          if (!settled) throw new Error('session-execution-not-settled');
+          if (closing || control.stoppingValue) throw new Error('runtime-closed');
+          if (!await sessionSupervisor.recover()) throw new Error('session-reconnect-unavailable');
+        }
+        if (closing || control.stoppingValue) throw new Error('runtime-closed');
+        const result = session.recover();
+        reconnectAttempts = 0;
+        scheduler.wake('runtime-recovered');
+        return result;
+      })().finally(() => { recovery = undefined; recovering = false; });
+      return recovery;
+    }
     // Control loss in the bridge service (relay/observer/helper death, IPC control loss) must
     // reach the execution layer: admission closes and every active write is aborted, not just
     // reported in the service status. A later explicit armControl is required before new input.
@@ -387,6 +444,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       try { loop.interrupt(); } catch { /* provider cancellation must not prevent body cancellation */ }
       try { executor.cancelAll(`bridge:${event.type}`); } catch { /* cancellation is best effort */ }
       try { lifecycle.humanControl(`bridge:${event.type}`); } catch { /* lifecycle may already be closed */ }
+      scheduleReconnect();
     });
     const dependencies: RuntimeDependencies = { gameBundle, clock, store, events: session.events, get provider() { return currentProvider(); }, body: bridge, nav, motor, ...(bodyAdapter ? { bodyAdapter } : {}) };
     let shutdownPromise: Promise<ShutdownReport> | undefined;
@@ -406,19 +464,11 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
           await sessionSupervisor.start();
           if (closing) throw new Error('runtime-closed');
           session.start();
+          started = true;
           scheduler.wake('runtime-started');
         })().catch(error => { startPromise = undefined; throw error; });
       },
-      async recover() {
-        if (closing) throw new Error('runtime-closed');
-        if (options.clientLifecycle && sessionSupervisor.state !== 'ready') {
-          if (!await sessionSupervisor.recover()) throw new Error('session-reconnect-unavailable');
-        }
-        if (closing) throw new Error('runtime-closed');
-        const result = session.recover();
-        scheduler.wake('runtime-recovered');
-        return result;
-      },
+      recover: recoverRuntime,
       close(): Promise<ShutdownReport> {
         if (shutdownPromise) return shutdownPromise;
         let resolveShutdown!: (report: ShutdownReport) => void;
@@ -426,6 +476,8 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         const uncertain: string[] = [];
         const attempt = (name: string, fn: () => unknown) => { try { fn(); } catch { uncertain.push(name); } };
         closing = true;
+        cancelReconnect();
+        if (persistControlInterlock) attempt('interlock-closing-write-failed', () => store.setRuntimeInterlock('closing'));
         control.beginShutdown();
         unsubscribeScheduler();
         unsubscribeBridgeService?.();
@@ -433,9 +485,9 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         attempt('execution-cancel-failed', () => executor.cancelAll('runtime-close'));
         attempt('lifecycle-cancel-failed', () => lifecycle.humanControl('runtime-close'));
         attempt('provider-cancel-failed', () => loop.stop());
-        const shutdown = (bridge as { shutdown?: () => Promise<void> }).shutdown;
         const finalize = (): ShutdownReport => {
           try {
+            if (persistControlInterlock) store.setRuntimeInterlock('clean');
             if (ownsStore) store.close();
             const released = ownership?.release();
             return released === false ? { complete: false, uncertain: ['ownership-release-failed'] } : { complete: true, uncertain: [] };
@@ -469,7 +521,10 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
           if (bridgeShutdown?.releaseUncertain) uncertain.push('bridge-release-unverified');
           if (bridgeShutdown?.errors.length) uncertain.push(...bridgeShutdown.errors);
           // Unknown cleanup retains DB ownership; another owner must not race old finalizers.
-          if (uncertain.length) return { complete: false, uncertain };
+          if (uncertain.length) {
+            if (persistControlInterlock) attempt('interlock-uncertain-write-failed', () => store.setRuntimeInterlock('uncertain', { reason: uncertain.join(',') }));
+            return { complete: false, uncertain };
+          }
           return finalize();
         })().then(resolveShutdown, () => resolveShutdown({ complete: false, uncertain: [...uncertain, 'unexpected-shutdown-failure'] }));
         return shutdownPromise;
@@ -477,6 +532,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       },
     } as RuntimeAssembly;
     control.attach(assembly);
+    if (persistControlInterlock) store.setRuntimeInterlock('active');
     if (options.bridgeService?.autostart && startBridgeService) void startBridgeService().catch(() => undefined);
     return assembly;
   } catch (error) {

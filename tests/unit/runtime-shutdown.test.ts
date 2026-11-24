@@ -15,6 +15,7 @@ describe('Runtime shutdown owns resources until cleanup settles', () => {
     const runtime = createRuntime({ db, bridge });
     try {
       const closing = runtime.close();
+      expect(runtime.store.getRuntimeInterlock()?.status).toBe('closing');
       expect(runtime.close()).toBe(closing);
       expect(shutdowns).toBe(1);
       expect(runtime.store.db.open).toBe(true);
@@ -41,6 +42,10 @@ describe('Runtime shutdown owns resources until cleanup settles', () => {
         expect(runtime.store.db.open).toBe(true);
         expect(runtime.ownership?.held).toBe(true);
         expect(() => createRuntime({ db })).toThrow('runtime-control-owned');
+        expect(runtime.store.getRuntimeInterlock()?.status).toBe('uncertain');
+        // Isolate recovery from the current process lock, as after a retired owner.
+        expect(runtime.ownership?.release()).toBe(true);
+        expect(() => createRuntime({ db })).toThrow('runtime-control-interlock-unclean');
       } finally {
         done.resolve();
         // Test-only teardown after deliberately unresolved resources; product stays fenced.

@@ -82,8 +82,10 @@ export function runStatusCommand(options: { db?: string }) {
     const ids = store.db.prepare('SELECT goal_id FROM goals ORDER BY goal_id LIMIT 100').all() as { goal_id: string }[];
     const executionIds = store.db.prepare('SELECT execution_id FROM executions ORDER BY execution_id LIMIT 100').all() as { execution_id: string }[];
     const active = store.db.prepare("SELECT 1 FROM goals WHERE status='active' LIMIT 1").get();
+    const interlock = store.getRuntimeInterlock();
     return {
       source: 'sqlite', mode: 'read-only', liveSession: false, state: active ? 'active' : 'idle',
+      ...(interlock ? { controlInterlock: { status: interlock.status, updatedAt: interlock.updatedAt } } : {}),
       goals: ids.map(({ goal_id }) => store.getGoal(goal_id)),
       executions: executionIds.map(({ execution_id }) => store.getExecution(execution_id)),
     };
@@ -532,7 +534,7 @@ export function buildServeStartupDocument(fields: ServeStartupFields, options: {
   return JSON.stringify(redacted);
 }
 
-export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string; loopbackPlayer?: boolean; fixtureDisconnectOnWalk?: string }) {
+export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string; loopbackPlayer?: boolean; fixtureDisconnectOnWalk?: string; fixtureAutoReconnect?: boolean }) {
   const configPath = options.config ? resolve(options.config) : undefined;
   const profileConfig = configPath ? loadProfileConfig(configPath, 'serve') : undefined;
   const db = options.db ?? (options.loopbackPlayer ? ':memory:' : process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent.sqlite');
@@ -557,7 +559,8 @@ export async function runServe(options: { db?: string; host?: string; port?: str
   if (disconnectOnWalk !== undefined && (!options.loopbackPlayer || !Number.isSafeInteger(disconnectOnWalk) || disconnectOnWalk < 1)) {
     throw new Error('invalid-loopback-player-disconnect-step');
   }
-  const runtime = options.loopbackPlayer ? createLoopbackPlayer(db, { disconnectOnWalk }).runtime : createRuntime({
+  if (options.fixtureAutoReconnect && !options.loopbackPlayer) throw new Error('fixture-auto-reconnect-requires-loopback-player');
+  const runtime = options.loopbackPlayer ? createLoopbackPlayer(db, { disconnectOnWalk, autoReconnect: options.fixtureAutoReconnect }).runtime : createRuntime({
     profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', db,
     allowModelNetwork, modelProvider: provider, model: options.model, baseUrl: options.baseUrl, apiKey,
   });
@@ -933,6 +936,7 @@ export function main(argv = process.argv) {
   program.command('serve').option('--db <path>').option('--config <path>', 'strict serve profile config').option('--host <host>', 'bind host', '127.0.0.1').option('--port <port>', 'bind port', '3000')
     .option('--loopback-player', 'run an offline player fixture with synthetic protocol peers and a fake input sink')
     .option('--fixture-disconnect-on-walk <n>', 'drop the local fixture connection on the nth walk dispatch')
+    .option('--fixture-auto-reconnect', 'reconnect the local fixture when its observation stream is lost')
     .option('--no-pairing', 'disable local pairing (loopback-open development mode)')
     .option('--pair-code-file <path>', 'read the fixed pairing code from a file (never argv)')
     .option('--token-file <path>', 'read the CLI bearer token from a file (never argv)')

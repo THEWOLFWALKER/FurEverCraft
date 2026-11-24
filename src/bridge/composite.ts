@@ -58,6 +58,7 @@ export type AuthPolicy = {
   clockSkewMs?: number;
   /** Sources that may drive authentication. Defaults to explicit server/operator prompts. */
   trustedSources?: readonly AuthChallengeSource[];
+  maxAttempts?: number;
 };
 export type CompositeClientBridgeOptions = {
   protocol?: ProtocolObserver;
@@ -86,15 +87,18 @@ export class CompositeClientBridge {
   private closed = false;
   private readonly now: () => number;
   private readonly authPolicy: Required<AuthPolicy>;
+  private readonly authAttempts = new Set<string>();
 
   constructor(private readonly options: CompositeClientBridgeOptions) {
     this.profile = ClientBridgeProfileSchema.parse(options.profile);
     this.now = options.now ?? (() => Date.now());
+    const maxAuthAttempts = options.authPolicy?.maxAttempts ?? 3;
     this.authPolicy = {
       targetServerId: options.authPolicy?.targetServerId ?? this.profile.serverProfileId,
       maxAgeMs: options.authPolicy?.maxAgeMs ?? 300_000,
       clockSkewMs: options.authPolicy?.clockSkewMs ?? 1_000,
       trustedSources: options.authPolicy?.trustedSources ?? DEFAULT_TRUSTED_AUTH_SOURCES,
+      maxAttempts: Math.min(16, Math.max(1, Number.isSafeInteger(maxAuthAttempts) ? maxAuthAttempts : 3)),
     };
     const source = this.profile.profile === 'simulated' ? 'simulated' : options.protocol?.source ?? 'fixture';
     const limitations: string[] = [];
@@ -129,14 +133,18 @@ export class CompositeClientBridge {
    * the executor.
    */
   async authenticate(challenge: AuthChallenge): Promise<AuthDecision> {
-    if (!this.capabilities.authentication) return 'AUTH_AMBIGUOUS';
+    if (this.closed || this.sensitive || !this.capabilities.authentication) return 'AUTH_AMBIGUOUS';
     if (!this.validAuthChallenge(challenge)) return 'AUTH_AMBIGUOUS';
-    const credentials = this.options.credentials!();
-    if (!credentials?.username || !credentials.secret) return 'AUTH_AMBIGUOUS';
+    if (this.authAttempts.has(challenge.evidenceRef) || this.authAttempts.size >= this.authPolicy.maxAttempts) return 'AUTH_AMBIGUOUS';
     this.sensitive = true;
     try {
+      const credentials = this.options.credentials!();
+      if (!credentials?.username || !credentials.secret) return 'AUTH_AMBIGUOUS';
+      this.authAttempts.add(challenge.evidenceRef);
       await this.options.authExecutor!({ action: challenge.kind, credential: credentials });
-      return 'AUTH_REQUIRED';
+      return this.closed ? 'AUTH_AMBIGUOUS' : 'AUTH_REQUIRED';
+    } catch {
+      return 'AUTH_AMBIGUOUS';
     } finally {
       this.sensitive = false;
     }

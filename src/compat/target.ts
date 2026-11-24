@@ -1,10 +1,13 @@
 import { AdapterRegistry, contentDigest, sealManifest, type ComponentFactories, type ComponentKind, type ComponentRef } from './registry.js';
 
+export const TARGET_BUNDLE_ID = 'java-26.3-candidate';
+export const TARGET_GAME = Object.freeze({ edition: 'java', release: '26.3', protocol: 777, dataVersion: 5023 } as const);
+
 /** Candidate identity is registered, but no absent decoder/data/input implementation is fabricated. */
-const component = (kind: ComponentKind): ComponentRef => ({ id: `java-26.3/${kind}`, version: '0.0.0-candidate', digest: contentDigest({ kind, release: '26.3', installed: false }), sources: [] });
+const component = (kind: ComponentKind): ComponentRef => ({ id: `java-${TARGET_GAME.release}/${kind}`, version: '0.0.0-candidate', digest: contentDigest({ kind, release: TARGET_GAME.release, installed: false }), sources: [] });
 export const TARGET_BUNDLE_MANIFEST = sealManifest({
-  manifestVersion: 2, id: 'java-26.3-candidate',
-  game: { edition: 'java', release: '26.3', protocol: 777, dataVersion: 5023 },
+  manifestVersion: 2, id: TARGET_BUNDLE_ID,
+  game: TARGET_GAME,
   domainContract: { major: 1, minor: 0 },
   components: { protocol: component('protocol'), data: component('data'), geometryPhysics: component('geometryPhysics'), clientControl: component('clientControl') },
   capabilities: [

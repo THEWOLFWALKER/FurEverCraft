@@ -31,6 +31,8 @@ describe('FEC-21 AuthChallenge provenance', () => {
     await expect(bridge.authenticate(challenge)).resolves.toBe('AUTH_REQUIRED');
     expect(auth).toHaveBeenCalledOnce();
     expect(auth).toHaveBeenCalledWith({ action: 'login', credential: { username: 'u', secret: 's' } });
+    await expect(bridge.authenticate(challenge)).resolves.toBe('AUTH_AMBIGUOUS');
+    expect(auth).toHaveBeenCalledOnce();
 
     const register = harness({ kind: 'register', source: 'server-register-request', evidenceRef: 'register-prompt:43' });
     await expect(register.bridge.authenticate(register.challenge)).resolves.toBe('AUTH_REQUIRED');

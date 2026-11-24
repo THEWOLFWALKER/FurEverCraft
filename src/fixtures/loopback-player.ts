@@ -19,6 +19,7 @@ import type { BodyAdapter, MotionPlan } from '../motor/contracts.js';
 import type { Pose3D } from '../motor/types.js';
 import { yawDelta } from '../motor/route.js';
 import type { ModelProvider } from '../providers/scripted/index.js';
+import { AuthCoordinator } from '../autonomous/session.js';
 
 const loopback = '127.0.0.1';
 const bytes = (...values: number[]) => Buffer.from(values);
@@ -40,17 +41,26 @@ function position(pose: Pose3D, kind: 'correction' | 'confirm' | 'motion'): Buff
 }
 
 function corridor() {
-  const sections = [{ y: 3, levels: [15], state: 1 }, { y: 4, levels: [0, 1, 2], state: 0 }];
-  return join(sections.map(section => {
-    const header = Buffer.alloc(9);
-    header[0] = 0x56;
-    header.writeBigUInt64BE(BigInt(section.y), 1);
-    const records = [];
-    for (let x = 0; x < 6; x++) for (let z = 0; z < 6; z++) for (const y of section.levels) {
-      records.push(vi((section.state << 12) | (x << 8) | (z << 4) | y));
-    }
-    return compressed(join([header, vi(records.length), ...records]));
-  }));
+  // Two single-value sections starting at section Y=3, with no block entities
+  // or light payloads. The latter domains do not supply collision evidence.
+  const sections = bytes(16, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+  return compressed(join([bytes(0x2e), Buffer.alloc(9), vi(sections.length), sections, Buffer.alloc(7)]));
+}
+
+const ore = { x: 1, y: 64, z: 0 };
+const oreKey = '1,64,0';
+function oreUpdate(present: boolean) {
+  const packed = Buffer.alloc(8);
+  packed.writeBigUInt64BE((1n << 38n) | 64n);
+  return compressed(join([bytes(8), packed, bytes(present ? 2 : 0)]));
+}
+const inventoryUpdate = (count: number) => compressed(count === 0
+  ? bytes(0x6e, 0, 0) : join([bytes(0x6e, 0), vi(count), bytes(1, 0, 0)]));
+function systemChat(text: string) {
+  const value = Buffer.from(text, 'utf8');
+  const length = Buffer.alloc(2);
+  length.writeUInt16BE(value.length);
+  return compressed(join([bytes(0x7c, 8), length, value, bytes(0)]));
 }
 
 async function waitFor(check: () => boolean, signal?: AbortSignal): Promise<void> {
@@ -61,23 +71,34 @@ async function waitFor(check: () => boolean, signal?: AbortSignal): Promise<void
   }
 }
 
-async function transfer(from: Socket, to: Socket, wire: Buffer): Promise<void> {
+const transfers = new WeakMap<Socket, Promise<void>>();
+function transfer(from: Socket, to: Socket, wire: Buffer, signal?: AbortSignal): Promise<void> {
+  const previous = transfers.get(to) ?? Promise.resolve();
+  const job = previous.catch(() => undefined).then(() => compareTransfer(from, to, wire, signal));
+  transfers.set(to, job);
+  return job.finally(() => { if (transfers.get(to) === job) transfers.delete(to); });
+}
+
+async function compareTransfer(from: Socket, to: Socket, wire: Buffer, signal?: AbortSignal): Promise<void> {
   const chunks: Buffer[] = [];
   let length = 0;
   const collect = (chunk: Buffer) => { chunks.push(chunk); length += chunk.length; };
   to.on('data', collect);
   try {
+    signal?.throwIfAborted();
     if (from.destroyed || to.destroyed) throw new Error('fixture-link-closed');
     from.write(wire);
+    // Once written, drain this transfer before the next writer observes the socket.
     await waitFor(() => length >= wire.length || from.destroyed || to.destroyed);
     if (!join(chunks).equals(wire)) throw new Error('fixture-relay-byte-mismatch');
+    signal?.throwIfAborted();
   } finally {
     to.off('data', collect);
   }
 }
 
 /** Local regression device. Neither peer runs Minecraft; all input goes to FakeHelperTransport. */
-export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: number } = {}) {
+export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: number; autoReconnect?: boolean } = {}) {
   const bridge = new FakeClientBridge(12, { context: { serverProfileId: 'loopback-player', accountId: 'fixture' } });
   const clock = new SystemClock();
   const candidate = registerTargetLifecycleCandidate(new AdapterRegistry());
@@ -96,6 +117,12 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
   let pulse: AbortController | undefined;
   let idleRefresh: Promise<void> | undefined;
   let heldKeys: Record<string, boolean> = {};
+  let orePresent = true;
+  let serverCount = 0;
+  let accountRegistered = false;
+  const accountSecret = randomUUID();
+  let observedChat: { text: string; sequence: string } | undefined;
+  let typedText: string | undefined;
 
   const horizontalAxes = () => {
     const radians = pose.yaw * Math.PI / 180;
@@ -128,13 +155,22 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
         projection = new ProtocolBodyProjection({
           context: bridge.context, sessionId, registryEpoch: String(event.phaseGeneration), startAfter: event.startAfter,
           clock, bundle: candidate, synthetic: true, syntheticContinuousMotion: true,
-          syntheticGeometry: { shape: ({ stateId }) => stateId === 0 || stateId === 1
+          syntheticGeometry: { shape: ({ stateId }) => stateId >= 0 && stateId <= 2
             ? { status: 'known', boxes: stateId === 0 ? [] : [[0, 0, 0, 1, 1, 1]], evidenceRefs: ['fixture-corridor'] }
             : { status: 'unknown' } },
+          syntheticBlockName: stateId => stateId === 2 ? 'stone' : undefined,
+          columnLayout: { minSectionY: 3, sectionCount: 2 },
         });
       } else if (event.kind === 'play-packet') {
         const result = projection?.acceptCandidate(event);
         if (result?.status === 'invalid') lose(result.reason);
+        if (result?.status === 'decoded') {
+          for (const update of result.events) {
+            if (update.kind === 'chat.system' && update.payload.actionBar === false && typeof update.payload.text === 'string') {
+              observedChat = { text: update.payload.text, sequence: event.frameSequence };
+            }
+          }
+        }
       } else lose('fixture-phase-retired');
     },
   });
@@ -144,9 +180,10 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     if (request.command === 'getWindowState') return { requestId: request.requestId, ok: true, result: { exists: active, focused: active, visible: active, pid: 1, hwnd: 'fixture' } };
     if (request.command === 'moveRelative') pose.yaw += Number(request.dx);
     if (request.command === 'setHeldInputs') heldKeys = { ...(request.inputs as Record<string, boolean>) };
+    if (request.command === 'typeText') typedText = String(request.text);
     if (request.command === 'releaseOwnedInputs' || request.command === 'shutdown') heldKeys = {};
     return { requestId: request.requestId, ok: true, result: { accepted: true, released: true } };
-  });
+  }, false);
   const helper = new WindowsHelperDriver(transport, true);
   const peek = () => {
     if (!active || !projection) throw new Error('fixture-observation-unavailable');
@@ -157,8 +194,41 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     get context() { return bridge.context; },
     source: 'simulated',
     clock,
+    get inventory() { return projection?.playerSlotCount(0); },
     capabilities: { threeDimensional: true, walk: true, turn: true, stop: true, jump: 'none', jumpMaxRise: 0, stepUp: false, controlledDrop: false },
     peek,
+    async findBlock(block) {
+      const cell = peek().cells.get(oreKey);
+      return cell?.cell === 'blocked' && cell.block === block ? { ...ore } : undefined;
+    },
+    async digBlock(target, block, options) {
+      const commandId = randomUUID();
+      const refused = { accepted: false, collected: 0, items: [], commandId };
+      const sample = peek();
+      if (!active || !orePresent || block !== 'stone' || target.x !== ore.x || target.y !== ore.y || target.z !== ore.z
+        || sample.cells.get(oreKey)?.cell !== 'blocked'
+        || Math.hypot(sample.pose.x - ore.x - 0.5, sample.pose.z - ore.z - 0.5) > 1.5) return refused;
+      const window = await helper.getWindowState();
+      options?.signal?.throwIfAborted();
+      const control = service.status().control;
+      if (!window.focused || !control.allowed || !active || sample.context.connectionEpoch !== bridge.context.connectionEpoch) return refused;
+      const before = projection?.playerSlotCount(0);
+      if (before === undefined) return refused;
+      const tx = upstream!;
+      const rx = client!;
+      const receipt = await helper.click('left', commandId, Date.now() + 100, control.generation);
+      if ((receipt as { accepted?: boolean } | undefined)?.accepted !== true) return { ...refused, ambiguous: true };
+      if (!active || sample.context.connectionEpoch !== bridge.context.connectionEpoch || options?.signal?.aborted) {
+        return { ...refused, ambiguous: true };
+      }
+      // A fixture server applies the click, then emits separate block and inventory evidence.
+      orePresent = false;
+      serverCount++;
+      await transfer(tx, rx, join([oreUpdate(false), inventoryUpdate(serverCount)]), options?.signal);
+      await waitFor(() => !active || projection?.playerSlotCount(0) === before + 1, options?.signal);
+      if (!active || sample.context.connectionEpoch !== bridge.context.connectionEpoch) return { ...refused, ambiguous: true };
+      return { accepted: true, collected: 1, items: ['stone'], commandId };
+    },
     async observe(readOptions) {
       readOptions?.signal?.throwIfAborted();
       if (readOptions?.deadline !== undefined && clock.now() >= readOptions.deadline) throw new Error('fixture-observation-deadline');
@@ -264,6 +334,8 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     projection?.invalidate();
     projection = undefined;
     sessionId = undefined;
+    observedChat = undefined;
+    typedText = undefined;
     await helper.releaseOwnedInputs().catch(() => undefined);
     heldOwner = undefined;
     client?.destroy();
@@ -313,10 +385,71 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     await transfer(client, upstream, compressed(bytes(3)));
     await transfer(upstream, client, compressed(bytes(3)));
     await transfer(client, upstream, compressed(bytes(3)));
-    await transfer(upstream, client, join([position(pose, 'correction'), corridor()]));
+    await transfer(upstream, client, join([position(pose, 'correction'), corridor(), oreUpdate(orePresent), inventoryUpdate(serverCount)]));
     await transfer(client, upstream, position(pose, 'confirm'));
-    await waitFor(() => { try { return peek().cells.size > 0; } catch { return false; } }, signal);
+    await waitFor(() => { try { return peek().cells.has(oreKey) && body.inventory !== undefined; } catch { return false; } }, signal);
+    await authenticateFixture(signal);
     if (!service.armControl('fixture-internal-arm').allowed) throw new Error('fixture-control-unavailable');
+  }
+
+  async function sendTyped(text: string, generation: number, signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    const window = await helper.getWindowState();
+    signal?.throwIfAborted();
+    if (!active || !window.focused) throw new Error('fixture-window-unavailable');
+    const epoch = bridge.context.connectionEpoch;
+    const commandId = randomUUID();
+    typedText = undefined;
+    try {
+      const receipt = await helper.typeText(text, commandId, Date.now() + 100, generation);
+      if ((receipt as { accepted?: boolean } | undefined)?.accepted !== true || !active || epoch !== bridge.context.connectionEpoch) {
+        throw new Error('fixture-text-unconfirmed');
+      }
+      signal?.throwIfAborted();
+      const value = Buffer.from(typedText ?? '', 'utf8');
+      if (!value.length || value.length > 768) throw new Error('fixture-invalid-text');
+      return { value, commandId, epoch };
+    } finally { typedText = undefined; }
+  }
+
+  async function authenticateFixture(signal?: AbortSignal) {
+    const action = accountRegistered ? 'login' : 'register';
+    const prompt = `fixture-${action}-required`;
+    const coordinator = new AuthCoordinator([{
+      id: action, promptPattern: new RegExp(`^${prompt}$`), response: 'secretRef', allowed: true,
+    }]);
+    const previous = observedChat;
+    await transfer(upstream!, client!, systemChat(prompt));
+    await waitFor(() => observedChat !== previous && observedChat?.text === prompt, signal);
+    coordinator.observe(observedChat!.text, { ref: 'fixture-ephemeral', configured: true });
+    const authorized = coordinator.nextCommand();
+    if (authorized?.templateId !== action) throw new Error('fixture-auth-not-authorized');
+    const text = action === 'register' ? `${action} ${accountSecret} ${accountSecret}` : `${action} ${accountSecret}`;
+    const { value } = await sendTyped(text, service.status().control.generation, signal);
+    if (value.toString('utf8') !== text) throw new Error('fixture-auth-command-different');
+    await transfer(client!, upstream!, compressed(join([bytes(7), vi(value.length), value])));
+    const acknowledged = `fixture-${action}-accepted`;
+    await transfer(upstream!, client!, systemChat(acknowledged));
+    await waitFor(() => observedChat?.text === acknowledged, signal);
+    accountRegistered = true;
+    runtime.session.events.publish('fixture.auth-confirmed', { action }, true, { ...bridge.context });
+    coordinator.close();
+  }
+
+  async function dispatchChatAsync(text: string, signal?: AbortSignal) {
+    const control = service.status().control;
+    if (!control.allowed || text.trimStart().startsWith('/') || Buffer.byteLength(text) > 768) throw new Error('fixture-chat-unavailable');
+    const { value, commandId, epoch } = await sendTyped(text, control.generation, signal);
+    const tx = client!;
+    const rx = upstream!;
+    const previous = observedChat;
+    // Unsigned chat fixture, with empty signature, acknowledgment bits and checksum.
+    await transfer(tx, rx, compressed(join([bytes(9), vi(value.length), value, Buffer.alloc(22)])), signal);
+    const echo = `fixture-chat: ${value.toString('utf8')}`;
+    await transfer(rx, tx, systemChat(echo), signal);
+    await waitFor(() => !active || (observedChat !== previous && observedChat?.text === echo), signal);
+    const accepted = active && epoch === bridge.context.connectionEpoch && observedChat?.text === echo && value.toString('utf8') === text;
+    return { accepted, ambiguous: !accepted, commandId, seq: Number(observedChat?.sequence ?? 0) };
   }
 
   const provider: ModelProvider = {
@@ -325,6 +458,10 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       const message = messages.at(-1)?.content;
       const scheduled = typeof message === 'string' && message.startsWith('Scheduler wake:');
       const command = scheduled ? runtime.store.listGoalsScoped(runtime.runtimeScopeKey(), 'active')[0]?.spec?.text : message;
+      if (!scheduled && command === 'gather stone') return {
+        stopReason: 'tool_calls',
+        toolCalls: [{ id: randomUUID(), name: 'start_skill', arguments: '{"skill":"gather_blocks","block":"stone","count":1}' }],
+      };
       const target = typeof command === 'string' ? /^walk ([0-5]) ([0-5])$/.exec(command.trim()) : null;
       if (!target) return { text: 'Fixture command: walk <x> <z> (each 0–5).', stopReason: 'end_turn' };
       const x = Number(target[1]);
@@ -345,6 +482,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
   };
   Object.assign(bridge, {
     dispatchChat: undefined,
+    dispatchChatAsync,
     releaseOwnedInputs: () => helper.releaseOwnedInputs(),
     shutdown: async () => {
       closing = true;
@@ -357,6 +495,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     db, profile: 'simulated', bridge, bodyAdapter: body, clock, provider,
     bridgeService: { service },
     clientLifecycle: { connect, disconnect, observe: async () => ({ context: peek().context }) },
+    autoReconnect: options.autoReconnect,
   });
-  return { runtime, requests: transport.requests };
+  return { runtime };
 }

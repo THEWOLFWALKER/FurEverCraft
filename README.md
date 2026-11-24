@@ -67,8 +67,10 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - `test:windows:offline` 仅跑 `tests/windows`；Windows CI 前提见 `.github/workflows/offline.yml`。
 - `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/bridge-fixture.example.json` 启动本地字节回环，`bridge:protocol` 用 `configs/simulated.json` 运行本地字节回环。查看配置使用 `bridge --mode inspect`。
 - `bridge --mode play-replay` 从 JSON 回放已拆帧的 26.3 候选 PLAY 样本。每项提供 `direction`、该方向连续递增的字符串 `sequence`，以及含包 ID 的 `payloadHex`。输出 `synthetic`、各类解码计数和可用的三维锚点。该模式的网络与输入门禁关闭，无法解析的碰撞几何保留未知。
-- `serve --loopback-player` 使用本地 TCP 双端夹具、观察 worker、固定三维地形、脚本模型和假 helper。默认数据库为 `:memory:`。启动后用控制台发送 `message walk 0 3`，或用 `goal set walk-test walk 0 3` 保存目标。坐标是夹具中的 x/z，范围为 0–5。
+- `serve --loopback-player` 使用本地 TCP 双端夹具、观察 worker、固定三维地形、脚本模型和假 helper。默认数据库为 `:memory:`。启动后用控制台发送 `message walk 0 3`，或用 `goal set walk-test walk 0 3` 保存目标。坐标是夹具中的 x/z，范围为 0–5。可通过 `chat hello` 验证普通聊天，或通过 `message gather stone` 采集夹具里的石块。首次连接使用夹具凭据模拟注册，重连模拟登录。
 - 加上 `--fixture-disconnect-on-walk 2` 可在第二次走路派发后切断回环连接。等待状态显示 disconnected 后执行 `recover`，已保存目标会在新连接上重新规划，旧执行可以在 `executions` 中查看。程序限制此夹具在 `127.0.0.1` 的 simulated 模式启动。
+- 若同时指定 `--fixture-auto-reconnect`，回环夹具会按有限的退避预算重连，无需手动发送 `recover`。
+- 有持久化数据库和异步控制资源的 Runtime 在启动时记录停机围栏。停机证据不足的库拒绝新 Runtime 接管。可以用只读 `status --db <path>` 查看围栏状态。
 
 ## 配置模型供应商
 
@@ -82,6 +84,8 @@ npm run cli -- attach --url http://127.0.0.1:3000
 npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json
 npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json --db /path/to/runtime.sqlite --publish
 ```
+
+补齐引用后的 30 文件样本可额外传入 `--recheck docs/research/26.3-evidence-recheck-2026-11-24.json`，按固定哈希核对新增文件。原始样本的来源记录在[接口核验记录](docs/research/agent-runtime-context-compat-2026-11-22.md)。
 
 ## 当前进度与验证
 

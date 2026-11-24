@@ -23,6 +23,9 @@ const delta = z.object({
   }).strict()).max(4096),
 }).strict();
 const chunk = z.object({ x: z.number().int(), z: z.number().int() }).strict();
+const column = chunk.extend({
+  sections: z.array(z.instanceof(Uint32Array).refine(section => section.length === 4096)).min(1).max(32),
+});
 
 const fullCube = [0, 0, 0, 1, 1, 1];
 const lowerSlab = [0, 0, 0, 1, 0.5, 1];
@@ -37,6 +40,9 @@ type Options = {
   /** Candidate replay is explicitly marked synthetic and never counts as real-client evidence. */
   synthetic?: boolean;
   syntheticGeometry?: Pick<GeometryPhysicsPort, 'shape'>;
+  syntheticBlockName?: (stateId: number) => string | undefined;
+  /** Registry-scoped vertical layout supplied by the current dimension adapter. */
+  columnLayout?: { minSectionY: number; sectionCount: number };
   /** Allow client reports as short-lived feedback only in a controlled simulation. */
   syntheticContinuousMotion?: boolean;
   maxCells?: number;
@@ -63,6 +69,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
   private readonly geometry?: Pick<GeometryPhysicsPort, 'shape'>;
   private readonly sequence: Record<ProtocolFrame['direction'], bigint> = { 'client-to-server': 0n, 'server-to-client': 0n };
   private readonly cells = new Map<string, ObservedCell>();
+  private readonly playerSlots = new Map<number, number>();
   private pending?: PoseAnchor;
   private anchor?: PoseAnchor & { observedAt: number; evidence: NonNullable<WorldObservation['poseEvidence']> };
   private revision = 0n;
@@ -79,6 +86,9 @@ export class ProtocolBodyProjection implements BodyAdapter {
       : options.bundle.assess(['geometry.static']).available ? options.bundle.components.geometryPhysics : undefined;
     if (!options.sessionId || !options.registryEpoch || !Number.isSafeInteger(this.maxCells) || this.maxCells < 1
       || !Number.isFinite(this.maxPoseAgeMs) || this.maxPoseAgeMs <= 0) throw new Error('invalid-body-projection-config');
+    if (options.columnLayout && (!Number.isSafeInteger(options.columnLayout.minSectionY)
+      || Math.abs(options.columnLayout.minSectionY) > 4096 || !Number.isInteger(options.columnLayout.sectionCount)
+      || options.columnLayout.sectionCount < 1 || options.columnLayout.sectionCount > 32)) throw new Error('invalid-column-layout');
     for (const direction of ['client-to-server', 'server-to-client'] as const) {
       const previous = options.startAfter?.[direction] ?? '0';
       if (!/^(0|[1-9]\d{0,19})$/.test(previous)) throw new Error('invalid-body-frame-sequence');
@@ -132,6 +142,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
       else if (direction === 'server-to-client') {
         if (result.affectedDomains.includes('all') || result.affectedDomains.includes('position')) this.anchor = this.pending = undefined;
         if (result.affectedDomains.includes('all') || result.affectedDomains.includes('blocks')) this.cells.clear();
+        if (result.affectedDomains.includes('all') || result.affectedDomains.includes('inventory')) this.playerSlots.clear();
         this.revision++;
       }
       return result;
@@ -157,7 +168,10 @@ export class ProtocolBodyProjection implements BodyAdapter {
     this.retired = true;
     this.anchor = this.pending = undefined;
     this.cells.clear();
+    this.playerSlots.clear();
   }
+
+  playerSlotCount(slot: number): number | undefined { return this.playerSlots.get(slot); }
 
   private project(kind: string, payload: Record<string, unknown>, direction: ProtocolFrame['direction']): boolean {
     if (direction === 'client-to-server') {
@@ -190,6 +204,16 @@ export class ProtocolBodyProjection implements BodyAdapter {
       return true;
     }
     switch (kind) {
+      case 'inventory.slot': {
+        const parsed = z.object({
+          slot: z.number().int().min(0).max(127), count: z.number().int().min(0).max(127),
+          itemId: z.number().int().nonnegative().optional(),
+        }).strict().safeParse(payload);
+        if (!parsed.success || (parsed.data.count > 0) !== (parsed.data.itemId !== undefined)) return false;
+        this.playerSlots.set(parsed.data.slot, parsed.data.count);
+        this.revision++;
+        return true;
+      }
       case 'lifecycle.start-configuration':
         this.invalidate();
         return true;
@@ -213,13 +237,40 @@ export class ProtocolBodyProjection implements BodyAdapter {
       case 'blocks.unload': {
         const parsed = chunk.safeParse(payload);
         if (!parsed.success) return false;
-        for (const [key, { pos }] of this.cells) {
-          if (Math.floor(pos.x / 16) === parsed.data.x && Math.floor(pos.z / 16) === parsed.data.z) this.cells.delete(key);
-        }
+        this.clearColumn(parsed.data.x, parsed.data.z);
         this.revision++;
         return true;
       }
+      case 'blocks.column': {
+        const parsed = column.safeParse(payload);
+        if (!parsed.success) return false;
+        const { x, z, sections } = parsed.data;
+        this.clearColumn(x, z);
+        this.revision++;
+        const layout = this.options.columnLayout;
+        const origin = (this.anchor ?? this.pending)?.pose;
+        if (!layout || !origin || sections.length !== layout.sectionCount) return true;
+        const originX = Math.floor(origin.x);
+        const originY = Math.floor(origin.y);
+        const originZ = Math.floor(origin.z);
+        // Retain only the local collision volume currently consumed by short movement.
+        for (let bx = Math.max(x * 16, originX - 7); bx <= Math.min(x * 16 + 15, originX + 7); bx++) {
+          for (let bz = Math.max(z * 16, originZ - 7); bz <= Math.min(z * 16 + 15, originZ + 7); bz++) {
+            for (let by = originY - 2; by <= originY + 4; by++) {
+              const section = sections[Math.floor(by / 16) - layout.minSectionY];
+              if (section) this.setCell(section[((by & 15) << 8) | ((bz & 15) << 4) | (bx & 15)]!, { x: bx, y: by, z: bz });
+            }
+          }
+        }
+        return true;
+      }
       default: return true;
+    }
+  }
+
+  private clearColumn(x: number, z: number): void {
+    for (const [key, { pos }] of this.cells) {
+      if (Math.floor(pos.x / 16) === x && Math.floor(pos.z / 16) === z) this.cells.delete(key);
     }
   }
 
@@ -231,11 +282,13 @@ export class ProtocolBodyProjection implements BodyAdapter {
       : matches(lowerSlab) ? 'lower_slab' : matches(upperSlab) ? 'upper_slab' : 'unsupported';
     const key = blockKey(pos);
     this.cells.delete(key);
+    const block = this.options.synthetic ? this.options.syntheticBlockName?.(stateId) : undefined;
     this.cells.set(key, {
       pos, shape: shapeKind,
       cell: shapeKind === 'air' ? 'free' : shapeKind !== 'unsupported' ? 'blocked'
         : shape?.status === 'unsupported' || boxes !== undefined ? 'unsupported' : 'unknown',
       revision: String(this.revision),
+      ...(block ? { block } : {}),
     });
     if (this.cells.size > this.maxCells) this.cells.delete(this.cells.keys().next().value!);
   }

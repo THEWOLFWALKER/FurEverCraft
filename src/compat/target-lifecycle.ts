@@ -13,7 +13,7 @@ const id = 'java-26.3-lifecycle-candidate';
 const protocolRef = {
   ...TARGET_BUNDLE_MANIFEST.components.protocol,
   id: `${id}/protocol`,
-  version: '0.2.0-candidate',
+  version: '0.3.0-candidate',
   digest: contentDigest({ source: LIFECYCLE_SCHEMA_SOURCE, layouts: ['login.compress', 'login.acknowledged', 'configuration.finish', ...TARGET_PLAY_LAYOUTS] }),
 };
 

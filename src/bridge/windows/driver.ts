@@ -95,10 +95,14 @@ export class FakeHelperTransport implements HelperTransport {
   readonly requests: HelperRequest[] = [];
   private readonly seen = new Set<string>();
   private readonly exitListeners = new Set<(reason: string) => void>();
-  constructor(private readonly responder: (request: HelperRequest) => HelperResponse | Promise<HelperResponse> = request => ({ requestId: request.requestId, ok: true, result: { command: request.command, dryRun: true } })) {}
+  constructor(
+    private readonly responder: (request: HelperRequest) => HelperResponse | Promise<HelperResponse> = request => ({ requestId: request.requestId, ok: true, result: { command: request.command, dryRun: true } }),
+    private readonly recordRequests = true,
+  ) {}
   onExit(listener: (reason: string) => void): () => void { this.exitListeners.add(listener); return () => this.exitListeners.delete(listener); }
   emitExit(reason = 'fake-helper-exit'): void { for (const listener of this.exitListeners) listener(reason); }
   async send(request: HelperRequest): Promise<HelperResponse> {
+    if (!this.recordRequests) return this.responder(request);
     this.requests.push(request);
     if (this.seen.has(request.requestId) && ['moveRelative', 'click', 'typeText'].includes(request.command)) return { requestId: request.requestId, ok: true, result: { duplicate: true } };
     this.seen.add(request.requestId);

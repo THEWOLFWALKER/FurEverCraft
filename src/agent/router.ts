@@ -52,6 +52,7 @@ function placeObservationSource(source: BodySource): PlaceObservation['source'] 
 export const ToolCallResultSchema = z.object({ callId: z.string(), name: z.string(), ok: z.boolean(), result: z.unknown().optional(), error: z.string().optional() });
 export type ToolDefinition = { name: string; description: string; parameters: unknown };
 const empty = { type: 'object', properties: {}, additionalProperties: false };
+const plainChat = z.string().min(1).max(256).refine(text => Boolean(text.trim()) && !text.trimStart().startsWith('/') && !/[\u0000-\u001f\u007f]/.test(text));
 export const defaultTools: ToolDefinition[] = [
   { name: 'get_state', description: 'Read current state. A 3D body reports world x/y/z, yaw/pitch and dimension; a legacy body is labelled legacy-2d and never reports a fabricated z.', parameters: empty },
   { name: 'get_inventory', description: 'Read inventory', parameters: empty },
@@ -63,7 +64,7 @@ export const defaultTools: ToolDefinition[] = [
   { name: 'cancel_execution', description: 'Cancel execution', parameters: { type: 'object', properties: { executionId: { type: 'string' } }, required: ['executionId'], additionalProperties: false } },
   { name: 'read_events', description: 'Read diagnostic events from a cursor', parameters: { type: 'object', properties: { cursor: { type: 'string' }, filter: { type: 'string' }, limit: { type: 'integer' } }, additionalProperties: false } },
   { name: 'revise_goal', description: 'CAS update a goal', parameters: { type: 'object', properties: { goalId: { type: 'string' }, expectedRevision: { type: 'integer' }, change: { type: 'string' } }, required: ['goalId', 'expectedRevision', 'change'], additionalProperties: false } },
-  { name: 'send_chat', description: 'Send chat text', parameters: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false } },
+  { name: 'send_chat', description: 'Send an ordinary chat message. Slash commands use separate capabilities.', parameters: { type: 'object', properties: { text: { type: 'string', maxLength: 256 } }, required: ['text'], additionalProperties: false } },
   { name: 'query_memory', description: 'Query durable spatial and episodic memory in the current body scope', parameters: { type: 'object', properties: { limit: { type: 'integer' }, cursor: { type: 'string' } }, additionalProperties: false } },
   ...knowledgeToolDefinitions.map(tool => ({ name: tool.name, description: tool.description, parameters: tool.parameters as unknown })),
   { name: 'remember_place', description: 'Remember an observed place in the current body scope', parameters: { type: 'object', properties: { placeId: { type: 'string' }, payload: { type: 'object' } }, required: ['placeId','payload'], additionalProperties: false } },
@@ -75,7 +76,7 @@ const argsByTool: Record<string, z.ZodTypeAny> = {
   start_skill: z.union([
     z.object({ skill: z.literal('navigate_to'), x: z.number().int().finite(), y: z.number().int().finite(), z: z.number().int().finite(), proposalId: z.string().optional() }).strict(),
     z.object({ skill: z.literal('place_one'), x: z.number().int().finite(), y: z.number().int().finite(), proposalId: z.string().optional() }).strict(),
-    z.object({ skill: z.literal('send_chat'), text: z.string().min(1), proposalId: z.string().optional() }).strict(),
+    z.object({ skill: z.literal('send_chat'), text: plainChat, proposalId: z.string().optional() }).strict(),
     z.object({ skill: z.literal('wait_for_condition'), ms: z.number().int().nonnegative().finite(), proposalId: z.string().optional() }).strict(),
     z.object({ skill: z.literal('observe_ui'), proposalId: z.string().optional() }).strict(),
     z.object({ skill: z.literal('look_at'), x: z.number().int().finite(), y: z.number().int().finite(), proposalId: z.string().optional() }).strict(),
@@ -88,7 +89,7 @@ const argsByTool: Record<string, z.ZodTypeAny> = {
   get_execution: z.object({ executionId: z.string() }), cancel_execution: z.object({ executionId: z.string() }),
   read_events: z.object({ cursor: z.string().optional(), filter: z.string().optional(), limit: z.number().int().positive().max(500).optional() }),
   revise_goal: z.object({ goalId: z.string(), expectedRevision: z.number().int().nonnegative(), change: z.string().min(1) }),
-  send_chat: z.object({ text: z.string().min(1) }), query_memory: z.object({ limit: z.number().int().positive().max(20).optional(), cursor: z.string().optional() }),
+  send_chat: z.object({ text: plainChat }), query_memory: z.object({ limit: z.number().int().positive().max(20).optional(), cursor: z.string().optional() }),
   query_knowledge_facts: z.object({ releaseId: z.string().min(1).optional(), namespace: z.enum(['rule', 'example']).optional(), predicate: z.string().min(1).optional(), subject: z.string().min(1).optional(), limit: z.number().int().positive().max(20).optional(), cursor: z.string().optional() }).strict(),
   query_knowledge_sources: z.object({ releaseId: z.string().min(1).optional() }).strict(),
   query_knowledge_coverage: z.object({ releaseId: z.string().min(1).optional() }).strict(),
@@ -147,7 +148,7 @@ export class ToolRouter {
     const body = getAttachedBodyAdapter(this.bridge);
     return all.filter(id => {
       const gate = this.admission?.check({ skillId: id });
-      if (gate && !gate.ok && gate.code === 'input-disabled') return false;
+      if (gate && !gate.ok && (gate.code === 'input-disabled' || gate.code === 'capability-unavailable')) return false;
       // A 3D adapter is the body for movement/exploration/gather skills. Only the
       // methods and capabilities it actually declares make a skill available.
       if (body) {
@@ -162,7 +163,7 @@ export class ToolRouter {
       if (id === 'return_to_place') return Boolean(this.memory || this.bridge.findPlace);
       // navigate_to requires x/y/z and is served only by the 3D adapter path.
       if (id === 'navigate_to' || id === 'explore_area') return false;
-      if (id === 'send_chat') return Boolean(this.bridge.dispatchChat);
+      if (id === 'send_chat') return Boolean(this.bridge.dispatchChatAsync || this.bridge.dispatchChat);
       return true;
     });
   }

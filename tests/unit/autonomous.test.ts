@@ -53,4 +53,15 @@ describe('A01-A05 autonomous modules', () => {
     const history = new BoundedHistory(2, 10000); history.push({ role: 'user', content: 'a' }); history.push({ role: 'assistant', content: 'b' }); history.push({ role: 'user', content: 'c' }); expect(history.size).toBe(2);
     const events = new EventHub(); const adapter = { connect: vi.fn(async () => undefined), disconnect: vi.fn(async () => undefined), observe: vi.fn(async () => ({ context: { serverProfileId: 'fixture', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' } })) }; const supervisor = new SessionSupervisor(events, adapter); await supervisor.start(); expect(supervisor.state).toBe('ready');
   });
+  it('invalidates a superseded auth prompt and bounds valid credential attempts', () => {
+    const auth = new AuthCoordinator([{ id: 'login', promptPattern: /^password$/gi, response: 'secretRef', allowed: true }], { maxAttempts: 3 });
+    const secretRef = { ref: 'fixture-reference', configured: true };
+    expect(auth.observe('password', secretRef).status).toBe('ready');
+    expect(auth.observe('unclassified prompt', secretRef).status).toBe('waiting-configuration');
+    expect(auth.nextCommand()).toBeUndefined();
+    expect(auth.observe('password', secretRef).status).toBe('ready');
+    expect(auth.nextCommand()?.templateId).toBe('login');
+    expect(auth.observe('password', secretRef)).toMatchObject({ status: 'blocked', reason: 'attempt-budget-exhausted' });
+    expect(auth.nextCommand()).toBeUndefined();
+  });
 });

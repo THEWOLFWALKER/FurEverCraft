@@ -98,6 +98,24 @@ export function sendChat(ctx: SkillContext, text: string): SkillResult {
   finally { if (enteredChat) { try { ctx.bridge.setUi(previousUi); } catch { /* preserve ambiguous result */ } } }
 }
 
+async function sendChatThroughBody(ctx: SkillContext, text: string): Promise<SkillResult> {
+  if (!ctx.bridge.dispatchChatAsync) return sendChat(ctx, text);
+  if (!text) return { ok: false, outcome: 'failed', reason: 'text-required' };
+  if (canceled(ctx) || ctx.signal?.aborted) return { ok: false, outcome: 'canceled' };
+  ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
+  ctx.beginEffect?.();
+  try {
+    const receipt = await ctx.bridge.dispatchChatAsync(text, ctx.signal);
+    ctx.report({ stage: 'verify', completed: 1, total: 1 });
+    if (canceled(ctx) || ctx.signal?.aborted || !acceptedReceipt(receipt)) {
+      return { ok: false, outcome: 'ambiguous', reason: 'chat-delivery-unconfirmed', value: receipt };
+    }
+    return { ok: true, outcome: 'confirmed', value: receipt };
+  } catch {
+    return { ok: false, outcome: 'ambiguous', reason: 'chat-delivery-unconfirmed' };
+  }
+}
+
 export function placeOne(ctx: SkillContext, target: { x: number; y: number }): SkillResult {
   if (canceled(ctx)) return { ok: false, outcome: 'canceled' };
   if (ctx.bridge.inventory < 1) return { ok: false, outcome: 'failed', reason: 'empty-inventory' };
@@ -333,4 +351,4 @@ function finishReturn(
   return navigateTo(ctx, { x: resolved.target.x, y: resolved.target.y }, budget);
 }
 
-export const skillImplementations = { navigate_to: navigateTo, observe_ui: observeUi, send_chat: sendChat, place_one: placeOne, wait_for_condition: waitForCondition, look_at: lookAt, explore_area: exploreArea, dig_one: digOne, collect_nearby: collectNearby, gather_blocks: gatherBlocks, return_to_place: returnToPlace } as const;
+export const skillImplementations = { navigate_to: navigateTo, observe_ui: observeUi, send_chat: sendChatThroughBody, place_one: placeOne, wait_for_condition: waitForCondition, look_at: lookAt, explore_area: exploreArea, dig_one: digOne, collect_nearby: collectNearby, gather_blocks: gatherBlocks, return_to_place: returnToPlace } as const;

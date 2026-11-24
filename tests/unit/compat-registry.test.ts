@@ -91,7 +91,7 @@ describe('version adapter registry', () => {
     const registry = new AdapterRegistry(); const d = draft(); registry.register(sealManifest(d), factories(d));
     expect(() => createRuntime({ adapterRegistry: registry, gameBundleId: d.id })).toThrow('bundle-game-version-mismatch');
   });
-  it('normalizes deliberately different packet layouts through the same public decode contract', () => {
+  it('assembles alternate versions and normalizes their different packet layouts through the Runtime', async () => {
     const registry = new AdapterRegistry();
     for (const [release, protocol, packet] of [['synthetic-a', 800, [0x11, 7]], ['synthetic-b', 801, [7, 0x22]]] as const) {
       const d = draft(release, protocol);
@@ -101,11 +101,17 @@ describe('version adapter registry', () => {
         if (id !== (release === 'synthetic-a' ? 0x11 : 0x22)) return { status: 'unsupported', dependency: 'packet-id', affectedDomains: ['position'] };
         return { status: 'decoded', consumedBytes: 2, events: [{ domain: 'position', kind: 'position.x', payload: { x: release === 'synthetic-a' ? frame.payload[1] : frame.payload[0] }, source: 'synthetic' }] };
       } });
-      const bundle = registry.register(sealManifest(d), modules);
-      const frame = { gameRelease: release, protocol, direction: 'client-to-server' as const, phase: 'PLAY', sessionId: 'test', connectionEpoch: '1', registryEpoch: '1', payload: Uint8Array.from(packet) };
-      expect(bundle.decode(frame, { allowSynthetic: true })).toMatchObject({ status: 'decoded', events: [{ domain: 'position', payload: { x: 7 } }] });
-      expect(bundle.decode({ ...frame, payload: Uint8Array.from([...packet, 0xff]) }, { allowSynthetic: true })).toMatchObject({ status: 'invalid', reason: 'packet-not-fully-consumed' });
-      expect(bundle.decode({ ...frame, protocol: 1 }, { allowSynthetic: true })).toMatchObject({ status: 'invalid', reason: 'bundle-game-version-mismatch' });
+      registry.register(sealManifest(d), modules);
+      const selection = { adapterRegistry: registry, gameBundleId: d.id, gameVersion: { release, protocol, dataVersion: d.game.dataVersion } };
+      expect(() => createRuntime({ ...selection, gameVersion: { ...selection.gameVersion, dataVersion: 2 } })).toThrow('bundle-game-version-mismatch');
+      const runtime = createRuntime(selection);
+      try {
+        const frame = { gameRelease: release, protocol, direction: 'client-to-server' as const, phase: 'PLAY', sessionId: 'test', connectionEpoch: '1', registryEpoch: '1', payload: Uint8Array.from(packet) };
+        const bundle = runtime.dependencies.gameBundle;
+        expect(bundle.decode(frame, { allowSynthetic: true })).toMatchObject({ status: 'decoded', events: [{ domain: 'position', payload: { x: 7 } }] });
+        expect(bundle.decode({ ...frame, payload: Uint8Array.from([...packet, 0xff]) }, { allowSynthetic: true })).toMatchObject({ status: 'invalid', reason: 'packet-not-fully-consumed' });
+        expect(bundle.decode({ ...frame, protocol: 1 }, { allowSynthetic: true })).toMatchObject({ status: 'invalid', reason: 'bundle-game-version-mismatch' });
+      } finally { await runtime.close(); }
     }
   });
   it('does not accept a metadata-only factory as an implemented protocol module', () => {

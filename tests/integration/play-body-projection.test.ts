@@ -30,7 +30,7 @@ const packet = (hex: string, direction: ProtocolFrame['direction'] = 'server-to-
   sessionId: 'replay-session', registryEpoch: 'registry-1', connectionEpoch: context.connectionEpoch, direction,
   payload: Buffer.from(hex.replaceAll(' ', ''), 'hex'),
 });
-function makeProjection(options: { synthetic?: boolean; maxCells?: number } = {}) {
+function makeProjection(options: { synthetic?: boolean; maxCells?: number; columnLayout?: { minSectionY: number; sectionCount: number } } = {}) {
   const clock = new ManualClock();
   const projection = new ProtocolBodyProjection({
     ...options, clock, context, sessionId: 'replay-session', registryEpoch: 'registry-1',
@@ -48,6 +48,32 @@ function anchor(projection: ProtocolBodyProjection) {
 }
 
 describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
+  it('replaces a bounded negative-coordinate column from a literal single-palette baseline', () => {
+    const { projection } = makeProjection({ columnLayout: { minSectionY: 3, sectionCount: 2 } });
+    anchor(projection);
+    // Empty heightmaps, two singleton sections, no block entities/light.
+    const baseline = '2e ff ff ff ff ff ff ff ff 00 10 10 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00';
+    expect(projection.accept(packet(baseline), '2').status).toBe('decoded');
+    expect(projection.peek().cells.get('-1,63,-2')).toMatchObject({ shape: 'full_cube', cell: 'blocked' });
+    expect(projection.peek().support).toBe('supported');
+    expect(projection.accept(packet(unload), '3').status).toBe('decoded');
+    expect(projection.peek().cells.has('-1,63,-2')).toBe(false);
+    expect(projection.peek().support).toBe('unknown');
+    expect(bundle.decode(packet(baseline.slice(0, -3)), fixtureOptions).status).toBe('invalid');
+  });
+
+  it('does not expose command contents or accept unknown inventory components', () => {
+    expect(bundle.decode(packet('07 05 6c 6f 67 69 6e', 'client-to-server'), fixtureOptions))
+      .toMatchObject({ status: 'decoded', events: [] });
+    expect(bundle.decode(packet('6e 00 01 01 01', 'server-to-client'), fixtureOptions))
+      .toMatchObject({ status: 'unsupported', affectedDomains: ['inventory'] });
+    const { projection } = makeProjection();
+    anchor(projection);
+    expect(projection.accept(packet('6e 00 02 01 00 00'), '2').status).toBe('decoded');
+    expect(projection.playerSlotCount(0)).toBe(2);
+    projection.accept(packet('6e 00 01 01 01'), '3');
+    expect(projection.playerSlotCount(0)).toBeUndefined();
+  });
   it('decodes movement and signed geometry vectors, while leaving production capability unavailable', () => {
     expect(bundle.decode(packet(correction), fixtureOptions)).toMatchObject({
       status: 'decoded', consumedBytes: 62, events: [{ source: 'synthetic', kind: 'position.correction', payload: {
@@ -77,7 +103,7 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     expect(bundle.decode(packet(correction.replace('bf e0', '7f f8')), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'non-finite-motion-value' });
     expect(bundle.decode(packet('21 04', 'client-to-server'), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'unknown-movement-flags' });
     expect(bundle.decode(packet('56 00 00 00 00 00 00 00 00 81 20'), fixtureOptions)).toMatchObject({ status: 'invalid', reason: 'invalid-section-update-count' });
-    expect(bundle.decode(packet('2e 00'), fixtureOptions)).toMatchObject({ status: 'unsupported', affectedDomains: ['blocks'] });
+    expect(bundle.decode(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), fixtureOptions)).toMatchObject({ status: 'unsupported', affectedDomains: ['blocks'] });
   });
 
   it('does not publish a wrong confirmation, a relative pose, or a client-only movement as server position', () => {
@@ -126,7 +152,7 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     projection.accept(packet(unload), '5');
     expect(projection.peek().cells.size).toBe(0);
     projection.accept(packet(floor), '6');
-    expect(projection.accept(packet('2e 00'), '7').status).toBe('unsupported');
+    expect(projection.accept(packet('2e 00 00 00 00 00 00 00 00 00 00 01'), '7').status).toBe('unsupported');
     expect(projection.peek().cells.size).toBe(0);
   });
 

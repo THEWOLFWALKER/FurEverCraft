@@ -763,7 +763,7 @@ export class SQLiteStore {
   }
 
   /** Shutdown interlock: closing/clean/uncertain survives process death for the next owner. */
-  setRuntimeInterlock(status: string, details: { childIdentity?: unknown; helperIdentity?: unknown; reason?: string } = {}) {
+  setRuntimeInterlock(status: 'active' | 'closing' | 'clean' | 'uncertain', details: { childIdentity?: unknown; helperIdentity?: unknown; reason?: string } = {}) {
     this.db.prepare(`INSERT INTO runtime_control_interlock(id,status,updated_at,child_identity_json,helper_identity_json,reason)
       VALUES (1,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at,
       child_identity_json=excluded.child_identity_json, helper_identity_json=excluded.helper_identity_json, reason=excluded.reason`)
@@ -772,6 +772,7 @@ export class SQLiteStore {
   }
 
   getRuntimeInterlock() {
+    if (this.readonlyMode && !this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_control_interlock'").get()) return undefined;
     const row = this.db.prepare('SELECT * FROM runtime_control_interlock WHERE id=1').get() as any;
     return row ? {
       status: row.status, updatedAt: row.updated_at,

@@ -41,6 +41,23 @@ class FakeHelper implements HelperMonitor {
 }
 
 describe('P09 process orchestration', () => {
+  it('keeps admission closed while helper release is pending or missing a positive receipt', async () => {
+    let finishRelease!: () => void;
+    const release = new Promise<void>(resolve => { finishRelease = resolve; });
+    const service = new BridgeService({
+      helper: { shutdown: async () => undefined, releaseOwnedInputs: () => release },
+      controlReadiness: () => ({ ready: true, reasons: [] }),
+    });
+    await service.start();
+    expect(service.armControl().allowed).toBe(true);
+    const revoked = service.revokeControl('release-required');
+    expect(service.armControl()).toMatchObject({ allowed: false, reasons: expect.arrayContaining(['helper-release-pending']) });
+    finishRelease();
+    await revoked;
+    expect(service.armControl()).toMatchObject({ allowed: false, reasons: expect.arrayContaining(['helper-release-unverified']) });
+    await service.stop();
+    expect(service.status().shutdown.releaseUncertain).toBe(true);
+  });
   it('starts and stops relay, observer and helper in order with a graceful shutdown', async () => {
     const relay = new FakeRelay();
     const observer = new FakeObserver();

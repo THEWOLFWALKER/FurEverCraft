@@ -3,6 +3,7 @@ import { FakeClientBridge } from './fake/index.js';
 import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
 
 export type PlaceReceipt = { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number };
+export type ChatReceipt = PlaceReceipt;
 
 /** Small body capability surface shared by simulated and client bridges. */
 export interface ClientBridgeCapabilities {
@@ -16,6 +17,8 @@ export interface ClientBridgeCapabilities {
   place(x: number, y: number): PlaceReceipt;
   setUi(ui: 'gameplay' | 'chat' | 'inventory'): void;
   dispatchChat?(text: string): { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number };
+  /** The receipt can confirm delivery only after matching backend evidence. */
+  dispatchChatAsync?(text: string, signal?: AbortSignal): Promise<ChatReceipt>;
   /** Optional oriented look. Absent means the body cannot orient; skills must fail closed. */
   lookAt?(x: number, y: number): { accepted: boolean; yawDegrees: number };
   /** Optional dig. Absent means mining is unavailable in this profile. */

@@ -241,6 +241,27 @@ describe('Round 4 — default bridge command is runnable', () => {
 });
 
 describe('offline protocol player through the public serve entry point', () => {
+  it('automatically reconnects the fixture and starts a new attempt on the same goal', async () => {
+    const serving = startServe([], [
+      '--loopback-player', '--fixture-disconnect-on-walk', '1', '--fixture-auto-reconnect', '--no-pairing', '--port', '0',
+    ]);
+    const { listening: url } = await serving.ready;
+    const response = await fetch(url + '/api/v1/commands', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: 'auto-reconnect-goal', command: 'goal.set', payload: { goalId: 'auto', text: 'walk 0 2' } }),
+    });
+    expect(response.ok).toBe(true);
+    const deadline = Date.now() + 6_000;
+    let entries = [];
+    do {
+      entries = await fetch(url + '/api/v1/executions').then(result => result.json());
+      if (entries.some((entry: { status: string }) => entry.status === 'succeeded')) break;
+      await delay(25);
+    } while (Date.now() < deadline);
+    expect(entries).toHaveLength(2);
+    expect(entries).toContainEqual(expect.objectContaining({ goalId: 'auto', status: 'succeeded' }));
+  }, 20_000);
+
   it('stops on a broken link, then resumes the persisted goal through a new wire session', async () => {
     const serving = startServe([], ['--loopback-player', '--fixture-disconnect-on-walk', '2', '--no-pairing', '--port', '0']);
     const ready = await serving.ready;
@@ -271,7 +292,7 @@ describe('offline protocol player through the public serve entry point', () => {
 
     const before = await read('status');
     expect(before.body).toMatchObject({ source: 'simulated', support: 'supported', x: 0.5, z: 0.5 });
-    expect((await read('capabilities')).skills).not.toContain('send_chat');
+    expect((await read('capabilities')).skills).toEqual(expect.arrayContaining(['send_chat', 'gather_blocks']));
     expect(await command('saved-goal', 'goal.set', { goalId: 'walk-test', text: 'walk 0 3' })).toMatchObject({ state: 'terminal' });
     const lost = await eventually(() => read('status'), status => status.session.clientState === 'disconnected');
     expect(lost.observation).toMatchObject({ freshness: 'unknown', gap: true });
@@ -290,5 +311,27 @@ describe('offline protocol player through the public serve entry point', () => {
     expect(arrived.context.connectionEpoch).not.toBe(before.context.connectionEpoch);
     expect(arrived.session.clientState).toBe('ready');
     expect(Math.abs(arrived.body.z - 3.5)).toBeLessThanOrEqual(0.25);
+    const auth = (await read('events')).events.filter((event: { kind: string }) => event.kind === 'fixture.auth-confirmed');
+    expect(auth.map((event: { payload: { action: string } }) => event.payload)).toEqual([{ action: 'register' }, { action: 'login' }]);
+  }, 20_000);
+
+  it('confirms ordinary chat and mining only after the wire observations arrive', async () => {
+    const serving = startServe([], ['--loopback-player', '--no-pairing', '--port', '0']);
+    const { listening: url } = await serving.ready;
+    const read = async (path: string) => fetch(url + '/api/v1/' + path).then(response => response.json());
+    const write = async (requestId: string, command: string, payload: object) => fetch(url + '/api/v1/commands', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId, command, payload }),
+    }).then(response => response.json());
+    expect((await read('status')).inventory).toBe(0);
+    expect(await write('chat-hello', 'chat', { text: 'hello from fixture' })).toMatchObject({ state: 'terminal', result: { ok: true } });
+    expect(await write('dig-stone', 'message', { text: 'gather stone' })).toMatchObject({ state: 'terminal' });
+    expect(await read('executions')).toEqual(expect.arrayContaining([
+      expect.objectContaining({ skillId: 'send_chat', status: 'succeeded', outcome: 'confirmed' }),
+      expect.objectContaining({ skillId: 'gather_blocks', status: 'succeeded', outcome: 'confirmed' }),
+    ]));
+    expect((await read('status')).inventory).toBe(1);
+    expect(await write('no-login-in-chat', 'chat', { text: '/login test-credential' })).toMatchObject({ state: 'unknown', result: { ok: false } });
+    expect(JSON.stringify(await read('effects'))).not.toContain('test-credential');
   }, 20_000);
 });

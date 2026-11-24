@@ -37,3 +37,11 @@ Node 子进程 IPC 的 `send()` 返回 false 可能只是原生发送队列积�
 保留既有四模块 registry 和三维身体合同。新增的只读投影消费已知 phase、压缩状态及注册表世代下的有序帧。丢帧或重新配置后退役旧投影，完整区块包当前会使旧几何缓存失效。默认播放命令不加载注册表，方块状态 ID 缺几何证据时保留 unknown。原始 relay 的 sidecar 到生产投影、26.3 注册表/区块基线、连续身体位姿和 Windows 输入校准仍待接入。完整区块尤其需要核对灯光掩码与区段解码，保留独立于本子集的版本和证据。[PrismarineJS prismarine-chunk #334](https://github.com/PrismarineJS/prismarine-chunk/pull/334)
 
 复核 Windows helper 源码时核对了两个独立回执。BindWindow 证实 PID/HWND，GetWindowState 才读取前台和可见性。Node driver 现在等窗口观测验证后才允许输入，查询失败、换绑或较早查询迟到的回复都不能维持旧的输入资格。验证使用 FakeHelperTransport。
+
+## 26.3 局部区块、聊天和库存复核 · 2026-11-24
+
+回环使用固定候选协议数据中的 `map_chunk`、`set_player_inventory`、`system_chat` 和服务端接收的 Chat/Command。抽取经过验证的局部碰撞列，整个包通过长度检查后才发布状态。方块实体、动态注册表、完整物品组件和复杂聊天 NBT 仍未启用。命令数据仅用于校验已知字节边界，观察器不解析或发布命令文字。[固定 26.3 schema](https://github.com/DallasCarraher/minecraft-data/blob/924e26d6b3bb8f97a5d1e73d6190b09879c2e1e2/data/pc/26.3/protocol.json)
+
+区段部分与两个公开实现互证。新版按容器尺寸推导打包长整数个数，区段开头读取固体和流体计数。使用明确的维度布局，限制尺寸与可见体积。校验正负坐标列、单值 palette、卸载、缺失库存组件和截断包。此证据只覆盖候选区块子集。[PrismarineJS PaletteChunkSection](https://github.com/PrismarineJS/prismarine-chunk/blob/7d9f6f3bd6aaaf30e52c207111bb1a98ee9202fc/src/pc/common/PaletteChunkSection.js) [MCProtocolLib MinecraftTypes](https://github.com/GeyserMC/MCProtocolLib/blob/3fbc5a07a364c2f6882d7f2d1e0b400ee2770c0d/protocol/src/main/java/org/geysermc/mcprotocollib/protocol/codec/MinecraftTypes.java)
+
+原 18 个知识样本全部通过 hash 检查和临时 SQLite 导入。新增 11 个 tag 与 1 个 predicate 引用，全部固定到原 `26.3-data` 提交。扩展样本共 30 个文件、3,344 条事实，样本内必需引用已闭合。重复发布使用同一 release `e306d0e635f94d7dd09f8d73fdce3874ed8f7ffd24f78dcf871feaf9ced92bf7`。本轮只提交来源和哈希记录。[扩展核验证据](26.3-evidence-recheck-2026-11-24.json)

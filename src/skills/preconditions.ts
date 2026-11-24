@@ -97,7 +97,8 @@ function evaluateOne(name: string, facts: PreconditionFacts): PreconditionEvalua
     }
     case 'chat-ui': {
       if (!bridge) return unknown(name, 'no-bridge');
-      return typeof bridge.dispatchChat === 'function' ? satisfied(name, 'chat-dispatch-capable', 'bridge') : unsatisfied(name, 'chat-dispatch-unavailable', 'bridge');
+      return typeof bridge.dispatchChatAsync === 'function' || typeof bridge.dispatchChat === 'function'
+        ? satisfied(name, 'chat-dispatch-capable', 'bridge') : unsatisfied(name, 'chat-dispatch-unavailable', 'bridge');
     }
     case 'free-target': {
       const x = numberArg(args, 'x');

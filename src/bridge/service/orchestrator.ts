@@ -122,6 +122,8 @@ export class BridgeService {
       const reasons: string[] = [];
       if (this.stateValue !== 'running') reasons.push(`bridge-${this.stateValue}`);
       if (this.globalUnknown) reasons.push('observer-control-unknown');
+      if (this.options.helper && this.releasePromise) reasons.push('helper-release-pending');
+      if (this.releaseUncertain) reasons.push('helper-release-unverified');
       const evidence = options.controlReadiness?.() ?? { ready: false, reasons: ['control-evidence-unavailable'] };
       if (!evidence.ready || evidence.reasons.length) reasons.push(...(evidence.reasons.length ? evidence.reasons : ['control-evidence-not-ready']));
       return { ready: reasons.length === 0, reasons };
@@ -206,13 +208,14 @@ export class BridgeService {
   /** Close admission and notify in-process consumers before any potentially hanging release. */
   revokeControl(reason: string): Promise<void> {
     this.authority.revoke(reason);
-    this.emit({ type: 'control-revoked', reason }, true);
-    this.log('warn', 'control-revoked', { reason });
     if (!this.releasePromise) {
       this.releasePromise = Promise.resolve().then(() => this.options.helper?.releaseOwnedInputs?.()).then(result => {
-        if (result && typeof result === 'object' && (('released' in result && result.released === false) || ('ok' in result && result.ok === false))) this.releaseUncertain = true;
+        if (this.options.helper && !(result && typeof result === 'object' && 'released' in result
+          && result.released === true && (!('ok' in result) || result.ok !== false))) this.releaseUncertain = true;
       }, () => { this.releaseUncertain = true; }).finally(() => { this.releasePromise = undefined; });
     }
+    this.emit({ type: 'control-revoked', reason }, true);
+    this.log('warn', 'control-revoked', { reason });
     return this.releasePromise;
   }
 
