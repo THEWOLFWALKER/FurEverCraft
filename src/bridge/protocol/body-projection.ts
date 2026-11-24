@@ -7,6 +7,7 @@ import { worldFromObservation } from '../../motor/route.js';
 import { blockKey } from '../../motor/geometry.js';
 import type { Pose3D, Vec3 } from '../../motor/types.js';
 import type { DecodedFrame } from '../observer/framing.js';
+import type { CandidatePlayEvent } from '../observer/candidate-play.js';
 
 const vector = z.object({ x: z.number().finite(), y: z.number().finite(), z: z.number().finite() }).strict();
 const rotation = z.object({ yaw: z.number().finite(), pitch: z.number().finite() }).strict();
@@ -36,6 +37,8 @@ type Options = {
   /** Candidate replay is explicitly marked synthetic and never counts as real-client evidence. */
   synthetic?: boolean;
   syntheticGeometry?: Pick<GeometryPhysicsPort, 'shape'>;
+  /** Allow client reports as short-lived feedback only in a controlled simulation. */
+  syntheticContinuousMotion?: boolean;
   maxCells?: number;
   maxPoseAgeMs?: number;
   /** Per-direction sequence of the last frame processed by the session before PLAY. */
@@ -61,7 +64,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
   private readonly sequence: Record<ProtocolFrame['direction'], bigint> = { 'client-to-server': 0n, 'server-to-client': 0n };
   private readonly cells = new Map<string, ObservedCell>();
   private pending?: PoseAnchor;
-  private anchor?: PoseAnchor & { observedAt: number };
+  private anchor?: PoseAnchor & { observedAt: number; evidence: NonNullable<WorldObservation['poseEvidence']> };
   private revision = 0n;
   private retired = false;
 
@@ -97,23 +100,36 @@ export class ProtocolBodyProjection implements BodyAdapter {
     if (frame.sessionId !== this.options.sessionId || frame.connectionEpoch !== this.context.connectionEpoch
       || frame.registryEpoch !== this.options.registryEpoch || frame.phase !== 'PLAY'
       || !Object.hasOwn(this.sequence, frame.direction)) return unavailable('outside-body-projection-scope');
+    return this.consume(frame.direction, sequence,
+      () => this.options.bundle.decode(frame, this.options.synthetic ? { allowSynthetic: true, allowPartialObservation: true } : {}));
+  }
+
+  acceptCandidate(event: Extract<CandidatePlayEvent, { kind: 'play-packet' }>): PacketDecodeResult {
+    if (!this.options.synthetic || event.source !== 'synthetic' || event.sessionEpoch !== this.options.sessionId
+      || String(event.phaseGeneration) !== this.options.registryEpoch || !Object.hasOwn(this.sequence, event.direction)) {
+      return unavailable('outside-body-projection-scope');
+    }
+    return this.consume(event.direction, event.frameSequence, () => event.result);
+  }
+
+  private consume(direction: ProtocolFrame['direction'], sequence: string, decode: () => PacketDecodeResult): PacketDecodeResult {
     if (this.retired) return unavailable('body-projection-retired');
     if (!/^[1-9]\d{0,19}$/.test(sequence)) {
       this.invalidate();
       return unavailable('invalid-body-frame-sequence');
     }
     const received = BigInt(sequence);
-    const previous = this.sequence[frame.direction];
+    const previous = this.sequence[direction];
     if (received <= previous) return unavailable('body-frame-replayed');
     if (received !== previous + 1n) {
       this.invalidate();
       return unavailable('body-frame-gap');
     }
-    this.sequence[frame.direction] = received;
-    const result = this.options.bundle.decode(frame, this.options.synthetic ? { allowSynthetic: true, allowPartialObservation: true } : {});
+    this.sequence[direction] = received;
+    const result = decode();
     if (result.status !== 'decoded') {
       if (result.status === 'invalid' || result.affectedDomains.includes('lifecycle')) this.invalidate();
-      else if (frame.direction === 'server-to-client') {
+      else if (direction === 'server-to-client') {
         if (result.affectedDomains.includes('all') || result.affectedDomains.includes('position')) this.anchor = this.pending = undefined;
         if (result.affectedDomains.includes('all') || result.affectedDomains.includes('blocks')) this.cells.clear();
         this.revision++;
@@ -123,8 +139,8 @@ export class ProtocolBodyProjection implements BodyAdapter {
     try {
       for (const event of result.events) {
         if (this.retired) break;
-        const expected = this.source === 'synthetic' ? 'synthetic' : frame.direction === 'server-to-client' ? 'server-observed' : 'client-reported';
-        if (event.source !== expected || !event.kind.startsWith(`${event.domain}.`) || !this.project(event.kind, event.payload, frame.direction)) {
+        const expected = this.source === 'synthetic' ? 'synthetic' : direction === 'server-to-client' ? 'server-observed' : 'client-reported';
+        if (event.source !== expected || !event.kind.startsWith(`${event.domain}.`) || !this.project(event.kind, event.payload, direction)) {
           this.invalidate();
           return unavailable('invalid-body-projection-event');
         }
@@ -148,9 +164,13 @@ export class ProtocolBodyProjection implements BodyAdapter {
       if (kind === 'position.client-motion') {
         const movement = motion.safeParse(payload);
         if (!movement.success) return false;
-        const pose = this.anchor?.pose;
+        const anchor = this.anchor;
+        const pose = anchor?.pose;
         const changed = { ...movement.data.position, ...movement.data.rotation };
-        if (pose && Object.entries(changed).some(([axis, value]) => pose[axis as keyof Pose3D] !== value)) {
+        if (anchor && this.options.synthetic && this.options.syntheticContinuousMotion && Object.keys(changed).length) {
+          this.anchor = { ...anchor, pose: { ...anchor.pose, ...changed }, observedAt: this.clock.now(), evidence: 'client-feedback' };
+          this.revision++;
+        } else if (pose && Object.entries(changed).some(([axis, value]) => pose[axis as keyof Pose3D] !== value)) {
           this.anchor = undefined;
           this.revision++;
         }
@@ -164,7 +184,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
       this.pending = undefined;
       const pose = { ...ack.data.position, ...ack.data.rotation };
       if (Object.keys(pose).every(axis => pose[axis as keyof Pose3D] === pending.pose[axis as keyof Pose3D])) {
-        this.anchor = { ...pending, observedAt: this.clock.now() };
+        this.anchor = { ...pending, observedAt: this.clock.now(), evidence: 'server-anchor' };
         this.revision++;
       }
       return true;
@@ -226,6 +246,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
     const age = this.clock.now() - anchor.observedAt;
     const observation: WorldObservation = {
       context: this.context, dimension: this.context.dimension, revision: String(this.revision), observedAt: anchor.observedAt,
+      poseEvidence: anchor.evidence,
       pose: { ...anchor.pose }, velocity: { ...anchor.velocity }, supported: false, support: 'unknown',
       freshness: age >= 0 && age <= this.maxPoseAgeMs ? 'current' : 'stale', gap: false,
       source: this.source, threeDimensional: true, coordinateMapping: 'world-xyz',

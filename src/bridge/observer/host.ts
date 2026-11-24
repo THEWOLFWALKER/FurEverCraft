@@ -8,6 +8,7 @@ import type {
   ObserverPayloadKind,
 } from './bounded.js';
 import type { WorkerInbound } from './worker.js';
+import type { CandidatePlayEvent } from './candidate-play.js';
 
 export type WorkerLike = {
   postMessage(value: unknown): void;
@@ -51,6 +52,8 @@ export type ObserverHostLimits = {
 export type ObserverWorkerHostOptions = {
   createWorker?: () => WorkerLike;
   onEvent: (event: ObserverEvent) => void;
+  /** Explicit offline candidate channel, separate from diagnostic metadata. */
+  onCandidatePlay?: (event: CandidatePlayEvent) => void;
   onFailure?: (reason: string) => void;
   limits?: Partial<ObserverHostLimits>;
 };
@@ -117,8 +120,8 @@ export function stoppedObserverState(): ObserverHostState {
   };
 }
 
-function defaultWorker(): WorkerLike {
-  return new Worker(new URL('./worker.js', import.meta.url)) as unknown as WorkerLike;
+function defaultWorker(candidatePlay: boolean): WorkerLike {
+  return new Worker(new URL('./worker.js', import.meta.url), { workerData: { candidatePlay } }) as unknown as WorkerLike;
 }
 
 type SessionCredit = {
@@ -164,7 +167,7 @@ export class ObserverWorkerHost {
 
   start(): void {
     if (this.worker || this.stopped || this.retirement) return;
-    const worker = (this.options.createWorker ?? defaultWorker)();
+    const worker = this.options.createWorker?.() ?? defaultWorker(Boolean(this.options.onCandidatePlay));
     this.worker = worker;
     this.lost = false;
     this.readyValue = false;
@@ -322,6 +325,13 @@ export class ObserverWorkerHost {
       chunkId?: unknown;
     } | undefined;
     if (!payload) return;
+    if (payload.type === 'play') {
+      const event = (message as { event?: CandidatePlayEvent }).event;
+      if (event?.source === 'synthetic' && this.sessions.has(event.sessionEpoch) && !this.closedSessions.has(event.sessionEpoch)) {
+        this.options.onCandidatePlay?.(event);
+      }
+      return;
+    }
     if (payload.type === 'ready') { this.settleReady(); return; }
     if (payload.type === 'ack') { this.acknowledge(payload.chunkId); return; }
     if (payload.type === 'event' && payload.event) {

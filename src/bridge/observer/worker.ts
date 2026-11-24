@@ -1,4 +1,5 @@
-import { parentPort } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
+import { CandidatePlayStream, type CandidatePlayEvent } from './candidate-play.js';
 import {
   BoundedObserver,
   type ControlEvent,
@@ -30,6 +31,7 @@ export type WorkerInbound =
 export type WorkerOutbound =
   | { type: 'ready' }
   | { type: 'event'; event: ObserverEvent }
+  | { type: 'play'; event: CandidatePlayEvent }
   | { type: 'state'; direction: ObserverDirection; sessionEpoch?: string; state: unknown }
   | { type: 'ack'; chunkId: string };
 
@@ -39,6 +41,7 @@ export type ObserverSessionOptions = {
   onEvent: (event: ObserverEvent) => void;
   maxSessions?: number;
   observerLimits?: Partial<ObserverLimits>;
+  onCandidatePlay?: (event: CandidatePlayEvent) => void;
 };
 
 /**
@@ -47,6 +50,7 @@ export type ObserverSessionOptions = {
  */
 export class ObserverSessionRegistry {
   private readonly sessions = new Map<string, BoundedObserver>();
+  private readonly playSessions = new Map<string, CandidatePlayStream>();
   private readonly closedSessions = new Set<string>();
   private readonly maxSessions: number;
   private readonly options: ObserverSessionOptions;
@@ -61,7 +65,10 @@ export class ObserverSessionRegistry {
 
   attach(sessionEpoch: string | undefined, direction: ObserverDirection, bytes: Uint8Array): BoundedObserver | undefined {
     const observer = this.get(sessionEpoch);
-    observer?.attach(direction, bytes);
+    if (this.options.onCandidatePlay) {
+      const reason = this.playSessions.get(sessionEpoch ?? DEFAULT_OBSERVER_SESSION)?.attach(direction, bytes);
+      if (reason) observer?.markUnknown(reason, direction);
+    } else observer?.attach(direction, bytes);
     return observer;
   }
 
@@ -98,6 +105,7 @@ export class ObserverSessionRegistry {
     const key = sessionEpoch || DEFAULT_OBSERVER_SESSION;
     const observer = this.sessions.get(key);
     this.rememberClosed(key);
+    this.playSessions.delete(key);
     if (!observer) return;
     this.sessions.delete(key);
     void observer.stop();
@@ -106,6 +114,7 @@ export class ObserverSessionRegistry {
   async closeAll(): Promise<void> {
     const observers = [...this.sessions.values()];
     this.sessions.clear();
+    this.playSessions.clear();
     await Promise.all(observers.map(observer => observer.stop().catch(() => undefined)));
   }
 
@@ -127,6 +136,7 @@ export class ObserverSessionRegistry {
       const oldest = this.sessions.entries().next().value as [string, BoundedObserver];
       const [oldKey, oldObserver] = oldest;
       this.sessions.delete(oldKey);
+      this.playSessions.delete(oldKey);
       this.rememberClosed(oldKey);
       void oldObserver.stop();
       this.options.onEvent({
@@ -142,6 +152,9 @@ export class ObserverSessionRegistry {
     });
     observer.subscribe(event => this.options.onEvent(event));
     this.sessions.set(key, observer);
+    if (this.options.onCandidatePlay) {
+      this.playSessions.set(key, new CandidatePlayStream(observer.sessionEpoch, this.options.onCandidatePlay, this.options.observerLimits));
+    }
     return observer;
   }
 
@@ -166,6 +179,7 @@ if (parentPort) {
       taskTimeoutMs: 2_000,
     },
     onEvent: event => post({ type: 'event', event }),
+    ...(workerData?.candidatePlay === true ? { onCandidatePlay: (event: CandidatePlayEvent) => post({ type: 'play', event }) } : {}),
   });
   const postState = (sessionEpoch: string | undefined, direction: ObserverDirection, observer: BoundedObserver) => {
     const state = observer.state();

@@ -45,6 +45,7 @@ export type WorldObservation = {
   dimension: string;
   revision: string;
   observedAt: number;
+  poseEvidence?: 'server-anchor' | 'client-feedback';
   pose: Pose3D;
   velocity: Vec3;
   /** Backwards-compatible boolean. Consumers that need the third state use `support`. */
@@ -197,6 +198,7 @@ export type BodyStateView = {
   supported?: boolean;
   support?: SupportState;
   observedAt?: number;
+  poseEvidence?: WorldObservation['poseEvidence'];
   context: BodyContext;
 };
 
@@ -215,6 +217,7 @@ export function bodyStateFromObservation(observation: WorldObservation): BodySta
     supported: observation.supported,
     support: observationSupport(observation),
     observedAt: observation.observedAt,
+    ...(observation.poseEvidence ? { poseEvidence: observation.poseEvidence } : {}),
     context: { ...observation.context },
   };
   if (!threeDimensional) return base;

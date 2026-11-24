@@ -25,6 +25,7 @@ import { ProcessSupervisor, type ChildProcessLike } from '../bridge/supervisor.j
 import { spawnBridgeServiceProcess } from '../bridge/service/spawn.js';
 import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
 import { runPlayReplay } from './play-replay.js';
+import { createLoopbackPlayer } from '../fixtures/loopback-player.js';
 
 /**
  * Credentials must never arrive as argv values: they are visible in process listings and shell
@@ -503,6 +504,7 @@ export type ServeStartupFields = {
   profile: string;
   db: string;
   pairing: boolean;
+  fixture?: 'loopback-player';
   cliBearer?: string;
   webRoot?: string;
   config?: { path: string; profile: string | null; allowModelNetwork: boolean };
@@ -517,6 +519,7 @@ export function buildServeStartupDocument(fields: ServeStartupFields, options: {
     profile: fields.profile,
     db: fields.db,
     pairing: fields.pairing,
+    ...(fields.fixture ? { fixture: fields.fixture } : {}),
     ...(emitGeneratedCode ? { pairingCode: options.generatedPairingCode } : {}),
     cliAccess: fields.cliBearer ? 'bearer-configured' : fields.pairing ? 'pair-with-code' : 'loopback-open',
     webRoot: fields.webRoot ?? './dist/web',
@@ -529,10 +532,10 @@ export function buildServeStartupDocument(fields: ServeStartupFields, options: {
   return JSON.stringify(redacted);
 }
 
-export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string }) {
+export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string; loopbackPlayer?: boolean; fixtureDisconnectOnWalk?: string }) {
   const configPath = options.config ? resolve(options.config) : undefined;
   const profileConfig = configPath ? loadProfileConfig(configPath, 'serve') : undefined;
-  const db = options.db ?? process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent.sqlite';
+  const db = options.db ?? (options.loopbackPlayer ? ':memory:' : process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent.sqlite');
   const host = options.host ?? '127.0.0.1';
   const profile = options.profile ?? profileConfig?.profile ?? 'simulated';
   const pairing = options.pairing ?? true;
@@ -547,7 +550,14 @@ export async function runServe(options: { db?: string; host?: string; port?: str
   const apiKey = options.apiKey ?? process.env.MINECRAFT_AGENT_MODEL_API_KEY;
   if (provider && !apiKey?.trim()) throw new Error('model-provider-not-configured');
   if (provider && !options.model?.trim()) throw new Error('model-id-required');
-  const runtime = createRuntime({
+  if (options.loopbackPlayer && (profile !== 'simulated' || host !== '127.0.0.1' || allowModelNetwork || provider)) {
+    throw new Error('loopback-player-requires-local-simulated-profile');
+  }
+  const disconnectOnWalk = options.fixtureDisconnectOnWalk === undefined ? undefined : Number(options.fixtureDisconnectOnWalk);
+  if (disconnectOnWalk !== undefined && (!options.loopbackPlayer || !Number.isSafeInteger(disconnectOnWalk) || disconnectOnWalk < 1)) {
+    throw new Error('invalid-loopback-player-disconnect-step');
+  }
+  const runtime = options.loopbackPlayer ? createLoopbackPlayer(db, { disconnectOnWalk }).runtime : createRuntime({
     profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', db,
     allowModelNetwork, modelProvider: provider, model: options.model, baseUrl: options.baseUrl, apiKey,
   });
@@ -561,6 +571,7 @@ export async function runServe(options: { db?: string; host?: string; port?: str
     const url = await listenServer(server, host, Number(options.port ?? 3000));
     console.log(buildServeStartupDocument({
       url, profile, db, pairing, cliBearer, webRoot: options.webRoot,
+      ...(options.loopbackPlayer ? { fixture: 'loopback-player' as const } : {}),
       config: configPath ? { path: configPath, profile: profileConfig?.profile ?? null, allowModelNetwork } : undefined,
       provider: provider ? { requested: provider, ...runtime.providerMetadata, networkEnabled: runtime.providerMetadata.networkEnabled === true } : undefined,
     }, {
@@ -920,6 +931,8 @@ export function main(argv = process.argv) {
   program.name('minecraft-agent').option('--profile <profile>', 'profile', 'simulated').option('--db <path>', 'SQLite path');
   program.command('demo').option('--db <path>').option('--scenario <scenario>').action((options) => { void runDemo(options.db, options.scenario); });
   program.command('serve').option('--db <path>').option('--config <path>', 'strict serve profile config').option('--host <host>', 'bind host', '127.0.0.1').option('--port <port>', 'bind port', '3000')
+    .option('--loopback-player', 'run an offline player fixture with synthetic protocol peers and a fake input sink')
+    .option('--fixture-disconnect-on-walk <n>', 'drop the local fixture connection on the nth walk dispatch')
     .option('--no-pairing', 'disable local pairing (loopback-open development mode)')
     .option('--pair-code-file <path>', 'read the fixed pairing code from a file (never argv)')
     .option('--token-file <path>', 'read the CLI bearer token from a file (never argv)')

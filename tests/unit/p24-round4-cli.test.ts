@@ -239,3 +239,56 @@ describe('Round 4 — default bridge command is runnable', () => {
     expect(result.stdout).not.toContain('client-offline.example.json');
   }, 30_000);
 });
+
+describe('offline protocol player through the public serve entry point', () => {
+  it('stops on a broken link, then resumes the persisted goal through a new wire session', async () => {
+    const serving = startServe([], ['--loopback-player', '--fixture-disconnect-on-walk', '2', '--no-pairing', '--port', '0']);
+    const ready = await serving.ready;
+    const url = ready.listening as string;
+    expect(ready).toMatchObject({ profile: 'simulated', fixture: 'loopback-player', db: ':memory:' });
+    const read = async (path: string) => {
+      const response = await fetch(url + '/api/v1/' + path);
+      expect(response.ok).toBe(true);
+      return response.json();
+    };
+    const command = async (requestId: string, command: string, payload: object = {}) => {
+      const response = await fetch(url + '/api/v1/commands', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ requestId, command, payload }),
+      });
+      expect(response.ok).toBe(true);
+      return response.json();
+    };
+    const eventually = async <T>(get: () => Promise<T>, ready: (value: T) => boolean): Promise<T> => {
+      const end = Date.now() + 6_000;
+      for (;;) {
+        const value = await get();
+        if (ready(value)) return value;
+        if (Date.now() >= end) throw new Error('fixture-state-timeout: ' + JSON.stringify(value));
+        await delay(25);
+      }
+    };
+
+    const before = await read('status');
+    expect(before.body).toMatchObject({ source: 'simulated', support: 'supported', x: 0.5, z: 0.5 });
+    expect((await read('capabilities')).skills).not.toContain('send_chat');
+    expect(await command('saved-goal', 'goal.set', { goalId: 'walk-test', text: 'walk 0 3' })).toMatchObject({ state: 'terminal' });
+    const lost = await eventually(() => read('status'), status => status.session.clientState === 'disconnected');
+    expect(lost.observation).toMatchObject({ freshness: 'unknown', gap: true });
+    const released = await eventually(() => read('events'), eventPage => eventPage.events.some((event: { kind: string }) => event.kind === 'fixture.input-released'));
+    expect(released.events).toContainEqual(expect.objectContaining({ kind: 'fixture.input-released' }));
+    const old = await eventually(() => read('executions'), executions => executions.length === 1 && !['running', 'queued', 'verifying'].includes(executions[0].status));
+    expect(old[0].status).not.toBe('succeeded');
+    expect(await command('fixture-recover', 'recover')).toMatchObject({ state: 'terminal' });
+    const resumed = await eventually(() => read('executions'), entries => entries.some((entry: { status: string }) => entry.status === 'succeeded'));
+    expect(resumed).toHaveLength(2);
+    expect(resumed).toEqual(expect.arrayContaining([
+      expect.objectContaining({ goalId: 'walk-test', status: old[0].status, executionId: old[0].executionId }),
+      expect.objectContaining({ goalId: 'walk-test', status: 'succeeded' }),
+    ]));
+    const arrived = await read('status');
+    expect(arrived.context.connectionEpoch).not.toBe(before.context.connectionEpoch);
+    expect(arrived.session.clientState).toBe('ready');
+    expect(Math.abs(arrived.body.z - 3.5)).toBeLessThanOrEqual(0.25);
+  }, 20_000);
+});
