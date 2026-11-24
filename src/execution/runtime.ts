@@ -94,12 +94,13 @@ export class Executor {
     return findSkill(skillId)?.resources ?? (skillId === 'send_chat' ? ['ui', 'textEntry'] : ['movement', 'view', 'hands']);
   }
 
-  async start(goalId: string, skillId: string, args: Record<string, unknown>, fn: (lease: Lease, report: (p: Omit<Progress, 'at'>) => void, signal: AbortSignal) => unknown | Promise<unknown>): Promise<Execution> {
+  async start(goalId: string, skillId: string, args: Record<string, unknown>, fn: (lease: Lease, report: (p: Omit<Progress, 'at'>) => void, signal: AbortSignal) => unknown | Promise<unknown>, goalRevision?: number): Promise<Execution> {
     const proposalId = String(args.proposalId ?? nextId('proposal'));
-    const proposalHash = canonicalProposalHash({ skillId, args });
+    const proposalHash = canonicalProposalHash({ skillId, args, ...(goalRevision === undefined ? {} : { goalRevision }) });
     const existing = this.store.getExecution?.(proposalId);
     if (existing) {
       if (!matchesBridgeScope(existing.context, this.bridge)) throw new Error('proposal-id-scope-conflict');
+      if (existing.goalId !== goalId) throw new Error('proposal-id-goal-conflict');
       if (existing.proposalHash !== proposalHash) throw new Error('proposal-id-conflict');
       return existing as Execution;
     }

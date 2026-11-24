@@ -241,9 +241,11 @@ export class CanonicalHistory {
     this.omittedMessages = 0;
     this.omittedToolResults = 0;
   }
-  replace(messages: readonly CanonicalMessage[]): void {
+  replace(messages: readonly CanonicalMessage[], compaction = this.compaction): void {
     validateCanonicalHistory(messages, undefined, { requireComplete: true });
     this.entries.splice(0, this.entries.length, ...structuredClone(messages));
+    this.omittedMessages = compaction.omittedMessages;
+    this.omittedToolResults = compaction.omittedToolResults;
   }
   snapshot(): CanonicalMessage[] { return structuredClone(this.entries); }
   get length() { return this.entries.length; }

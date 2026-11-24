@@ -46,6 +46,13 @@ export type ProviderSessionTurn = {
   provenance: ToolCallProvenance[];
 };
 
+export class ProviderTurnIncomplete extends ProviderError {
+  constructor(readonly toolTurnsCompleted: number, cause: ProviderError) {
+    super('model-turn-incomplete', cause.status, cause.provider);
+    this.cause = cause;
+  }
+}
+
 const abortError = () => new DOMException('The operation was aborted', 'AbortError');
 const isAbort = (error: unknown) => error instanceof Error && (error.name === 'AbortError' || (error as { code?: string }).code === 'ABORT_ERR');
 const notExecuted = () => ({ ok: false, code: 'not-executed', canceled: true, error: 'aborted' });
@@ -158,8 +165,21 @@ export class ProviderSession {
   async run(input: string | ModelMessage, options: ProviderSessionRunOptions = {}): Promise<{ response: ModelResponse; turns: ProviderSessionTurn[] }> {
     if (this.running) throw new ProviderError('provider-session-busy');
     const identity = this.prepareContext();
+    const historyBefore = this.history.snapshot();
+    const compactionBefore = this.history.compaction;
+    const turnsBefore = this.completedToolTurns;
     this.running = true;
     try { return await this.runTurn(input, options, identity); }
+    catch (error) {
+      const completed = this.completedToolTurns - turnsBefore;
+      if (completed === 0) this.history.replace(historyBefore, compactionBefore);
+      else if (error instanceof ProviderError && this.turns.slice(-completed).some(turn =>
+        turn.response.toolCalls?.some((call, index) =>
+          turn.executed.includes(turn.provenance[index]!.internalId) && isMutationClass(this.classifyTool(call))))) {
+        throw new ProviderTurnIncomplete(completed, error);
+      }
+      throw error;
+    }
     finally { this.running = false; }
   }
 
@@ -175,8 +195,6 @@ export class ProviderSession {
       if (!goalCurrent()) throw new Error(`goal-revision-conflict:${goalRevision() ?? 'missing'}`);
     };
     if (signal?.aborted) throw abortError();
-    const startLength = this.history.length;
-    const originalHistory = options.decisionId === undefined ? undefined : this.history.snapshot();
     const replayLedger = options.decisionId === undefined ? undefined : this.ledger;
     this.history.append(typeof input === 'string' ? { role: 'user', content: input } : input);
     const decisionId = JSON.stringify([identity, options.decisionId ?? `${this.sessionId}:decision:${++this.decisionCounter}`]);
@@ -211,10 +229,6 @@ export class ProviderSession {
       for (const plan of planned) {
         const check = replayLedger?.check(plan.logicalId, plan.call) ?? { status: 'new' as const };
         if (check.status === 'conflict') {
-          // Before the first tool turn there are no new effects to preserve. Restore
-          // even if request compaction shortened history and invalidated an old index.
-          if (turn === 0 && originalHistory) this.history.replace(originalHistory);
-          else if (turn === 0) this.history.truncate(startLength);
           throw new ProviderError(`provider-tool-call-conflict:${plan.providerId}`);
         }
       }

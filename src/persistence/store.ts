@@ -596,11 +596,12 @@ export class SQLiteStore {
   recoverPendingReceipts(reason = 'recovered-after-restart') {
     return this.transaction(() => {
       const pending = this.db.prepare("SELECT scope, command_id FROM action_receipts WHERE status='pending'").all() as Array<{ scope: string; command_id: string }>;
-      const update = this.db.prepare(`UPDATE action_receipts SET status='unknown', context_json=COALESCE(context_json, ?), updated_at=?
+      const update = this.db.prepare(`UPDATE action_receipts SET status='unknown', full_result_json=NULL, result_json=NULL,
+        result_code=?, context_json=COALESCE(context_json, ?), updated_at=?
         WHERE scope=? AND command_id=? AND status='pending'`);
       const timestamp = now();
       const recoveryContext = json({ recovery: reason });
-      for (const row of pending) update.run(recoveryContext, timestamp, row.scope, row.command_id);
+      for (const row of pending) update.run(reason, recoveryContext, timestamp, row.scope, row.command_id);
       return pending.length;
     });
   }

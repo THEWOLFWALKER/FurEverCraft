@@ -31,8 +31,24 @@ it('checks revision, focus, generation and ownership at the Windows dispatch bou
   expect(await sink.submit(plan)).toMatchObject({ accepted: false, reason: 'motion-window-or-authority-changed' });
   expect(await sink.submit({ ...plan, observationRef: '0' })).toMatchObject({ accepted: false, reason: 'motion-observation-fenced' });
   expect(driver.setHeldInputs).not.toHaveBeenCalled();
+  let started!: () => void;
+  let releaseWindow!: () => void;
+  const viewing = new Promise<void>(resolve => { started = resolve; });
+  const windowBarrier = new Promise<void>(resolve => { releaseWindow = resolve; });
+  driver.getWindowState.mockImplementationOnce(async () => {
+    started(); await windowBarrier;
+    return { exists: true, visible: true, focused: true };
+  });
+  const checking = sink.submit(plan);
+  await viewing;
+  const queued = sink.submit({ ...plan, commandId: 'queued' });
+  generation += 2;
+  releaseWindow();
+  expect(await checking).toMatchObject({ accepted: false, reason: 'motion-window-or-authority-changed' });
+  expect(await queued).toMatchObject({ accepted: false, reason: 'motion-queue-generation-changed' });
+  expect(driver.setHeldInputs).not.toHaveBeenCalled();
   expect(await sink.submit(plan)).toMatchObject({ accepted: true, observedRevision: '1' });
-  expect(driver.setHeldInputs).toHaveBeenCalledWith({ '87': true }, 2, expect.any(Number));
+  expect(driver.setHeldInputs).toHaveBeenCalledWith({ '87': true }, generation, expect.any(Number));
   await sink.release('other');
   expect(driver.releaseOwnedInputs).not.toHaveBeenCalled();
   driver.setHeldInputs.mockImplementationOnce(async () => { generation++; return { accepted: true }; });

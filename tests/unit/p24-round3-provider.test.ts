@@ -142,7 +142,7 @@ describe('Round 3 — malformed and truncated provider responses are not termina
     const truncating: ModelProvider = { async complete() { return { stopReason: 'max_tokens', text: 'cut' }; }, cancel() {} };
     const session = new ProviderSession({ providers: { injected: truncating }, initialProvider: 'injected', execute: async () => ({}) });
     await expect(session.run('go')).rejects.toThrow('provider-response-truncated');
-    expect(session.history.length).toBe(1);
+    expect(session.history.snapshot()).toEqual([]);
 
     const runtime = createRuntime({
       clock: new ManualClock(),

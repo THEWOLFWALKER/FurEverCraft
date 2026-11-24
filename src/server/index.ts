@@ -408,39 +408,39 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       finish();
     };
     try { availableFrom = String(control.events('0', 1).availableFrom); } catch { availableFrom = '0'; }
-    const requested = Number(cursorText);
-    const initialHeadValue = Number(head());
+    const requested = BigInt(cursorText);
+    const initialHeadValue = BigInt(head());
     let initialGap: string | undefined;
     if (requested > initialHeadValue) initialGap = 'cursor-ahead';
-    else if (requested + 1 < Number(availableFrom)) initialGap = 'cursor-expired';
-    let snapshotCursor = String(initialHeadValue);
+    else if (requested + 1n < BigInt(availableFrom)) initialGap = 'cursor-expired';
+    const snapshotCursor = String(initialHeadValue);
     if (initialGap) {
-      if (!emitCritical('gap', { gap: true, reason: initialGap, cursor: snapshotCursor, from: cursorText, head: snapshotCursor, availableFrom }, snapshotCursor)) { finish(); return reply; }
-      position = snapshotCursor;
+      if (!emitCritical('gap', { gap: true, reason: initialGap, cursor: position, head: snapshotCursor, availableFrom })) { finish(); return reply; }
     }
 
     // Decide up front whether the unseen backlog fits. The snapshot frame is always last and
     // its event slot and serialized size are reserved before any replay frame is written.
-    const backlog = Math.max(0, initialHeadValue - Number(position));
+    const backlog = initialGap ? 0n : initialHeadValue - BigInt(position);
     let replayEvents: Array<{ seq: string; kind: string; payload: unknown }> = [];
-    let replayFits = backlog === 0;
+    let replayFits = backlog === 0n;
     let replayReason = 'replay-overflow';
-    if (backlog > 0) {
-      if (backlog > 10_000) replayFits = false;
+    if (backlog > 0n) {
+      if (backlog > 10_000n) replayFits = false;
       else {
         try {
-          const read = control.events(position, backlog);
+          const read = control.events(position, Number(backlog));
           replayEvents = read.events;
           const snapshotSize = Buffer.byteLength(frameOf('snapshot', snapshot(snapshotCursor, Boolean(initialGap), false), snapshotCursor));
           const replayBytes = replayEvents.reduce((total, event) => total + Buffer.byteLength(frameOf(event.kind, event.payload, event.seq)), 0);
           let monotonic = true;
-          let previous = Number(position);
+          let previous = BigInt(position);
           for (const event of replayEvents) {
-            const seq = Number(event.seq);
+            const seq = BigInt(event.seq);
             if (seq <= previous || seq > initialHeadValue) { monotonic = false; break; }
             previous = seq;
           }
-          replayFits = replayEvents.length === backlog && monotonic
+          if (read.gap) replayReason = 'retention-gap';
+          replayFits = !read.gap && read.scannedCursor === snapshotCursor && monotonic
             && sent + replayEvents.length + 1 <= maxEvents
             && bytes + replayBytes + snapshotSize <= maxBytes;
         } catch { replayFits = false; }
@@ -448,11 +448,11 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     }
 
     let snapshotSent = false;
-    if (backlog > 0 && !replayFits) {
-      // The replay cannot fit. Emit an explicit gap at head and reset with the snapshot.
-      if (!emitCritical('gap', { gap: true, reason: replayReason, cursor: snapshotCursor, from: position, head: snapshotCursor, availableFrom }, snapshotCursor)) { finish(); return reply; }
-      position = snapshotCursor;
+    if (backlog > 0n && !replayFits) {
+      // Only the snapshot can advance the resume cursor past discarded events.
+      if (!emitCritical('gap', { gap: true, reason: replayReason, cursor: position, head: snapshotCursor, availableFrom })) { finish(); return reply; }
       if (!emitCritical('snapshot', snapshot(snapshotCursor, true, false), snapshotCursor)) { finish(); return reply; }
+      position = snapshotCursor;
       snapshotSent = true;
     } else {
       for (const event of replayEvents) {
@@ -463,9 +463,9 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
         // A connection that cannot accept the remaining replay is reset at head. Slow consumers
         // get an explicit gap and are disconnected rather than left with a partial cursor.
         const reason = result === 'skipped' ? 'slow-consumer' : 'replay-overflow';
-        if (!emitCritical('gap', { gap: true, reason, cursor: snapshotCursor, from: position, head: snapshotCursor, availableFrom }, snapshotCursor)) { finish(); return reply; }
-        position = snapshotCursor;
+        if (!emitCritical('gap', { gap: true, reason, cursor: position, head: snapshotCursor, availableFrom })) { finish(); return reply; }
         if (!emitCritical('snapshot', snapshot(snapshotCursor, true, false), snapshotCursor)) { finish(); return reply; }
+        position = snapshotCursor;
         snapshotSent = true;
         if (reason === 'slow-consumer') { finish(); return reply; }
         break;
@@ -476,7 +476,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
         else {
           // The reserved slot was still insufficient (for example a snapshot larger than
           // maxSseBytes); announce a gap so the client does not resume at a partial cursor.
-          emitCritical('gap', { gap: true, reason: 'stream-budget', cursor: position, head: snapshotCursor, availableFrom }, snapshotCursor);
+          emitCritical('gap', { gap: true, reason: 'stream-budget', cursor: position, head: snapshotCursor, availableFrom });
           finish(); return reply;
         }
       }
@@ -491,7 +491,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
           // A retained-window gap: announce it, then resend the complete snapshot at the new
           // cursor so the subscriber never resumes from a partial status document.
           const nextHead = head();
-          if (!emitCritical('gap', { gap: true, reason: 'retention-gap', availableFrom: read.availableFrom, cursor: read.scannedCursor }, read.scannedCursor)) { finish(); return; }
+          if (!emitCritical('gap', { gap: true, reason: 'retention-gap', availableFrom: read.availableFrom, cursor: position, head: nextHead })) { finish(); return; }
           if (!emitCritical('snapshot', snapshot(nextHead, true, false), nextHead)) { finish(); return; }
           position = nextHead;
           return;

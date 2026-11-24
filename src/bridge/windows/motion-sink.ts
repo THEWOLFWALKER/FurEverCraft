@@ -41,6 +41,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
     },
     releaseAll() { return serial(releaseCurrent); },
     submit(plan: MotionPlan): Promise<InputReceipt & { dispatchedUntil?: number }> {
+      const enqueued = plan.intent.kind === 'stop' ? undefined : authority();
       return serial(async () => {
         const reply = (accepted: boolean, observedRevision: string, reason?: string) => ({ accepted, commandId: plan.commandId, observedRevision, reason });
         if (owner !== undefined && owner !== plan.ownerToken) return reply(false, 'unknown', 'motion-owner-mismatch');
@@ -50,7 +51,8 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
         }
         if (plan.intent.kind === 'jump') return reply(false, 'unknown', 'motion-jump-unavailable');
         const admitted = authority();
-        if (!admitted.allowed) return reply(false, 'unknown', 'motion-control-unavailable');
+        if (!enqueued?.allowed || !admitted.allowed) return reply(false, 'unknown', 'motion-control-unavailable');
+        if (enqueued.generation !== admitted.generation) return reply(false, 'unknown', 'motion-queue-generation-changed');
         const window = await driver.getWindowState();
         const current = authority();
         if (!window.exists || !window.visible || !window.focused || !current.allowed || current.generation !== admitted.generation) {

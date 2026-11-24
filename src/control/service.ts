@@ -7,6 +7,7 @@ import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import { redact } from '../diagnostics/redaction.js';
 import { collectDoctorReport, type DoctorOptions, type DoctorReport } from '../diagnostics/doctor.js';
 import { bodyStateFromObservation, legacyBodyStateView, matchesBodyObservation, type BodyStateView, type WorldObservation } from '../motor/contracts.js';
+import { ProviderTurnIncomplete } from '../providers/session.js';
 import {
   CancelPayloadSchema, ChatPayloadSchema, CommandRequestSchema, GoalRevisePayloadSchema, GoalSetPayloadSchema,
   MessagePayloadSchema, type CommandRequest, type CommandResult, type ProviderMetadata,
@@ -76,26 +77,21 @@ export class ControlService {
   /** Abort the current run generation; later admitted runs use a fresh, unaborted signal. */
   private abortActive() { if (!this.abortController.signal.aborted) this.abortController.abort(); this.abortController = new AbortController(); }
 
-  /** Abort in-flight AgentLoops and wait (bounded) for their commands to reach a terminal receipt. */
-  private async interruptAgentLoops(): Promise<void> { this.abortActive(); await this.settled([...this.activeRuns.values()]); }
-  /** Cancel active executions and wait (bounded) for commands that are still canceling them. */
-  private async interruptExecutions(): Promise<void> { await this.cancelActiveExecutions(); await this.settled([...this.activeRuns.values()], 1000); }
+  private activeExcept(claimKey: string): Promise<unknown>[] {
+    return [...this.activeRuns].filter(([id]) => id !== claimKey).map(([, work]) => work);
+  }
 
-  private async settled(promises: Promise<unknown>[], timeoutMs = 2000): Promise<void> {
-    if (!promises.length) return;
+  private async settled(promises: Promise<unknown>[], timeoutMs = 2000): Promise<boolean> {
+    if (!promises.length) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([Promise.allSettled(promises), new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); })]);
+    const complete = await Promise.race([Promise.allSettled(promises).then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); })]);
     if (timer) clearTimeout(timer);
+    return complete;
   }
 
   /** Used by Runtime.close too, so direct shutdown cannot leave the control API writable. */
   beginShutdown(): void {
     this.abortActive(); this.closed = true; this.quitting = true; this.stopping = true; this.paused = true;
-  }
-
-  private async closeRuntime(): Promise<boolean> {
-    try { return (await this.runtime.close()).complete; }
-    catch { return false; }
   }
 
   /**
@@ -298,6 +294,7 @@ export class ControlService {
     const resolved = resolveStableScope(this.runtime.bridge.context);
     const scopeKey = this.runtime.runtimeScopeKey();
     if (resolved.status === 'resolved') return { scopeKey, scope: resolved.scope };
+    if (!this.runtime.runtimeProfile.startsWith('simulated')) return undefined;
     const { serverProfileId, accountId, worldGenerationId, dimension } = this.runtime.bridge.context;
     const legacyEffectScope = this.runtime.runtimeProfile.startsWith('simulated') && !accountId && serverProfileId && worldGenerationId && dimension
       ? { serverProfileId, worldGenerationId, dimensionId: dimension } : undefined;
@@ -406,13 +403,24 @@ export class ControlService {
         // commit. Report uncertainty instead of a terminal success the store cannot replay.
         return { ...bare, state: 'unknown' as const, code: result.code ?? 'receipt-write-failed' };
       }
-      this.runtime.session.events.publish(`control.${request.command}`, { requestId: request.requestId, state, result: result.result }, true);
+      try { this.runtime.session.events.publish(`control.${request.command}`, { requestId: request.requestId, state, result: result.result }, true); }
+      catch {
+        // The receipt already committed. A diagnostic failure cannot change the result.
+        this.runtime.session.events.publish('runtime.audit-write-failed', { requestId: request.requestId, command: request.command }, false);
+        if (state === 'terminal' && (request.command === 'goal.set' || request.command === 'goal.revise')) this.runtime.scheduler.wake(request.command);
+      }
       return bare;
     };
     try {
       const result = await execution;
       return commit(result);
     } catch (error) {
+      if (error instanceof ProviderTurnIncomplete) {
+        return commit({
+          requestId: request.requestId, command: request.command, state: 'unknown', code: 'model-turn-incomplete',
+          result: { toolTurnsCompleted: error.toolTurnsCompleted }, payloadHash,
+        });
+      }
       const message = error instanceof Error ? error.message : String(error);
       // An abort is the operator's pause/stop taking effect, not a client error.
       const code = (this.stopping || this.pausing) && message === 'The operation was aborted' ? 'stopping' : message;
@@ -425,6 +433,7 @@ export class ControlService {
   }
 
   private async execute(request: CommandRequest, receipt: { scope: string; context: BodyContext; requestJsonHash: string; contextStatus: string }): Promise<CommandResult> {
+    const claimKey = `${receipt.scope}:${request.requestId}`;
     const payload = request.payload;
     switch (request.command) {
       case 'arm': {
@@ -449,14 +458,15 @@ export class ControlService {
         // A goal id is only writable inside the scope that already owns it. Reusing an id from
         // another world must not overwrite its body_context (or its CAS chain) from here (G7).
         const read = this.stableScopeRead();
+        if (!read) throw new Error('goal-scope-unresolved');
         const existing = this.runtime.store.getGoal(p.goalId);
-        if (existing && (!read || !this.runtime.store.getGoalScoped(p.goalId, read.scopeKey))) throw new Error(`goal-scope-mismatch:${p.goalId}`);
+        if (existing && !this.runtime.store.getGoalScoped(p.goalId, read.scopeKey)) throw new Error(`goal-scope-mismatch:${p.goalId}`);
         const revision = existing ? existing.revision + 1 : 1; if (request.expectedRevision !== undefined && (existing?.revision ?? 0) !== request.expectedRevision) throw new Error(`goal-revision-conflict:${existing?.revision ?? 0}`);
         // Write the goal's body context as the runtime's *resolved* scope, so the scope_key a
         // later read computes from `runtimeScopeKey()` is the one written here. Passing the raw
         // bridge.context would leave an account-less fixture runtime unresolved on write while
         // the read resolves, and the goal would be invisible to its own writer.
-        this.runtime.store.saveGoal({ goalId: p.goalId, revision, status: p.status ?? 'active', text: p.text, context: read?.scope ?? this.runtime.bridge.context });
+        this.runtime.store.saveGoal({ goalId: p.goalId, revision, status: p.status ?? 'active', text: p.text, context: read.scope ?? this.runtime.bridge.context });
         return { requestId: request.requestId, command: request.command, state: 'terminal', result: this.scopedGoal(p.goalId), payloadHash: '' };
       }
       case 'goal.revise': {
@@ -466,7 +476,18 @@ export class ControlService {
         if (!scoped) return { requestId: request.requestId, command: request.command, state: 'rejected', code: `goal-scope-mismatch:${p.goalId}`, payloadHash: '' };
         const result = this.runtime.store.reviseGoal(p.goalId, p.expectedRevision ?? request.expectedRevision ?? 0, p.change); return { requestId: request.requestId, command: request.command, state: 'terminal', result, payloadHash: '' };
       }
-      case 'message': { const p = MessagePayloadSchema.parse(payload); if (this.paused) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'paused', result: { queued: false }, payloadHash: '' }; const run = await this.runtime.loop.run([{ role: 'user', content: p.text }], undefined, this.abortSignal, { goalId: p.goalId, goalRevision: p.goalRevision, store: this.runtime.store, owner: this.runtime.ownerId }); if (this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', result: { queued: false }, payloadHash: '' }; if (run.response.stopReason === 'goal-revision-conflict') return { requestId: request.requestId, command: request.command, state: 'conflict', code: 'goal-revision-conflict', result: run, payloadHash: '' }; return { requestId: request.requestId, command: request.command, state: 'terminal', result: run, payloadHash: '' }; }
+      case 'message': {
+        const p = MessagePayloadSchema.parse(payload);
+        if (this.paused) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'paused', result: { queued: false }, payloadHash: '' };
+        const goal = p.goalId ? this.scopedGoal(p.goalId) : undefined;
+        if (p.goalId && !goal) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'goal-scope-mismatch', payloadHash: '' };
+        const run = await this.runtime.loop.run([{ role: 'user', content: p.text }], undefined, this.abortSignal, {
+          goalId: p.goalId, goalRevision: p.goalRevision ?? goal?.revision, store: this.runtime.store, owner: this.runtime.ownerId,
+        });
+        if (this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', result: { queued: false }, payloadHash: '' };
+        if (run.response.stopReason === 'goal-revision-conflict') return { requestId: request.requestId, command: request.command, state: 'conflict', code: 'goal-revision-conflict', result: run, payloadHash: '' };
+        return { requestId: request.requestId, command: request.command, state: 'terminal', result: run, payloadHash: '' };
+      }
       case 'chat': { const p = ChatPayloadSchema.parse(payload); if (this.paused) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'paused', payloadHash: '' }; const result = await this.runtime.router.invoke({ id: request.requestId, name: 'send_chat', arguments: JSON.stringify({ text: p.text }) }, { signal: this.abortSignal, owner: this.runtime.ownerId }); if (this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', result, payloadHash: '' }; return { requestId: request.requestId, command: request.command, state: result.ok ? 'terminal' : 'unknown', result, payloadHash: '' }; }
       case 'pause': {
         // Abort first so the pausing event precedes any command receipt that reflects the abort.
@@ -476,13 +497,22 @@ export class ControlService {
         // Pause reaches the real scheduler and skill lifecycle, not just a control flag.
         try { this.runtime.scheduler.pause(); } catch { /* scheduler already stopped */ }
         try { this.runtime.lifecycle.humanControl('pause'); } catch { /* lifecycle already terminal */ }
+        let settled = false;
         try {
           if (this.runtime.runtimeProfile === 'client-offline') await this.runtime.bridgeService?.revokeControl('operator-pause');
           // Abort the runs that already started and cancel their executions so paused means every
           // in-flight write has stopped, not merely that new ones are refused.
-          await this.settled([...this.activeRuns.values()]); await this.interruptExecutions();
+          await this.cancelActiveExecutions();
+          settled = await this.settled([
+            ...this.activeExcept(claimKey), this.runtime.whenActionsSettle(),
+          ]);
         } finally { this.pausing = false; }
-        this.runtime.session.events.publish('runtime.pausing', {}, true); return { requestId: request.requestId, command: request.command, state: 'terminal', result: { paused: true }, payloadHash: '' };
+        const releaseUncertain = this.runtime.bridgeService?.status().shutdown.releaseUncertain === true;
+        const complete = settled && !releaseUncertain;
+        this.runtime.session.events.publish('runtime.pausing', { settled, releaseUncertain }, true);
+        return { requestId: request.requestId, command: request.command, state: complete ? 'terminal' : 'unknown',
+          ...(complete ? {} : { code: releaseUncertain ? 'input-release-unverified' : 'execution-settlement-timeout' }),
+          result: { paused: true, settled, releaseUncertain }, payloadHash: '' };
       }
       case 'resume': {
         // A stop/quit that already landed wins: resume must not clear the paused/stopping state.
@@ -516,36 +546,38 @@ export class ControlService {
         if (this.stopping) { const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody(); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' }; }
         this.abortActive(); this.stopping = true; this.paused = true; this.runtime.scheduler.close(); this.runtime.lifecycle.humanControl('stop');
         // Capture what was in flight: the aborted message receipt settles before the stop event is published.
-        await this.settled([...this.activeRuns.values()]);
+        await this.settled(this.activeExcept(claimKey));
         const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody();
         this.runtime.session.events.publish('runtime.stopping', { reason: 'stop', canceled, body }, true); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' };
       }
       case 'cancel': { const p = CancelPayloadSchema.parse(payload); const execution = this.executions().find(item => item.execution_id === p.executionId); if (!execution) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'execution-not-found', payloadHash: '' }; const invoke = await this.runtime.router.invoke({ id: request.requestId, name: 'cancel_execution', arguments: JSON.stringify(p) }); const after = this.runtime.store.getExecution(p.executionId); return { requestId: request.requestId, command: request.command, state: terminal.has(after?.status ?? '') ? 'terminal' : invoke.ok ? 'accepted' : 'unknown', code: invoke.ok ? undefined : invoke.error, result: after, payloadHash: '' }; }
       case 'save': { const checkpoint = { checkpointId: `runtime-${this.runtime.clock.now()}`, executionId: 'runtime', revision: (this.runtime.store.getLatestCheckpoint('runtime')?.revision ?? 0) + 1, payload: this.status() }; this.runtime.store.saveCheckpoint(checkpoint); return { requestId: request.requestId, command: request.command, state: 'terminal', result: checkpoint, payloadHash: '' }; }
       case 'quit': {
+        if (this.quitting) return { requestId: request.requestId, command: request.command, state: 'accepted', code: 'shutdown-in-progress', payloadHash: '' };
         this.abortActive(); this.quitting = true; this.stopping = true; this.paused = true; this.runtime.scheduler.close(); this.runtime.lifecycle.humanControl('quit');
-        await this.settled([...this.activeRuns.values()]);
+        await this.settled(this.activeExcept(claimKey));
         const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody();
-        this.runtime.session.events.publish('runtime.shutdown-requested', { canceled, body }, true);
-        // The quit decision is committed before close() so its receipt and control event stay
-        // durable; command() returns this same result without committing again.
-        const result: CommandResult = { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body, closed: true }, payloadHash: canonicalPayloadHash({ command: request.command, payload: request.payload, expectedRevision: request.expectedRevision }) };
-        // The quit decision and its control event are durable before close so a replayed read
-        // after restart sees a terminal receipt, not a pending one. The full envelope and its
-        // request hash are stored before the store closes (FEC-30). Use the scope/receipt
-        // context captured when the command was admitted: the bridge may change while quitting.
-        try {
-          this.runtime.store.updateActionReceipt(receipt.scope, request.requestId, 'completed', result.result, receipt.context, {
-            code: result.code,
-            fullResult: result,
-            requestJsonHash: receipt.requestJsonHash,
-            contextStatus: receipt.contextStatus,
+        try { this.runtime.session.events.publish('runtime.shutdown-requested', { canceled, body }, true); } catch { /* cleanup must still run */ }
+        this.committedClaimKey = claimKey;
+        const payloadHash = canonicalPayloadHash({ command: request.command, payload: request.payload, expectedRevision: request.expectedRevision });
+        const envelope = (report: { complete: boolean; uncertain: string[] }): CommandResult => ({
+          requestId: request.requestId, command: request.command, state: report.complete ? 'accepted' : 'unknown',
+          ...(report.complete ? {} : { code: 'shutdown-unverified' }),
+          result: { stopping: true, canceled, body, cleanup: report.complete ? 'complete' : 'uncertain', uncertain: report.uncertain }, payloadHash,
+        });
+        let receiptWritten = false;
+        const report = await this.runtime.close(shutdown => {
+          const durable = envelope(shutdown);
+          this.runtime.store.updateActionReceipt(receipt.scope, request.requestId, shutdown.complete ? 'completed' : 'unknown', durable.result, receipt.context, {
+            code: durable.code, fullResult: durable, requestJsonHash: receipt.requestJsonHash, contextStatus: receipt.contextStatus,
           });
-        } catch { /* store may already be unavailable */ }
-        this.runtime.session.events.publish('control.quit', { requestId: request.requestId, state: 'accepted', result: result.result }, true);
-        this.committedClaimKey = `${receipt.scope}:${request.requestId}`;
-        const closed = await this.closeRuntime(); this.closed = true;
-        return { ...result, result: { stopping: true, canceled, body, closed } };
+          receiptWritten = true;
+          try { this.runtime.session.events.publish('control.quit', { requestId: request.requestId, state: durable.state, result: durable.result }, true); } catch { /* receipt already committed */ }
+        }, body.error && body.error !== 'release-capability-unavailable' ? ['body-release-unverified'] : []);
+        const result = envelope(receiptWritten ? report : {
+          complete: false, uncertain: [...new Set([...report.uncertain, 'shutdown-receipt-unverified'])],
+        });
+        return { ...result, result: { ...(result.result as object), closed: report.complete } };
       }
     }
   }
@@ -554,9 +586,10 @@ export class ControlService {
   private async releaseBody(): Promise<{ released: boolean; error?: string }> {
     const bridge = this.runtime.bridge as { releaseOwnedInputs?: () => Promise<unknown> | unknown; stopBody?: () => Promise<unknown> | unknown };
     try {
-      if (typeof bridge.releaseOwnedInputs === 'function') await bridge.releaseOwnedInputs();
-      else if (typeof bridge.stopBody === 'function') await bridge.stopBody();
-      return { released: true };
+      const release = bridge.releaseOwnedInputs ?? bridge.stopBody;
+      if (!release) return { released: false, error: 'release-capability-unavailable' };
+      const proof = await release.call(bridge) as { released?: boolean } | undefined;
+      return proof?.released === true ? { released: true } : { released: false, error: 'input-release-unverified' };
     } catch (error) { return { released: false, error: error instanceof Error ? error.message : String(error) }; }
   }
 

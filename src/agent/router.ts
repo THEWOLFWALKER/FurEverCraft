@@ -580,7 +580,7 @@ export class ToolRouter {
         return { outcome: snapshot.outcome ?? (snapshot.state === 'succeeded' ? 'confirmed' : 'ambiguous'), value: snapshot.value, reason: snapshot.reason };
       }
       return invokeSkill();
-    });
+    }, admissionContext.goalRevision);
     // Settlement goes through the gateway and coordinator only; an unknown/ambiguous effect is
     // never reported as success and a prepared-but-never-dispatched effect stays distinguishable.
     if (sideEffect && effects.length > 0) {
@@ -606,8 +606,11 @@ export class ToolRouter {
     if (execution.status !== 'succeeded' || execution.outcome !== 'confirmed') {
       return { ok: false, result: execution, error: execution.reason ?? execution.outcome ?? execution.status };
     }
-    if (sideEffect && (effects.length === 0 || effects.some(effect => this.store!.getEffect(effect.effectId)?.status !== 'confirmed'))) {
-      return { ok: false, result: execution, error: 'effect-not-confirmed' };
+    if (sideEffect) {
+      const durableEffects = this.store.listEffects(execution.executionId);
+      if (!durableEffects.length || durableEffects.some(effect => effect.status !== 'confirmed')) {
+        return { ok: false, result: execution, error: 'effect-not-confirmed' };
+      }
     }
     return { ok: true, result: execution };
   }

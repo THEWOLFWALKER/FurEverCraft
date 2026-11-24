@@ -171,6 +171,17 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     expect(() => projection.peek()).toThrow('body-pose-unavailable');
   });
 
+  it('keeps expired coordinates stale when a packet only updates rotation', () => {
+    const { projection, clock } = makeProjection({ syntheticContinuousMotion: true });
+    anchor(projection);
+    clock.advance(201);
+    const original = projection.peek();
+    expect(projection.accept(packet('2042b600000000000001', 'client-to-server'), '2').status).toBe('decoded');
+    expect(projection.peek()).toMatchObject({
+      freshness: 'stale', observedAt: original.observedAt, pose: { x: original.pose.x, yaw: 91 },
+    });
+  });
+
   it('drops geometry on unload and capacity, then retires on a truncated chunk replacement', () => {
     const { projection } = makeProjection({ maxCells: 1 });
     anchor(projection);

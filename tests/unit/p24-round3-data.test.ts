@@ -308,6 +308,8 @@ describe('Round 3 — goals are body-scope isolated', () => {
       const command = await runtime.control.command({ requestId: 'revise-foreign', command: 'goal.revise', payload: { goalId: 'goal-b', expectedRevision: 1, change: 'hijack' } });
       expect(command.state).toBe('rejected');
       expect(command.code).toContain('goal-scope-mismatch');
+      const message = await runtime.control.command({ requestId: 'message-foreign', command: 'message', payload: { goalId: 'goal-b', text: 'act on foreign goal' } });
+      expect(message).toMatchObject({ state: 'rejected', code: 'goal-scope-mismatch' });
       // The foreign row (and its revision/context) is untouched.
       expect(store.getGoal('goal-b')).toMatchObject({ revision: 1, context: bodyB, spec: { text: 'scope B' } });
 

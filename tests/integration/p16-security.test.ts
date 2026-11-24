@@ -270,7 +270,8 @@ describe('P16 SSE cursor consistency and cleanup', { timeout: 20_000 }, () => {
     expect(initial.status).toBe(200);
     const firstGap = initial.frames.find(frame => frame.event === 'gap');
     const snapshot = initial.frames.find(frame => frame.event === 'snapshot');
-    expect(firstGap?.data).toMatchObject({ gap: true, reason: 'replay-overflow' });
+    expect(firstGap?.data).toMatchObject({ gap: true, reason: 'replay-overflow', cursor: '0', head });
+    expect(firstGap?.id).toBeUndefined();
     expect(snapshot?.id).toBe(head);
     expect(snapshot?.data.cursor).toBe(head);
     expect(snapshot?.data.gap).toBe(true);

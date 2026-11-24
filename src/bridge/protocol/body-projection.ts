@@ -223,7 +223,8 @@ export class ProtocolBodyProjection implements BodyAdapter {
         const continuous = elapsed !== undefined && elapsed >= 0 && elapsed <= Math.max(this.maxPoseAgeMs, MAX_FEEDBACK_SILENCE_MS);
         const bounded = !point || !anchor || Math.hypot(point.x - anchor.pose.x, point.y - anchor.pose.y, point.z - anchor.pose.z) <= 8;
         if (anchor && this.continuousClientFeedback && continuous && bounded && Object.keys(changed).length) {
-          this.anchor = { ...anchor, pose: { ...anchor.pose, ...changed }, observedAt: now, evidence: 'client-feedback' };
+          this.anchor = { ...anchor, pose: { ...anchor.pose, ...changed },
+            observedAt: point ? now : anchor.observedAt, evidence: point ? 'client-feedback' : anchor.evidence };
           this.revision++;
           this.refreshVolume(this.anchor.pose);
         } else if (pose && (!bounded || Object.entries(changed).some(([axis, value]) => pose[axis as keyof Pose3D] !== value))) {

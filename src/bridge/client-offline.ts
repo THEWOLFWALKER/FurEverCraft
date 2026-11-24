@@ -25,7 +25,10 @@ class CandidateObservation {
     const event = input as RelayCandidateEvent | undefined;
     if (!event || typeof event !== 'object' || !event.sessionEpoch || !event.observerEpoch) return;
     if (event.kind === 'session-open') {
-      if (this.connection && this.connection.observerEpoch === event.observerEpoch) return;
+      if (this.connection?.observerEpoch === event.observerEpoch
+        && (!this.connection.retired || this.connection.sessionEpoch === event.sessionEpoch)) return;
+      this.projection?.invalidate();
+      this.projection = undefined;
       this.connection = { sessionEpoch: event.sessionEpoch, observerEpoch: event.observerEpoch, retired: false, generation: 0 };
       return;
     }

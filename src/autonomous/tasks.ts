@@ -182,6 +182,11 @@ export class TaskScheduler {
       if (this.pending.size && !this.paused && !this.stopped) this.wake('coalesced');
     }
   }
-  observe(event: Event) { if (/goal|execution|effect|session|observation|error/.test(event.kind)) this.wake(event.kind); }
+  observe(event: Event) {
+    // The active decision already receives its tool results. Feeding its own
+    // execution/effect bookkeeping back into the scheduler can repeat a write.
+    if (this.running && /^(execution|effect)\./.test(event.kind)) return;
+    if (/goal|execution|effect|session|observation|error/.test(event.kind)) this.wake(event.kind);
+  }
   close() { this.stopped = true; this.planGeneration++; this.activeWake?.abort(); if (this.timer) clearTimeout(this.timer); this.timer = undefined; this.pending.clear(); }
 }

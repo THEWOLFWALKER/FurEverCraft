@@ -142,9 +142,10 @@ export type RuntimeAssembly = {
   ownership?: RuntimeOwnershipLock;
   startBridgeService?(): Promise<void>;
   observationAvailable(): boolean;
+  whenActionsSettle(): Promise<void>;
   start(): Promise<void>;
   recover(): Promise<import('./session.js').RecoveryResult>;
-  close(): Promise<ShutdownReport>;
+  close(settleReceipt?: (report: ShutdownReport) => void, initialUncertainty?: string[]): Promise<ShutdownReport>;
 };
 
 /**
@@ -460,6 +461,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
       dependencies, ownerId: session.ownerId, inputsEnabled, ownership, observationAvailable,
+      async whenActionsSettle() { await Promise.all([executor.whenIdle(), loop.whenIdle()]); },
       start(): Promise<void> {
         if (closing) return Promise.reject(new Error('runtime-closed'));
         return startPromise ??= (async () => {
@@ -479,11 +481,11 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         })().catch(error => { startPromise = undefined; throw error; });
       },
       recover: recoverRuntime,
-      close(): Promise<ShutdownReport> {
+      close(settleReceipt?: (report: ShutdownReport) => void, initialUncertainty: string[] = []): Promise<ShutdownReport> {
         if (shutdownPromise) return shutdownPromise;
         let resolveShutdown!: (report: ShutdownReport) => void;
         shutdownPromise = new Promise<ShutdownReport>(resolve => { resolveShutdown = resolve; });
-        const uncertain: string[] = [];
+        const uncertain = [...initialUncertainty];
         const attempt = (name: string, fn: () => unknown) => { try { fn(); } catch { uncertain.push(name); } };
         closing = true;
         cancelReconnect();
@@ -495,7 +497,13 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         attempt('execution-cancel-failed', () => executor.cancelAll('runtime-close'));
         attempt('lifecycle-cancel-failed', () => lifecycle.humanControl('runtime-close'));
         attempt('provider-cancel-failed', () => loop.stop());
+        const checkpoint = () => attempt('shutdown-receipt-write-failed', () => settleReceipt?.({ complete: uncertain.length === 0, uncertain: [...uncertain] }));
         const finalize = (): ShutdownReport => {
+          checkpoint();
+          if (uncertain.length) {
+            if (persistControlInterlock) attempt('interlock-uncertain-write-failed', () => store.setRuntimeInterlock('uncertain', { reason: uncertain.join(',') }));
+            return { complete: false, uncertain };
+          }
           try {
             if (persistControlInterlock) store.setRuntimeInterlock('clean');
             if (ownsStore) store.close();
@@ -532,6 +540,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
           if (bridgeShutdown?.errors.length) uncertain.push(...bridgeShutdown.errors);
           // Unknown cleanup retains DB ownership; another owner must not race old finalizers.
           if (uncertain.length) {
+            checkpoint();
             if (persistControlInterlock) attempt('interlock-uncertain-write-failed', () => store.setRuntimeInterlock('uncertain', { reason: uncertain.join(',') }));
             return { complete: false, uncertain };
           }
