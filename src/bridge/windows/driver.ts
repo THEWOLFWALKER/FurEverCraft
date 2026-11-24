@@ -244,7 +244,10 @@ export class JsonlHelperTransport implements HelperTransport {
     if (this.closed) return Promise.reject(new HelperError('helper-closed'));
     if (signal?.aborted) return Promise.reject(new HelperError('helper-aborted'));
     if (this.pending.has(request.requestId)) return Promise.reject(new HelperError('duplicate-request-id'));
-    if (this.pending.size >= this.maxInFlight) return Promise.reject(new HelperError('helper-inflight-limit'));
+    // Safety commands (release/stop/probe) bypass the in-flight cap so they cannot be starved.
+    if (this.pending.size >= this.maxInFlight && !SAFETY_COMMANDS.has(request.command)) {
+      return Promise.reject(new HelperError('helper-inflight-limit'));
+    }
     return new Promise<HelperResponse>((resolve, reject) => {
       const settle = (error?: Error, response?: HelperResponse) => {
         const waiter = this.pending.get(request.requestId);
@@ -463,7 +466,10 @@ export class WindowsHelperDriver {
   ): Promise<unknown> {
     // Safety operations remain available even when OS input is disabled.
     if (!this.enabled && !SAFETY_COMMANDS.has(command)) throw new HelperError('os-input-disabled');
-    if (this.inFlight >= this.options.inFlightLimit) throw new HelperError('helper-inflight-limit');
+    // Release/stop must never be starved by ordinary in-flight commands.
+    if (this.inFlight >= this.options.inFlightLimit && !SAFETY_COMMANDS.has(command)) {
+      throw new HelperError('helper-inflight-limit');
+    }
     const requestId = `${command}_${++this.requestSequence}`;
     this.inFlight += 1;
     try {
@@ -512,7 +518,8 @@ export class WindowsHelperDriver {
       const stale = this.now() - this.lastHeartbeatAt > this.options.heartbeatTimeoutMs;
       if (stale && !this.releasedForStaleHeartbeat) {
         this.releasedForStaleHeartbeat = true;
-        void this.releaseOwnedInputs().catch(() => undefined);
+        // Latch only on success: a failed release clears the latch so the next tick retries.
+        void this.releaseOwnedInputs().catch(() => { this.releasedForStaleHeartbeat = false; });
       }
     }, Math.min(this.heartbeatMs, 250));
   }

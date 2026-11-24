@@ -34,6 +34,16 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
     if (receipt?.released !== true) throw new Error('motion-release-unverified');
     owner = undefined;
   }
+  async function dispatchOwned(send: () => Promise<unknown>): Promise<unknown> {
+    try {
+      return await send();
+    } catch (error) {
+      // A failed dispatch leaves OS input state unknown: release before surfacing the error.
+      // If release also fails, owner stays set so a later release()/releaseAll() can retry.
+      try { await releaseCurrent(); } catch { /* keep owner for retry */ }
+      throw error;
+    }
+  }
   return {
     get owner() { return owner; },
     release(ownerToken: string) {
@@ -78,7 +88,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
           const dx = Math.max(-maxTurnCounts, Math.min(maxTurnCounts, counts));
           if (dx === 0) return reply(false, sample.revision, 'motion-below-calibration-resolution');
           owner = plan.ownerToken;
-          dispatched = await driver.moveRelative(dx, 0, plan.commandId, dispatchedUntil, current.generation);
+          dispatched = await dispatchOwned(() => driver.moveRelative(dx, 0, plan.commandId, dispatchedUntil, current.generation));
         } else {
           const yaw = sample.pose.yaw * Math.PI / 180;
           // WorldObservation uses the Motor convention (+X is 0°, +Z is 90°).
@@ -92,7 +102,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
           if (Math.abs(across) > threshold) held[across > 0 ? right : left] = true;
           if (!Object.keys(held).length) return reply(false, sample.revision, 'motion-zero-direction');
           owner = plan.ownerToken;
-          dispatched = await driver.setHeldInputs(held, current.generation, dispatchedUntil);
+          dispatched = await dispatchOwned(() => driver.setHeldInputs(held, current.generation, dispatchedUntil));
         }
         const receipt = dispatched as { accepted?: boolean; ambiguous?: boolean; partial?: boolean } | undefined;
         const after = authority();
