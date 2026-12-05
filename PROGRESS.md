@@ -13,6 +13,12 @@
 
 - **done-limited** · `JsonlHelperTransport` 将正负回包、超时、中止、关闭和进程失败汇入同一个 waiter；只由该 waiter 删除登记、清理 timer/listener 并结算。纯 stdio Node 子进程夹具在旧实现实见匹配帧后才触发截止（12 通过、3 失败）；修复后 Node 22.23.4 的 typecheck、build 退出 0，单 worker 定向 6 文件 22/22 通过，各步任务进程残留 0。只读规格与质量审查通过。迟到帧验证限定为不同 requestId；进程 error/stdin error 路径经静态审查，未单独故障注入。不证明 Windows 原生运行或整套全绿。首推仍冻结。
 
+### 阶段 2.2：Node 释放证据与安全队列
+
+- **done-limited** · `releaseOwnedInputs` 以 promise identity + epoch 双重围栏更新不确定状态；跨 epoch 迟到成功不能清当前代 latch。相同 epoch 合并、跨 epoch 不合并；`released:true` 才清不确定；普通动作在不确定时阻断，probe/getWindowState/release/shutdown 保留安全通道，普通槽位满时安全释放仍可入场。跨 epoch 红灯后 `windows-driver` 10/10，typecheck/build 通过，任务残留 0。待独立复审确认后提交。
+
+- **not-done** · `WindowsHelperDriver` 现校验 `released:true` 才解除不确定，超时/缺失/迟到旧回执不能放行普通动作；同 epoch release 合并、跨 epoch 不合并，普通槽满仍允许 safety release。定向红灯后 `windows-driver.test.ts` 9/9、typecheck/build 通过，未提交，待独立只读审查。
+
 ### 阶段 2.1：原生世代与逐键释放
 
 - **done-limited** · 修正后同身份同世代重绑不刷新租约、不清序号/去重；退役世代不能重绑，最多记住 1024 个退役值，满额拒绝新绑定而不驱逐旧值；旧世代或过期空 held 请求不能释放当前输入。专用紧急释放不依赖新鲜焦点。释放失败的键保留并单独重试，click 半失败不补发。Node 仅在新世代绑定获确认后重置序号。原生重绑/空集负例 3 红，Node 负例 1 红；修正后 Mono/C#5 编译、Node 22 typecheck、build、单 worker 定向四文件 28 通过、1 项 Windows 专用监控跳过，残留 0。原审查代理确认两项阻断均已解决。未证明 Windows PowerShell 5.1 实测，也未证明跨层缓存淘汰后可重用 command ID。后续 Node 释放证据和队列限额尚未验收。

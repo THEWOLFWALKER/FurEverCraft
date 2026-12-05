@@ -306,7 +306,7 @@ export type WindowsHelperDriverOptions = {
 
 type DedupRecord = { hash: string; sequence: number; at: number; status: 'receipt' | 'attempted' };
 
-const SAFETY_COMMANDS: ReadonlySet<HelperCommand> = new Set(['probe', 'releaseOwnedInputs', 'shutdown']);
+const SAFETY_COMMANDS: ReadonlySet<HelperCommand> = new Set(['probe', 'getWindowState', 'releaseOwnedInputs', 'shutdown']);
 const NON_IDEMPOTENT: ReadonlySet<HelperCommand> = new Set(['moveRelative', 'click', 'typeText']);
 
 function canonicalJson(value: unknown): string {
@@ -340,6 +340,9 @@ export class WindowsHelperDriver {
   private readonly options: Required<WindowsHelperDriverOptions>;
   private readonly dedup = new Map<string, DedupRecord>();
   private inFlight = 0;
+  private releaseInFlight?: Promise<unknown>;
+  private releaseEpoch?: string;
+  private releaseUncertain = false;
 
   constructor(
     private readonly transport: HelperTransport,
@@ -460,6 +463,7 @@ export class WindowsHelperDriver {
     if (this.inFlight >= this.options.inFlightLimit && !SAFETY_COMMANDS.has(command)) {
       throw new HelperError('helper-inflight-limit');
     }
+    if (this.releaseUncertain && !SAFETY_COMMANDS.has(command)) throw new HelperError('release-uncertain');
     const requestId = `${command}_${++this.requestSequence}`;
     this.inFlight += 1;
     try {
@@ -666,7 +670,23 @@ export class WindowsHelperDriver {
   }
 
   releaseOwnedInputs() {
-    return this.command('releaseOwnedInputs', {}, { timeoutMs: this.options.releaseTimeoutMs, timeoutCode: 'helper-release-timeout' });
+    const epoch = this.epoch;
+    if (this.releaseInFlight && this.releaseEpoch === epoch) return this.releaseInFlight;
+    const release = this.command('releaseOwnedInputs', {}, { timeoutMs: this.options.releaseTimeoutMs, timeoutCode: 'helper-release-timeout' })
+      .then(result => {
+        const record = result as { released?: unknown } | undefined;
+        if (!record || record.released !== true) throw new HelperError('release-unconfirmed');
+        if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseUncertain = false;
+        return result;
+      })
+      .catch(error => {
+        if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseUncertain = true;
+        throw error;
+      })
+      .finally(() => { if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseInFlight = undefined; });
+    this.releaseEpoch = epoch;
+    this.releaseInFlight = release;
+    return release;
   }
 
   async heartbeat() {
