@@ -35,6 +35,18 @@
 
 - **规则** · 新增阶段验收必须核对源码真实调用链、实际合同字段和版本；区分 fixture 回显、自证投影、跨层边界与独立世界证据。未 `await`、旧 dist、恒成功 fixture、错误 scope、臆造字段/不存在 API、多契约之间字段未逐层核对，均视为假阳性风险。每阶段持久化至少一个真实红灯、一个跨层边界、一个重启/迟到/取消或资源上界场景，并记录未覆盖项为 `not-done`/`done-limited`。
 
+### 阶段 6：独立世界证据与纵向链（进行中）
+
+- **not-done** · 阶段 4 SSE 仍 `not-done`：file-backed restart/durable replay/volatile separation/ring gap/scope probes valid pass，但 HTTP slow-writer/resync 独立字节观察未覆盖。阶段 5 模型恢复仍 `not-done`：真实 ProviderSession→provider→ledger→SQLite focused matrix 通过，但跨轮 provider failure、跨进程 model-turn durable continuation、完整 old revision/goal matrix及外部 provider均未覆盖。证据见 `docs/superpowers/evidence/stage4-sse.md`、`stage5-model-recovery.md`。
+
+### 阶段 5：模型轮次恢复（进行中）
+
+- **not-done** · 已核对真实 `ProviderSession → ModelProvider.complete → ToolExecutionLedger → SQLite receipt/effect` 调用链。现有真实测试覆盖同命令重放不重复、同 ID 参数冲突、effect revision/legal transition、pending receipt recovery；未伪造新增红灯。仍需聚焦 provider dispatch failure 跨轮次、restart 时 model-turn 持久化（当前 ledger 为进程内）、old revision 不覆盖。证据见 `docs/superpowers/evidence/stage5-model-recovery.md`。
+
+### 阶段 4：SSE 游标跨重启（进行中）
+
+- **not-done** · 阶段 3.2 已提交 `4282aec`（done-limited）。已核对真实 EventHub/store/HTTP SSE 调用链；独立 file-backed durable replay、bootEpoch、ring low-water/gap、scope filtering 探针通过，未发现产品红灯。有效剩余缺口是 HTTP slow-writer/resync 的独立字节级观察：当前 fetch/readers 没有 deterministic 慢 writable socket；不能把旧 import 错误或同一投影自证当红灯。证据见 `docs/superpowers/evidence/stage4-sse.md`，阶段仍 not-done。
+
 ### 阶段 3.2：重开与 interlock
 
 - **done-limited** · 使用真实 `createExecutionRuntime`/`runtime-shutdown` 入口验证：A 处于 `closing` 时 B 被 `runtime-control-owned` 拒绝；`uncertain` 释放锁后 B 被 `runtime-control-interlock-unclean` 拒绝；`clean` 后可接管；shutdown/readonly 调用链通过。证据见 `docs/superpowers/evidence/stage3-interlock.md`。单 worker 定向通过，typecheck/build 通过，RSS 峰值 452042752 B，残留 0。限制：仅离线 SQLite 与注入 bridge shutdown；未覆盖真实 child/helper、Minecraft、OS input、浏览器。

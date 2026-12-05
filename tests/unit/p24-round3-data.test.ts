@@ -10,6 +10,7 @@ import { commandScopeFor } from '../../src/control/service.js';
 import { createControlServer } from '../../src/server/index.js';
 import { collectDoctorReport } from '../../src/diagnostics/doctor.js';
 import { exportTraceFromStore } from '../../src/diagnostics/trace.js';
+import { EventHub } from '../../src/diagnostics/events.js';
 
 const tempDb = () => {
   const dir = mkdtempSync(join(tmpdir(), 'furevercraft-round3-data-'));
@@ -93,6 +94,45 @@ describe('Round 3 — memory timestamps use the wall clock, not a monotonic runt
       wall.mockRestore();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Stage 4 — SSE cursor restart and durability contracts', () => {
+  it('uses a new boot identity after restart while durable cursor bytes replay independently', async () => {
+    const { dir, db } = tempDb();
+    const first = new SQLiteStore(db);
+    const hubA = new EventHub(2, first as any);
+    const durable = hubA.publish('durable.test', { value: 'A' }, true);
+    hubA.publish('volatile.test', { value: 'V' }, false);
+    const cursor = hubA.head();
+    first.close();
+    const second = new SQLiteStore(db);
+    const hubB = new EventHub(2, second as any);
+    expect(hubB.bootEpoch).not.toBe(hubA.bootEpoch);
+    const replay = hubB.read('0', 20);
+    expect(replay.events.find(event => event.seq === durable.seq)?.payload).toEqual({ value: 'A' });
+    expect(replay.events.some(event => event.payload && (event.payload as any).value === 'V')).toBe(false);
+    expect(cursor).toBe(hubA.head());
+    second.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('reports low-water and gap when the in-memory ring overwrites non-durable events', () => {
+    const hub = new EventHub(2);
+    hub.publish('volatile', { n: 1 }); hub.publish('volatile', { n: 2 }); hub.publish('volatile', { n: 3 });
+    const read = hub.read('0');
+    expect(read.availableFrom).toBe('2');
+    expect(read.gap).toBe(true);
+    expect(read.events.map(event => event.seq)).toEqual(['2', '3']);
+  });
+
+  it('scope filters durable replay independently of the in-memory projection', () => {
+    const store = new SQLiteStore(':memory:');
+    const hub = new EventHub(8, store as any, { serverProfileId: 'a', accountId: 'a', worldGenerationId: 'w', dimension: 'overworld' } as any);
+    hub.publish('scope.a', { value: 'A' }, true, { serverProfileId: 'a', accountId: 'a', worldGenerationId: 'w', dimension: 'overworld' });
+    hub.publish('scope.b', { value: 'B' }, true, { serverProfileId: 'b', accountId: 'b', worldGenerationId: 'w', dimension: 'overworld' });
+    const read = hub.read('0', 20, undefined, event => (event.context as any)?.accountId === 'a');
+    expect(read.events.map(event => (event.payload as any).value)).toEqual(['A']);
   });
 });
 
