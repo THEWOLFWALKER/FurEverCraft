@@ -95,6 +95,45 @@ describe('Windows helper driver offline contract', () => {
     }
   });
 
+  it('keeps same-epoch dedup and sequences across a rebind, but resets for confirmed new authority', async () => {
+    let now = 100;
+    let movedToB = false;
+    const transport = new FakeHelperTransport(request => {
+      if (request.command === 'bindWindow') {
+        if (request.epoch === 'A' && movedToB) return { requestId: request.requestId, ok: false, errorCode: 'stale-epoch' };
+        if (request.epoch === 'A' && request.pid !== 12) return { requestId: request.requestId, ok: false, errorCode: 'epoch-identity-mismatch' };
+        if (request.epoch === 'B') movedToB = true;
+        return { requestId: request.requestId, ok: true, result: { bound: true, pid: request.pid, hwnd: request.hwnd, epoch: request.epoch } };
+      }
+      if (request.command === 'getWindowState') return { requestId: request.requestId, ok: true, result: { exists: true, focused: true, visible: true, pid: 12, hwnd: '0xc' } };
+      return { requestId: request.requestId, ok: true };
+    });
+    const driver = new WindowsHelperDriver(transport, true, () => now);
+    try {
+      await driver.bindWindow(12, '0xc', 'A');
+      await driver.getWindowState();
+      await driver.click('left', 'once', 5_000, 2);
+      await expect(driver.bindWindow(13, '0xd', 'A')).rejects.toThrow('epoch-identity-mismatch');
+      expect(driver.state()).toMatchObject({ bound: false, dedup: { size: 1, highWater: 1, commandSequence: 1 } });
+      now = 2_000;
+      await driver.bindWindow(12, '0xc', 'A');
+      expect(driver.state()).toMatchObject({ heartbeat: { stale: true }, dedup: { size: 1, highWater: 1, commandSequence: 1 }, generation: 2 });
+      await driver.heartbeat();
+      await driver.getWindowState();
+      expect(await driver.click('left', 'once', 5_000, 2)).toEqual({ duplicate: true });
+      await driver.click('left', 'next', 5_000, 2);
+      await driver.bindWindow(12, '0xc', 'B');
+      await driver.getWindowState();
+      await driver.click('left', 'once', 5_000, 2);
+      await expect(driver.bindWindow(12, '0xc', 'A')).rejects.toThrow('stale-epoch');
+      expect(driver.state()).toMatchObject({ bound: false, dedup: { size: 1, highWater: 1, commandSequence: 1 } });
+      await driver.bindWindow(12, '0xc', 'B');
+      await driver.getWindowState();
+      expect(await driver.click('left', 'once', 5_000, 2)).toEqual({ duplicate: true });
+      expect(transport.requests.filter(request => request.command === 'click').map(request => [request.epoch, request.commandSeq])).toEqual([['A', 1], ['A', 2], ['B', 1]]);
+    } finally { await driver.shutdown(); }
+  });
+
   it('does not let delayed focus evidence reopen a more recent window query', async () => {
     let replyToOlderQuery: (() => void) | undefined;
     const transport = new FakeHelperTransport(request => {

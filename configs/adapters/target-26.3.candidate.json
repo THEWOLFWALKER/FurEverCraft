@@ -55,8 +55,8 @@
     {
       "role": "native",
       "path": "native/windows/FurEverCraft.Helper.Core.cs",
-      "sha256": "e6a1de11caaa191722981f0772d6eede8412a70f4a782f590c89db3432eb8c5d",
-      "bytes": 63124
+      "sha256": "00bd4fbbf7fbe543ba6d1c63828115d0b9daa2f84dd61694bbf76d4d0ffd9d06",
+      "bytes": 69618
     },
     {
       "role": "native",

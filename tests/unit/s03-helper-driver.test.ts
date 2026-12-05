@@ -41,7 +41,7 @@ describe('S03 helper driver hardening', () => {
     driver.forceStop();
   });
 
-  it('bounds dedup capacity/TTL and clears it on a new epoch or bind (FEC-19)', async () => {
+  it('bounds dedup capacity/TTL and clears it on a confirmed new epoch (FEC-19)', async () => {
     let now = 1_000;
     const transport = new FakeHelperTransport(request => request.command === 'bindWindow'
       ? { requestId: request.requestId, ok: true, result: { bound: true, pid: request.pid, hwnd: request.hwnd } }
@@ -64,7 +64,9 @@ describe('S03 helper driver hardening', () => {
     expect(sentClicks()).toBe(4);
 
     driver.setEpoch('epoch-2');
-    expect(driver.state()).toMatchObject({ epoch: 'epoch-2' });
+    expect(driver.state()).toMatchObject({ epoch: 'epoch-2', bound: false });
+    expect(driver.state().dedup).toMatchObject({ size: 2, highWater: 4, commandSequence: 4 });
+    await driver.bindWindow(1, 'h');
     expect(driver.state().dedup).toMatchObject({ size: 0, highWater: 0, commandSequence: 0 });
     driver.forceStop();
   });

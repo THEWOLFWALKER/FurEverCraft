@@ -34,6 +34,7 @@ namespace FurEverCraft.Helper
     internal sealed class HelperException : Exception
     {
         public readonly string Code;
+        public Dictionary<string, object> Result;
         public HelperException(string code) : base(code) { this.Code = code; }
         public HelperException(string code, string message) : base(message) { this.Code = code; }
     }
@@ -99,12 +100,24 @@ namespace FurEverCraft.Helper
         public long MouseMoves;
         public long MouseDowns;
         public long MouseUps;
+        public long KeyUpAttempts;
+        public string FailReleaseKey = string.Empty;
         public int SendInputCalls { get { return 0; } }
         public void KeyDown(ushort code, bool scanCode, bool extended) { this.KeyDowns += 1; }
-        public void KeyUp(ushort code, bool scanCode, bool extended) { this.KeyUps += 1; }
+        public void KeyUp(ushort code, bool scanCode, bool extended)
+        {
+            this.KeyUpAttempts += 1;
+            string key = (scanCode ? "scan:" : "") + code.ToString(CultureInfo.InvariantCulture) + (scanCode && extended ? ":ext" : "");
+            if (key == this.FailReleaseKey) throw new HelperException("fixture-key-up-failed");
+            this.KeyUps += 1;
+        }
         public void MouseMove(int dx, int dy) { this.MouseMoves += 1; }
         public void MouseDown(string button) { this.MouseDowns += 1; }
-        public void MouseUp(string button) { this.MouseUps += 1; }
+        public void MouseUp(string button)
+        {
+            if ("mouse:" + button == this.FailReleaseKey) throw new HelperException("fixture-mouse-up-failed");
+            this.MouseUps += 1;
+        }
         public void TextUnit(char unit) { this.TextUnits += 1; }
         public string Capture(long hwnd) { return string.Empty; }
     }
@@ -271,6 +284,7 @@ namespace FurEverCraft.Helper
     {
         public string PayloadHash;
         public Dictionary<string, object> Receipt;
+        public string ErrorCode;
         public long Sequence;
         public long StoredAtWall;
     }
@@ -289,13 +303,16 @@ namespace FurEverCraft.Helper
         private readonly AutoResetEvent inboundSignal = new AutoResetEvent(false);
         private readonly Dictionary<string, bool> held = new Dictionary<string, bool>(StringComparer.Ordinal);
         private readonly Dictionary<string, DedupEntry> dedup = new Dictionary<string, DedupEntry>(StringComparer.Ordinal);
+        private const int MaxRetiredEpochs = 1024;
+        private readonly HashSet<string> retiredEpochs = new HashSet<string>(StringComparer.Ordinal);
         private readonly string helperEpoch = Guid.NewGuid().ToString("N");
         private Thread readerThread;
         private Thread watchdogThread;
         private volatile bool eof;
         private volatile bool stopped;
         private bool stopAfterResponse;
-        private long sequenceNumber;
+        private bool shutdownRequested;
+        private bool releaseUncertain;
         private long heartbeatDeadlineMono = long.MaxValue;
         private long pulseDeadlineMono = long.MaxValue;
         private bool heartbeatArmed;
@@ -342,8 +359,7 @@ namespace FurEverCraft.Helper
                 }
                 if (this.eof && this.inbound.IsEmpty) break;
             }
-            lock (this.stateLock) { this.ReleaseAllLocked("helper-exit"); }
-            return 0;
+            lock (this.stateLock) { return this.ReleaseAllLocked("helper-exit") ? 0 : 4; }
         }
 
         private void ReadStdinLoop()
@@ -389,7 +405,7 @@ namespace FurEverCraft.Helper
                             {
                                 this.heartbeatExpired = true;
                                 this.heartbeatExpirations += 1;
-                                this.ReleaseAllLocked("heartbeat-expired");
+                                if (!this.releaseUncertain) this.ReleaseAllLocked("heartbeat-expired");
                             }
                         }
                         if (this.held.Count > 0 && now >= this.pulseDeadlineMono)
@@ -424,7 +440,7 @@ namespace FurEverCraft.Helper
             }
             catch (HelperException error)
             {
-                this.WriteResponse(requestId, false, null, error.Code, error.Code);
+                this.WriteResponse(requestId, false, error.Result, error.Code, error.Code);
             }
             catch (Exception error)
             {
@@ -498,6 +514,15 @@ namespace FurEverCraft.Helper
         {
             lock (this.stateLock)
             {
+                if (request.ContainsKey("dryRunFailReleaseKey"))
+                {
+                    DryRunInputSink fixture = this.sink as DryRunInputSink;
+                    if (fixture == null) throw new HelperException("dry-run-only");
+                    string key = ReadString(request, "dryRunFailReleaseKey", null);
+                    if (key == null || key.Length > 32 || ContainsControl(key)) throw new HelperException("invalid-held-input");
+                    if (key.Length != 0) ValidateHeldKey(key);
+                    fixture.FailReleaseKey = key;
+                }
                 if (Has(request, "heartbeatTimeoutMs")) this.options.HeartbeatTimeoutMs = HelperOptions.Clamp(ReadInt(request, "heartbeatTimeoutMs", this.options.HeartbeatTimeoutMs), 50, 500);
                 if (Has(request, "pulseTtlMs")) this.options.PulseTtlMs = HelperOptions.Clamp(ReadInt(request, "pulseTtlMs", this.options.PulseTtlMs), 1, 150);
                 if (Has(request, "dedupCapacity")) this.options.DedupCapacity = HelperOptions.Clamp(ReadInt(request, "dedupCapacity", this.options.DedupCapacity), 1, 4096);
@@ -515,7 +540,7 @@ namespace FurEverCraft.Helper
             string hwnd = ReadString(request, "hwnd", null);
             if (pid <= 0) throw new HelperException("window-identity-required");
             if (string.IsNullOrEmpty(hwnd) || hwnd.Length > 32 || ContainsControl(hwnd)) throw new HelperException("window-identity-required");
-            string requestedEpoch = ReadString(request, "epoch", null);
+            string requestedEpoch = RequireEpoch(request);
 
             long handle = 0;
             if (!this.dryRun)
@@ -530,14 +555,24 @@ namespace FurEverCraft.Helper
 
             lock (this.stateLock)
             {
-                this.ReleaseAllLocked("bind");
+                if (this.shutdownRequested) throw new HelperException("helper-stopping");
+                if (this.retiredEpochs.Contains(requestedEpoch)) throw new HelperException("stale-epoch");
+                if (this.bound && string.Equals(requestedEpoch, this.epoch, StringComparison.Ordinal))
+                {
+                    if (pid != this.boundPid || hwnd != this.boundHwnd) throw new HelperException("epoch-identity-mismatch");
+                    if (this.releaseUncertain) throw this.ReleaseFailureLocked("release-uncertain");
+                    return this.BindingReceiptLocked();
+                }
+                // Never evict retired authority. When saturated, only the current binding and release remain usable.
+                if (this.bound && this.retiredEpochs.Count >= MaxRetiredEpochs) throw new HelperException("epoch-history-full");
+                if (this.releaseUncertain || !this.ReleaseAllLocked("bind")) throw this.ReleaseFailureLocked("release-uncertain");
+                if (this.bound) this.retiredEpochs.Add(this.epoch);
                 this.bound = true;
                 this.boundPid = pid;
                 this.boundHwnd = hwnd;
-                this.epoch = requestedEpoch == null ? this.epoch : requestedEpoch;
+                this.epoch = requestedEpoch;
                 this.generation = -1;
                 this.highWater = 0;
-                this.sequenceNumber = 0;
                 this.dedup.Clear();
                 this.heartbeatArmed = true;
                 this.heartbeatExpired = false;
@@ -545,15 +580,19 @@ namespace FurEverCraft.Helper
                 this.pulseDeadlineMono = long.MaxValue;
                 this.fakeFocused = true;
                 this.fakeVisible = true;
-                Dictionary<string, object> result = this.CountersLocked();
-                result["bound"] = true;
-                result["pid"] = this.boundPid;
-                result["hwnd"] = this.boundHwnd;
-                result["epoch"] = this.epoch;
-                result["helperEpoch"] = this.helperEpoch;
-                result["dryRun"] = this.dryRun;
-                return result;
+                return this.BindingReceiptLocked();
             }
+        }
+
+        private Dictionary<string, object> BindingReceiptLocked()
+        {
+            Dictionary<string, object> result = this.CountersLocked();
+            result["bound"] = this.bound;
+            result["pid"] = this.boundPid;
+            result["hwnd"] = this.boundHwnd;
+            result["helperEpoch"] = this.helperEpoch;
+            result["dryRun"] = this.dryRun;
+            return result;
         }
 
         private Dictionary<string, object> GetWindowState()
@@ -606,7 +645,7 @@ namespace FurEverCraft.Helper
         {
             lock (this.stateLock)
             {
-                this.ReleaseAllLocked("release-requested");
+                if (!this.ReleaseAllLocked("release-requested")) throw this.ReleaseFailureLocked("release-uncertain");
                 Dictionary<string, object> result = this.CountersLocked();
                 result["released"] = true;
                 return result;
@@ -617,12 +656,19 @@ namespace FurEverCraft.Helper
         {
             lock (this.stateLock)
             {
-                this.ReleaseAllLocked("shutdown");
+                this.shutdownRequested = true;
+                if (!this.ReleaseAllLocked("shutdown"))
+                {
+                    HelperException error = this.ReleaseFailureLocked("release-uncertain");
+                    error.Result["stopped"] = false;
+                    throw error;
+                }
                 this.bound = false;
                 this.pulseDeadlineMono = long.MaxValue;
                 this.stopAfterResponse = true;
                 Dictionary<string, object> result = this.CountersLocked();
                 result["stopped"] = true;
+                result["released"] = true;
                 return result;
             }
         }
@@ -637,15 +683,19 @@ namespace FurEverCraft.Helper
 
             lock (this.stateLock)
             {
-                this.PrepareEpochLocked(request);
-                // An empty replacement is an emergency release: it is allowed even when the
-                // lease/focus/owner preconditions are no longer satisfactory.
+                this.CheckEpochLocked(request);
+                // Empty replacements still belong to an owner. The separate, unfenced
+                // releaseOwnedInputs command is always available for emergency cleanup.
                 if (target.Count == 0)
                 {
-                    this.ReleaseAllLocked("empty-held-set");
-                    if (sequence > this.highWater) this.highWater = sequence;
+                    this.CheckOwnerOrderLocked(requestedGeneration, sequence);
+                    if (sessionNow() >= leaseUntil) throw new HelperException("input-expired");
+                    if (!this.ReleaseAllLocked("empty-held-set")) throw this.ReleaseFailureLocked("release-uncertain");
+                    this.generation = requestedGeneration;
+                    this.CommitSequenceLocked(sequence);
                     Dictionary<string, object> releaseResult = this.CountersLocked();
                     releaseResult["accepted"] = true;
+                    releaseResult["released"] = true;
                     releaseResult["generation"] = this.generation;
                     releaseResult["commandSequence"] = sequence;
                     return releaseResult;
@@ -674,7 +724,7 @@ namespace FurEverCraft.Helper
 
             lock (this.stateLock)
             {
-                this.PrepareEpochLocked(request);
+                this.CheckEpochLocked(request);
                 Dictionary<string, object> duplicate;
                 if (this.TryDuplicateLocked(commandId, payloadHash, out duplicate)) return duplicate;
                 this.CheckActionLocked(leaseUntil, requestedGeneration, sequence);
@@ -701,13 +751,28 @@ namespace FurEverCraft.Helper
 
             lock (this.stateLock)
             {
-                this.PrepareEpochLocked(request);
+                this.CheckEpochLocked(request);
                 Dictionary<string, object> duplicate;
                 if (this.TryDuplicateLocked(commandId, payloadHash, out duplicate)) return duplicate;
                 this.CheckActionLocked(leaseUntil, requestedGeneration, sequence);
+                string key = "mouse:" + button;
+                if (this.held.ContainsKey(key)) throw new HelperException("mouse-button-already-held");
                 this.CommitSequenceLocked(sequence);
                 this.sink.MouseDown(button);
-                this.sink.MouseUp(button);
+                this.held.Add(key, true);
+                try { this.sink.MouseUp(button); }
+                catch (Exception)
+                {
+                    this.MarkReleaseUncertainLocked();
+                    HelperException failure = this.ReleaseFailureLocked("click-release-uncertain");
+                    failure.Result["accepted"] = false;
+                    failure.Result["ambiguous"] = true;
+                    failure.Result["commandId"] = commandId;
+                    failure.Result["commandSequence"] = sequence;
+                    this.StoreReceiptLocked(commandId, payloadHash, sequence, failure.Result, failure.Code);
+                    throw failure;
+                }
+                this.held.Remove(key);
                 Dictionary<string, object> result = this.CountersLocked();
                 result["accepted"] = true;
                 result["commandId"] = commandId;
@@ -739,7 +804,7 @@ namespace FurEverCraft.Helper
 
             lock (this.stateLock)
             {
-                this.PrepareEpochLocked(request);
+                this.CheckEpochLocked(request);
                 Dictionary<string, object> duplicate;
                 if (this.TryDuplicateLocked(commandId, payloadHash, out duplicate)) return duplicate;
                 this.CheckActionLocked(leaseUntil, requestedGeneration, sequence);
@@ -797,12 +862,12 @@ namespace FurEverCraft.Helper
                 if (!this.bound) throw new HelperException("window-not-found");
                 if (this.dryRun)
                 {
-                    Dictionary<string, object> result = this.CountersLocked();
-                    result["accepted"] = true;
-                    result["synthetic"] = true;
-                    result["limitation"] = "dry-run";
-                    result["source"] = "fixture";
-                    return result;
+                    Dictionary<string, object> fixtureResult = this.CountersLocked();
+                    fixtureResult["accepted"] = true;
+                    fixtureResult["synthetic"] = true;
+                    fixtureResult["limitation"] = "dry-run";
+                    fixtureResult["source"] = "fixture";
+                    return fixtureResult;
                 }
                 IntPtr handle = new IntPtr(long.Parse(this.boundHwnd, CultureInfo.InvariantCulture));
                 if (!SendInputSink.WindowExists(handle)) throw new HelperException("window-not-found");
@@ -848,33 +913,32 @@ namespace FurEverCraft.Helper
             return value;
         }
 
-        private void PrepareEpochLocked(Dictionary<string, object> request)
+        private static string RequireEpoch(Dictionary<string, object> request)
         {
             string requested = ReadString(request, "epoch", null);
-            if (requested == null || requested == this.epoch) return;
-            // A new epoch invalidates held input, dedup entries and the sequence high-water.
-            this.ReleaseAllLocked("epoch-change");
-            this.epoch = requested;
-            this.generation = -1;
-            this.highWater = 0;
-            this.sequenceNumber = 0;
-            this.dedup.Clear();
+            if (string.IsNullOrWhiteSpace(requested)) throw new HelperException("epoch-required");
+            if (requested.Length > 256 || ContainsControl(requested)) throw new HelperException("invalid-epoch");
+            return requested;
+        }
+
+        private void CheckEpochLocked(Dictionary<string, object> request)
+        {
+            string requested = RequireEpoch(request);
+            if (!this.bound) throw new HelperException("window-not-bound");
+            if (!string.Equals(requested, this.epoch, StringComparison.Ordinal)) throw new HelperException("stale-epoch");
         }
 
         private void CheckActionLocked(long leaseUntil, long requestedGeneration, long sequence)
         {
+            if (this.shutdownRequested) throw new HelperException("helper-stopping");
+            if (this.releaseUncertain) throw this.ReleaseFailureLocked("release-uncertain");
             if (!this.bound) throw new HelperException("window-not-bound");
+            this.CheckOwnerOrderLocked(requestedGeneration, sequence);
             if (!this.dryRun && !this.IsIdentityValidLocked()) throw new HelperException("window-not-found");
             if (!this.IsFocusedLocked())
             {
                 this.ReleaseAllLocked("focus-lost");
                 throw new HelperException("window-not-focused");
-            }
-            if (requestedGeneration < this.generation) throw new HelperException("stale-generation");
-            if (requestedGeneration > this.generation)
-            {
-                this.ReleaseAllLocked("generation-change");
-                this.generation = requestedGeneration;
             }
             if (!this.heartbeatArmed || this.heartbeatExpired || this.monotonic.ElapsedMilliseconds >= this.heartbeatDeadlineMono)
             {
@@ -888,6 +952,16 @@ namespace FurEverCraft.Helper
                 this.ReleaseAllLocked("input-expired");
                 throw new HelperException("input-expired");
             }
+            if (requestedGeneration > this.generation)
+            {
+                if (!this.ReleaseAllLocked("generation-change")) throw this.ReleaseFailureLocked("release-uncertain");
+                this.generation = requestedGeneration;
+            }
+        }
+
+        private void CheckOwnerOrderLocked(long requestedGeneration, long sequence)
+        {
+            if (requestedGeneration < this.generation) throw new HelperException("stale-generation");
             if (sequence <= this.highWater) throw new HelperException("stale-command-sequence");
         }
 
@@ -908,18 +982,12 @@ namespace FurEverCraft.Helper
             foreach (string key in this.held.Keys) if (!target.Contains(key)) release.Add(key);
             List<string> press = new List<string>();
             foreach (string key in target) if (!this.held.ContainsKey(key)) press.Add(key);
-            release.Sort(StringComparer.Ordinal);
             press.Sort(StringComparer.Ordinal);
+            // Release the diff first. If any up fails, the watchdog will drain the
+            // remaining ledger and no replacement keys are pressed in this request.
+            if (!this.ReleaseKeysLocked(release, "held-set-replacement")) throw this.ReleaseFailureLocked("release-uncertain");
             try
             {
-                // Full replacement: release the diff first, then press.  An empty set is a
-                // complete release of every key/button owned by this helper.
-                for (int index = 0; index < release.Count; index++)
-                {
-                    this.ApplyKeyLocked(release[index], false);
-                    this.held.Remove(release[index]);
-                    this.releasedCount += 1;
-                }
                 for (int index = 0; index < press.Count; index++)
                 {
                     this.ApplyKeyLocked(press[index], true);
@@ -928,7 +996,7 @@ namespace FurEverCraft.Helper
             }
             catch (HelperException)
             {
-                this.ReleaseAllLocked("sendinput-failure");
+                if (!this.ReleaseAllLocked("sendinput-failure")) throw this.ReleaseFailureLocked("release-uncertain");
                 throw;
             }
             if (this.held.Count == 0) this.pulseDeadlineMono = long.MaxValue;
@@ -940,21 +1008,51 @@ namespace FurEverCraft.Helper
             }
         }
 
-        private void ReleaseAllLocked(string reason)
+        private bool ReleaseAllLocked(string reason)
         {
-            if (this.held.Count > 0)
+            bool released = this.ReleaseKeysLocked(new List<string>(this.held.Keys), reason);
+            if (released)
             {
-                List<string> keys = new List<string>(this.held.Keys);
-                keys.Sort(StringComparer.Ordinal);
-                for (int index = 0; index < keys.Count; index++)
-                {
-                    try { this.ApplyKeyLocked(keys[index], false); }
-                    catch (HelperException error) { this.Diagnostic("release-failed:" + error.Code + ":" + reason); }
-                    this.releasedCount += 1;
-                }
-                this.held.Clear();
+                this.releaseUncertain = false;
+                this.pulseDeadlineMono = long.MaxValue;
             }
-            this.pulseDeadlineMono = long.MaxValue;
+            return released;
+        }
+
+        private bool ReleaseKeysLocked(List<string> keys, string reason)
+        {
+            keys.Sort(StringComparer.Ordinal);
+            bool released = true;
+            foreach (string key in keys)
+            {
+                try { this.ApplyKeyLocked(key, false); }
+                catch (Exception error)
+                {
+                    if (!this.releaseUncertain) this.Diagnostic("release-failed:" + error.GetType().Name + ":" + reason);
+                    this.MarkReleaseUncertainLocked();
+                    released = false;
+                    continue;
+                }
+                // The sink acknowledged this specific up. Never retry it from this ledger.
+                this.held.Remove(key);
+                this.releasedCount += 1;
+            }
+            return released;
+        }
+
+        private void MarkReleaseUncertainLocked()
+        {
+            this.releaseUncertain = true;
+            // Keep retrying only the owned ledger, but don't hammer a persistently failing sink.
+            this.pulseDeadlineMono = this.monotonic.ElapsedMilliseconds + 50;
+        }
+
+        private HelperException ReleaseFailureLocked(string code)
+        {
+            HelperException error = new HelperException(code);
+            error.Result = this.CountersLocked();
+            error.Result["released"] = false;
+            return error;
         }
 
         private void ApplyKeyLocked(string key, bool down)
@@ -1032,6 +1130,7 @@ namespace FurEverCraft.Helper
             if (!string.Equals(entry.PayloadHash, payloadHash, StringComparison.Ordinal)) throw new HelperException("duplicate-command-payload-mismatch");
             result = new Dictionary<string, object>(entry.Receipt);
             result["duplicate"] = true;
+            if (entry.ErrorCode != null) throw new HelperException(entry.ErrorCode) { Result = result };
             return true;
         }
 
@@ -1040,11 +1139,12 @@ namespace FurEverCraft.Helper
             if (sequence > this.highWater) this.highWater = sequence;
         }
 
-        private void StoreReceiptLocked(string commandId, string payloadHash, long sequence, Dictionary<string, object> receipt)
+        private void StoreReceiptLocked(string commandId, string payloadHash, long sequence, Dictionary<string, object> receipt, string errorCode = null)
         {
             DedupEntry entry = new DedupEntry();
             entry.PayloadHash = payloadHash;
             entry.Receipt = new Dictionary<string, object>(receipt);
+            entry.ErrorCode = errorCode;
             entry.Sequence = sequence;
             entry.StoredAtWall = sessionNow();
             this.dedup[commandId] = entry;
@@ -1075,6 +1175,22 @@ namespace FurEverCraft.Helper
         {
             Dictionary<string, object> counters = new Dictionary<string, object>();
             counters["heldCount"] = this.held.Count;
+            counters["releaseUncertain"] = this.releaseUncertain;
+            if (this.releaseUncertain)
+            {
+                List<string> pending = new List<string>(this.held.Keys);
+                pending.Sort(StringComparer.Ordinal);
+                counters["pendingReleaseKeys"] = pending;
+            }
+            DryRunInputSink fixture = this.sink as DryRunInputSink;
+            if (fixture != null)
+            {
+                counters["dryRunKeyUps"] = fixture.KeyUps;
+                counters["dryRunKeyUpAttempts"] = fixture.KeyUpAttempts;
+                counters["dryRunMouseMoves"] = fixture.MouseMoves;
+                counters["dryRunMouseDowns"] = fixture.MouseDowns;
+                counters["dryRunMouseUps"] = fixture.MouseUps;
+            }
             counters["releasedCount"] = this.releasedCount;
             counters["sendInputCalls"] = this.sink.SendInputCalls;
             counters["dedupCount"] = this.dedup.Count;

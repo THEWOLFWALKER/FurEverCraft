@@ -326,6 +326,7 @@ export class WindowsHelperDriver {
   private highWater = 0;
   private generation = -1;
   private epoch: string;
+  private confirmedEpoch?: string;
   private bound = false;
   private bindingRevision = 0;
   private windowQueryRevision = 0;
@@ -395,15 +396,15 @@ export class WindowsHelperDriver {
   helperState() { return this.state(); }
 
   /**
-   * Switch epoch. Old held input is released and dedup/sequence state is cleared so an
-   * expired command id can never be mistaken for a fresh action after a helper restart.
+   * Select an epoch for the next explicit bind. Invalidate local authority immediately,
+   * but keep the confirmed epoch's ledger until the helper confirms a new one.
    */
   setEpoch(epoch: string): void {
     if (!epoch || epoch === this.epoch) return;
+    const wasBound = this.bound;
     this.epoch = epoch;
-    this.windowState = undefined;
-    this.resetEpochState();
-    if (this.enabled && this.bound) void this.releaseOwnedInputs().catch(() => undefined);
+    this.clearBinding();
+    if (this.enabled && wasBound) void this.releaseOwnedInputs().catch(() => undefined);
   }
 
   private resetEpochState(): void {
@@ -534,9 +535,12 @@ export class WindowsHelperDriver {
     if (result.epoch !== undefined && result.epoch !== requestedEpoch) throw new HelperError('window-epoch-mismatch');
     this.bound = true;
     this.boundIdentity = { pid, hwnd };
-    this.lastHeartbeatAt = this.now();
-    this.releasedForStaleHeartbeat = false;
-    this.resetEpochState();
+    if (this.confirmedEpoch !== requestedEpoch) {
+      this.confirmedEpoch = requestedEpoch;
+      this.lastHeartbeatAt = this.now();
+      this.releasedForStaleHeartbeat = false;
+      this.resetEpochState();
+    }
     this.startWatchdog();
     return result;
   }
