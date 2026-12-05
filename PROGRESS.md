@@ -31,6 +31,16 @@
 
 - **not-done** · 本地检查点 `0675b7a`。Linux/Mono 私有环境已能编译并运行强制 dry-run 的同一 C# 核心。原样旧代码先遇到 CS0136；仅在旧版临时副本重命名冲突变量后，5 个行为场景复现；第一版修复同夹具 5/5 通过，类型检查、构建、定向测试 23 通过、1 Windows 条件跳过。独立审查仍拒绝放行：重复/迟到绑定可能清空水位复活非幂等动作，旧 generation 的空 held-set 可能释放当前输入，同时 Node driver 重绑也会重置本地序号。这些结果不是阶段通过。继续在同一工作树修正、复审；不运行真实输入。
 
+### 反幻觉与假阳性记录
+
+- **规则** · 新增阶段验收必须核对源码真实调用链、实际合同字段和版本；区分 fixture 回显、自证投影、跨层边界与独立世界证据。未 `await`、旧 dist、恒成功 fixture、错误 scope、臆造字段/不存在 API、多契约之间字段未逐层核对，均视为假阳性风险。每阶段持久化至少一个真实红灯、一个跨层边界、一个重启/迟到/取消或资源上界场景，并记录未覆盖项为 `not-done`/`done-limited`。
+
+### 阶段 3.2：重开与 interlock
+
+- **done-limited** · 使用真实 `createExecutionRuntime`/`runtime-shutdown` 入口验证：A 处于 `closing` 时 B 被 `runtime-control-owned` 拒绝；`uncertain` 释放锁后 B 被 `runtime-control-interlock-unclean` 拒绝；`clean` 后可接管；shutdown/readonly 调用链通过。证据见 `docs/superpowers/evidence/stage3-interlock.md`。单 worker 定向通过，typecheck/build 通过，RSS 峰值 452042752 B，残留 0。限制：仅离线 SQLite 与注入 bridge shutdown；未覆盖真实 child/helper、Minecraft、OS input、浏览器。
+
+- **not-done** · 新增的 v4 文件重开/readonly mtime-schema 用例在当前实现退出 0，未形成有效红灯；不能把既有 SQLiteStore 的 v7 初始化或 readonly/query_only 视为完整 interlock 验收。源码已有 `runtime_control_interlock` 表/读写和 `RuntimeOwnershipLock`，但当前阶段尚未证明异常关闭、旧 PID/helper 未释放时只读诊断且拒绝接管，也未证明同一文件真实关闭后重开与 readonly schema/mtime 不变。源码复核已发现 `src/execution/factory.ts` 实际接线 ownership.acquire、非 clean interlock 拒绝、closing/uncertain/clean 写入和 pending receipt 恢复；此前只读证据摘要漏查该调用链。根据反假阳性规则，下一步必须用真实 Runtime factory 入口取证，不新增臆造 API。
+
 ### 阶段 3.1：Persistence scope 隔离
 
 - **done-limited（待独立复审）** · 离线 SQLite 红灯复现 unresolved `scope_key IS NULL` 泄漏；修正 scoped execution read 为精确 `WHERE scope_key=?`，排除 foreign/unresolved，并验证 v7 两次启动稳定。定向 persistence 12/12，typecheck/build 通过，残留 0。持久化证据见 `docs/superpowers/evidence/stage3-persistence-scope.md`；仅 synthetic SQLite，legacy 全迁移矩阵和真实环境未覆盖。

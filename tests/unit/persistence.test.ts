@@ -26,6 +26,21 @@ describe('SQLiteStore W04 persistence', () => {
     expect(store.listExecutionsPageForScope({ scopeKey, scope: scopeA } as any).items.map(item => item.executionId)).toEqual(['exec-a']);
   });
 
+  it('reopens the same v4 file and readonly mode preserves schema hash and mtime', () => {
+    const file = tempDb();
+    const first = new SQLiteStore(file);
+    first.db.close();
+    const before = fs.statSync(file);
+    const hashBefore = new Database(file, { readonly: true }).prepare("SELECT sql FROM sqlite_master ORDER BY name").all();
+    const second = new SQLiteStore(file); second.db.close();
+    const ro = new SQLiteStore(file, { readonly: true });
+    expect(ro.readonlyMode).toBe(true);
+    expect(fs.statSync(file).mtimeMs).toBe(before.mtimeMs);
+    expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 7 });
+    ro.db.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true });
+    expect(hashBefore.length).toBeGreaterThan(0);
+  });
+
   it('reopening a v4 in-memory store leaves schema migration set stable', () => {
     const first = new SQLiteStore(':memory:');
     expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 7 });

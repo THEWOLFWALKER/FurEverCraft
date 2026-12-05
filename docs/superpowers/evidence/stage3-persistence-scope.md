@@ -24,3 +24,8 @@ Scoped execution reads require exact resolved `scope_key`; foreign and unresolve
 
 
 Limits: no real Minecraft/server/browser/OS input; synthetic offline SQLite fixtures only.
+
+## Stage 3.2 interlock status
+- Not implemented: current store exposes readonly/query_only only; no PID/helper ownership or takeover API exists in the real store contract.
+- A v4 same-file reopen plus readonly mtime/schema test was added and exited 0 in `interlock-red.log`; because existing behavior already passes, it is not a valid red test.
+- No interlock green claim or migration evidence is recorded; further work is blocked on an explicit ownership/interlock contract.
