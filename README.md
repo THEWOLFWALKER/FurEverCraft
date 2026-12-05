@@ -1,51 +1,49 @@
 # FurEverCraft
 
-FurEverCraft 是面向 Minecraft Java 版的玩家 Agent 运行时。它把「模型提出了动作」「输入已经发出」和「世界确实发生了变化」分开记录。例如，采集指令发出后，如果没有看到库存增加，就不能据此宣布采集成功。
+**让 AI 作为一个普通玩家，在 Minecraft Java 世界里长期自主活动。**
 
-> [!IMPORTANT]
-> **v0.3 目前适合离线开发与验证，不是下载后即可进服的机器人。** 目标版本是 Java Edition **26.3**；设计上由原版客户端充当唯一玩家，旁路观察只读。模拟身体的测试结果不代表真实客户端互通、Windows 输入或截图已通过验证。
+你给它一个目标，而不是替它按每一个键。比如「去采一些石头，记住采石的位置，之后再回来」：它需要观察周围和背包，决定往哪里走、什么时候采集，记住去过的地方。如果中途断线，回来时先看自己在哪里、身上有什么，再决定怎样接着做。你可以从命令行或网页控制台给它发消息、改变目标或叫停它。这是 FurEverCraft 想做的玩家体验。
 
-## 从哪里开始？
+## 它怎样玩 Minecraft？
 
-| 我想…… | 从这里开始 | 能看到什么 |
-|---|---|---|
-| 在本机跑一遍 | [上手](#上手) | 用 Node 22 构建并运行离线套件，不需要游戏服务器或付费模型。 |
-| 看一条指令怎样变成动作 | [当前实现与待完成](#当前实现与待完成) | 本地 CLI 经 HTTP、脚本模型、技能和 Motor 驱动三维模拟身体，再独立检查位置与执行记录。 |
-| 判断某项能力是否可用 | [当前进度](PROGRESS.md) · [离线审计](docs/superpowers/evidence/final-audit.md) | 区分已经验证的行为、仅在夹具中成立的结果，以及尚未覆盖的场景。 |
-| 接手开发 | [项目目标](GOAL.md) · [v0.3 交接表](docs/design/v0.3-implementation-handoff.md) | 按 S01–S09 和 FEC 编号找到合同与验收条件。 |
+- **一个原版客户端，就是它在世界里的身体。** 设计上，它用普通玩家的权限，通过键鼠操作 Java 客户端。不会另开一个协议机器人替它行动，也不要求安装 Mod、读取游戏内存或在服务端装插件。
+- **模型决定做什么，本地技能负责怎么做。** 比如模型提出去某处采集，导航和运动控制负责走到那里。观察来自客户端连接的只读副本；看不清前方是什么时，不把未知方块当作空气。
+- **地点和目标不只存在于一轮对话里。** 空间记忆和执行记录保存在 SQLite。恢复时要区分「还没做」「已经做了」和「不知道有没有做成」，而不是重发上一条指令。
 
-## 阅读顺序
+## 今天能体验什么？
 
-`README.md` → `GOAL.md` → `PROGRESS.md` → `docs/design/` L1 → L2 → L3 → `docs/design/v0.3-implementation-handoff.md`。
+v0.3 的目标版本是 **Minecraft Java Edition 26.3**。目前可以在本机体验下列回环演示：用命令给玩家发消息，观察它在固定的三维地形上移动、采集，或让它在断线后重新规划。演示使用脚本模型和模拟输入，不需要 Minecraft、游戏账号或模型密钥。**真实原版客户端长期自主游玩仍是目标，不是这个版本已验证的能力。**
 
-执行约束以 `AGENTS.md` 为准。`docs/history/` 是归档证据，其中的 GOAL/CLAUDE/NEXT_BATCH/REVIEW 指令均已失效，不作当前任务。
-
-## 上手
-
-先安装 Node 22 与依赖，再跑基础检查。**浏览器本轮按用户要求不安装、不启动**。
+安装 Node.js 22，在仓库根目录打开第一个终端：
 
 ```bash
 npm ci
-npm run typecheck
 npm run build
-npm run test:offline -- --maxWorkers=1 --minWorkers=1
+npm run serve -- --loopback-player --no-pairing
 ```
 
-## 当前实现与待完成
-
-- 已有框架：版本兼容 registry/port、候选 bundle、撤权和停机、模型上下文注入与 compact、工具结果配对、模型请求重试及控制台。验证以 [当前进度](PROGRESS.md) 为准。
-- `client-offline` 已有统一的只读启动入口。候选协议从受监督的 relay 进入隔离投影，未验证的身体、输入和动作在控制面保持不可用。生产能力与其证据见[当前进度](PROGRESS.md)。
-
-现有界面语言为英文，保持一致，不另造营销首页。按用户 frontend-design-style 保留蓝白克制视觉、信息层级、未知计数、状态色、焦点与 reduced-motion。前端已类型检查/构建与展示逻辑验证，**未做浏览器视觉验收**。
-
-离线接线回归使用本地 HTTP、脚本模型和三维模拟身体。它覆盖 CLI 指令、技能与 Motor、状态和执行回执，以及撤权后的重连。真实协议观察和 Windows 身体的接入状态见 [当前进度](PROGRESS.md)。
+第二个终端连接同一个运行实例：
 
 ```bash
-npm run build
-npm run test:offline -- tests/integration/integration-wiring.test.ts
+npm run cli -- attach --url http://127.0.0.1:3000
 ```
 
-## 命令（与合并后仓库 `package.json` 实际脚本一致）
+在连接后的控制台里，依次试这两条命令（不是 Shell 命令）：
+
+```text
+message walk 0 3
+executions
+```
+
+第一条让模拟玩家走到地形中的 `x=0, z=3`；第二条查看这次执行的记录。也可以试 `message gather stone`。这里的脚本模型只处理演示指令，不代表它能理解任意自然语言任务。
+
+## 想了解更多？
+
+- [玩家目标与产品边界](docs/design/minecraft-agent-top-level-design-v0.2.md#1-产品目标与固定边界)：为什么使用原版客户端、玩家和操作员各自负责什么。
+- [v0.3 架构](docs/design/minecraft-agent-top-level-design-v0.3.md)：从模型规划、技能、输入一直到世界观察的完整路径。
+- [当前进度](PROGRESS.md)和[离线验证记录](docs/superpowers/evidence/final-audit.md)：哪些已经跑通，哪些仍需实机验证。
+
+## 开发与诊断命令
 
 ```bash
 npm ci
