@@ -13,6 +13,10 @@
 
 - **done-limited** · `JsonlHelperTransport` 将正负回包、超时、中止、关闭和进程失败汇入同一个 waiter；只由该 waiter 删除登记、清理 timer/listener 并结算。纯 stdio Node 子进程夹具在旧实现实见匹配帧后才触发截止（12 通过、3 失败）；修复后 Node 22.23.4 的 typecheck、build 退出 0，单 worker 定向 6 文件 22/22 通过，各步任务进程残留 0。只读规格与质量审查通过。迟到帧验证限定为不同 requestId；进程 error/stdin error 路径经静态审查，未单独故障注入。不证明 Windows 原生运行或整套全绿。首推仍冻结。
 
+### 阶段 2.3：资源上界与释放优先级（进行中）
+
+- **not-done** · `JsonlHelperTransport` 已加入独立安全额度（默认 2）、普通/安全 pending 峰值、释放延迟和 stderr 不占请求额度的计量；普通满槽仍拒绝，安全通道有独立上界。typecheck/build 已通过。由于现有 JSONL synthetic fixture API 与新增场景尚未对齐，阶段 2.3 测试尚未落地，未跑红绿，不能验收或提交。Goal round 2 已恢复；当前 HEAD `83affa5`，工作树为阶段 2.3 的 driver、JSONL/driver 测试和 PROGRESS 未提交修改，继续适配 fixture 与定向红绿。资源争用串行验证已运行到全套回归：87 文件中 86 通过、1 失败；818 用例中 802 通过、2 失败、14 跳过。两项失败均在 `tests/unit/composite.test.ts`，旧 Fake helper 未提供 `released:true`，当前生产代码按释放证明合同返回 `release-unconfirmed`；不得合并为阶段通过，需修正 fixture 合同并定向回归。开发已按真实释放合同补 `released:true` 并定向资源/driver/composite 通过；生产全量尚未在这些修改后重跑，阶段仍待独立审查。
+
 ### 阶段 2.2：Node 释放证据与安全队列
 
 - **done-limited** · `releaseOwnedInputs` 以 promise identity + epoch 双重围栏更新不确定状态；跨 epoch 迟到成功不能清当前代 latch。相同 epoch 合并、跨 epoch 不合并；`released:true` 才清不确定；普通动作在不确定时阻断，probe/getWindowState/release/shutdown 保留安全通道，普通槽位满时安全释放仍可入场。跨 epoch 红灯后 `windows-driver` 10/10，typecheck/build 通过，任务残留 0。待独立复审确认后提交。

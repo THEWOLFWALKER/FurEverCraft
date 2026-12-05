@@ -32,7 +32,11 @@ describe('CompositeClientBridge', () => {
       ? { requestId: request.requestId, ok: true, result: { exists: true, focused, visible: true, pid: 1, hwnd: 'h' } }
       : request.command === 'bindWindow'
         ? { requestId: request.requestId, ok: true, result: { bound: true, pid: request.pid, hwnd: request.hwnd } }
-        : { requestId: request.requestId, ok: true, result: { mimeType: 'image/png', data: 'fixture' } });
+        : request.command === 'releaseOwnedInputs'
+          ? { requestId: request.requestId, ok: true, result: { released: true } }
+          : request.command === 'shutdown'
+            ? { requestId: request.requestId, ok: true, result: { stopped: true } }
+            : { requestId: request.requestId, ok: true, result: { mimeType: 'image/png', data: 'fixture' } });
     const auth = vi.fn(async () => undefined);
     const bridge = new CompositeClientBridge({ windows: new WindowsHelperDriver(transport, true), authExecutor: auth, credentials: () => ({ username: 'u', secret: 's' }), profile: { profile: 'client-offline', allowOsInput: true, allowScreenCapture: true, allowAuth: true } });
     await bridge.bindWindow(1, 'h'); focused = false;
@@ -52,7 +56,11 @@ describe('CompositeClientBridge', () => {
     expect(auth).toHaveBeenCalledOnce();
   });
   it('cleans up owned inputs on shutdown', async () => {
-    const transport = new FakeHelperTransport();
+    const transport = new FakeHelperTransport(request => request.command === 'releaseOwnedInputs'
+      ? { requestId: request.requestId, ok: true, result: { released: true } }
+      : request.command === 'shutdown'
+        ? { requestId: request.requestId, ok: true, result: { stopped: true } }
+        : { requestId: request.requestId, ok: true, result: {} });
     const bridge = new CompositeClientBridge({ windows: new WindowsHelperDriver(transport, true), profile: { profile: 'client-offline', allowOsInput: true } });
     await bridge.shutdown();
     expect(transport.requests.map(request => request.command)).toEqual(['releaseOwnedInputs', 'shutdown']);

@@ -161,6 +161,34 @@ describe('Windows helper driver offline contract', () => {
     expect(releaseCalls).toBe(2);
   });
 
+  it('does not coalesce releases across generations in the same epoch', async () => {
+    const finish: Array<() => void> = [];
+    const transport = new FakeHelperTransport(request => {
+      if (request.command === 'bindWindow') return { requestId: request.requestId, ok: true, result: { bound: true, pid: 12, hwnd: '0xc', epoch: 'A' } };
+      if (request.command === 'getWindowState') return { requestId: request.requestId, ok: true, result: { exists: true, focused: true, visible: true, pid: 12, hwnd: '0xc' } };
+      if (request.command === 'releaseOwnedInputs') return new Promise<HelperResponse>(resolve => {
+        finish.push(() => resolve({ requestId: request.requestId, ok: true, result: { released: true } }));
+      });
+      return { requestId: request.requestId, ok: true };
+    });
+    const driver = new WindowsHelperDriver(transport, true, () => 100);
+    await driver.bindWindow(12, '0xc', 'A');
+    await driver.getWindowState();
+    await driver.click('left', 'generation-1', 5_000, 1);
+    const first = driver.releaseOwnedInputs();
+    expect(driver.releaseOwnedInputs()).toBe(first);
+    await driver.click('left', 'generation-2', 5_000, 2);
+    const second = driver.releaseOwnedInputs();
+    try {
+      expect(second).not.toBe(first);
+      expect(driver.releaseOwnedInputs()).toBe(second);
+      expect(finish).toHaveLength(2);
+    } finally {
+      finish.forEach(reply => reply());
+      await Promise.all([first, second]);
+    }
+  });
+
   it('does not let a late prior-epoch release clear the current release latch', async () => {
     let releaseCalls = 0;
     const pending: Array<(value: HelperResponse) => void> = [];

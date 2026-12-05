@@ -68,6 +68,8 @@ export type JsonlHelperTransportOptions = {
   requestTimeoutMs?: number;
   maxLineBytes?: number;
   maxInFlight?: number;
+  maxSafetyInFlight?: number;
+  maxDiagnosticInFlight?: number;
   stderrLimitBytes?: number;
 };
 
@@ -119,6 +121,13 @@ export class JsonlHelperTransport implements HelperTransport {
   private readonly requestTimeoutMs: number;
   private readonly maxLineBytes: number;
   private readonly maxInFlight: number;
+  private readonly maxSafetyInFlight: number;
+  private readonly maxDiagnosticInFlight: number;
+  private diagnosticPending = 0;
+  private safetyPending = 0;
+  private pendingPeak = 0;
+  private safetyPendingPeak = 0;
+  private releaseLatencyMs?: number;
   private readonly stderrLimitBytes: number;
   private stdoutBuffer = '';
   private discardingLongLine = false;
@@ -135,6 +144,8 @@ export class JsonlHelperTransport implements HelperTransport {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxLineBytes = options.maxLineBytes ?? MAX_JSONL_LINE_BYTES;
     this.maxInFlight = options.maxInFlight ?? 32;
+    this.maxSafetyInFlight = options.maxSafetyInFlight ?? 2;
+    this.maxDiagnosticInFlight = options.maxDiagnosticInFlight ?? 4;
     this.stderrLimitBytes = options.stderrLimitBytes ?? 8 * 1024;
     process.stdout.setEncoding('utf8');
     process.stdout.on('data', (chunk: string) => this.onStdout(chunk));
@@ -223,6 +234,11 @@ export class JsonlHelperTransport implements HelperTransport {
   state() {
     return {
       pending: this.pending.size,
+      pendingPeak: this.pendingPeak,
+      safetyPending: this.safetyPending,
+      diagnosticPending: this.diagnosticPending,
+      safetyPendingPeak: this.safetyPendingPeak,
+      releaseLatencyMs: this.releaseLatencyMs,
       requestTimeoutMs: this.requestTimeoutMs,
       maxLineBytes: this.maxLineBytes,
       overflowLines: this.overflowLines,
@@ -237,15 +253,26 @@ export class JsonlHelperTransport implements HelperTransport {
     if (signal?.aborted) return Promise.reject(new HelperError('helper-aborted'));
     const { requestId } = request;
     if (this.pending.has(requestId)) return Promise.reject(new HelperError('duplicate-request-id'));
-    // Safety commands (release/stop/probe) bypass the in-flight cap so they cannot be starved.
-    if (this.pending.size >= this.maxInFlight && !SAFETY_COMMANDS.has(request.command)) {
+    const lane = requestLane(request.command);
+    const safety = lane === 'emergency';
+    const diagnostic = lane === 'diagnostic';
+    if (lane === 'ordinary' && this.pending.size - this.safetyPending - this.diagnosticPending >= this.maxInFlight) {
       return Promise.reject(new HelperError('helper-inflight-limit'));
     }
+    if (diagnostic && this.diagnosticPending >= this.maxDiagnosticInFlight) return Promise.reject(new HelperError('helper-diagnostic-limit'));
+    if (safety && this.safetyPending >= this.maxSafetyInFlight) return Promise.reject(new HelperError('helper-safety-limit'));
+    if (diagnostic) this.diagnosticPending += 1;
+    if (safety) { this.safetyPending += 1; this.safetyPendingPeak = Math.max(this.safetyPendingPeak, this.safetyPending); }
+    this.pendingPeak = Math.max(this.pendingPeak, this.pending.size + 1);
+    const started = request.command === 'releaseOwnedInputs' ? performance.now() : undefined;
     return new Promise<HelperResponse>((resolve, reject) => {
       const settle = (outcome: HelperSettlement) => {
         // Only this request's waiter owns cleanup and promise settlement.
         if (this.pending.get(requestId) !== settle) return;
         this.pending.delete(requestId);
+        if (safety) this.safetyPending -= 1;
+        if (diagnostic) this.diagnosticPending -= 1;
+        if (started !== undefined) this.releaseLatencyMs = performance.now() - started;
         clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
         if ('error' in outcome) reject(outcome.error);
@@ -306,6 +333,13 @@ export type WindowsHelperDriverOptions = {
 
 type DedupRecord = { hash: string; sequence: number; at: number; status: 'receipt' | 'attempted' };
 
+function requestLane(command: HelperCommand): 'ordinary' | 'diagnostic' | 'emergency' {
+  if (command === 'releaseOwnedInputs' || command === 'shutdown') return 'emergency';
+  if (command === 'probe' || command === 'getWindowState' || command === 'heartbeat') return 'diagnostic';
+  return 'ordinary';
+}
+
+// Admission during disabled or uncertain input is distinct from request capacity.
 const SAFETY_COMMANDS: ReadonlySet<HelperCommand> = new Set(['probe', 'getWindowState', 'releaseOwnedInputs', 'shutdown']);
 const NON_IDEMPOTENT: ReadonlySet<HelperCommand> = new Set(['moveRelative', 'click', 'typeText']);
 
@@ -339,9 +373,10 @@ export class WindowsHelperDriver {
   private readonly heartbeatMs: number;
   private readonly options: Required<WindowsHelperDriverOptions>;
   private readonly dedup = new Map<string, DedupRecord>();
-  private inFlight = 0;
+  private readonly pendingByLane = { ordinary: 0, diagnostic: 0, emergency: 0 };
   private releaseInFlight?: Promise<unknown>;
   private releaseEpoch?: string;
+  private releaseGeneration?: number;
   private releaseUncertain = false;
 
   constructor(
@@ -387,7 +422,7 @@ export class WindowsHelperDriver {
       generation: this.generation,
       heartbeat: { armed: Number.isFinite(this.lastHeartbeatAt), stale },
       dedup: { size: this.dedup.size, capacity: this.options.dedupCapacity, ttlMs: this.options.dedupTtlMs, highWater: this.highWater, commandSequence: this.commandSequence },
-      inFlight: this.inFlight,
+      inFlight: Object.values(this.pendingByLane).reduce((sum, count) => sum + count, 0),
       requestTimeoutMs: this.options.requestTimeoutMs,
       releaseTimeoutMs: this.options.releaseTimeoutMs,
       shutdownTimeoutMs: this.options.shutdownTimeoutMs,
@@ -459,13 +494,14 @@ export class WindowsHelperDriver {
   ): Promise<unknown> {
     // Safety operations remain available even when OS input is disabled.
     if (!this.enabled && !SAFETY_COMMANDS.has(command)) throw new HelperError('os-input-disabled');
-    // Release/stop must never be starved by ordinary in-flight commands.
-    if (this.inFlight >= this.options.inFlightLimit && !SAFETY_COMMANDS.has(command)) {
-      throw new HelperError('helper-inflight-limit');
-    }
     if (this.releaseUncertain && !SAFETY_COMMANDS.has(command)) throw new HelperError('release-uncertain');
+    const lane = requestLane(command);
+    const limit = lane === 'emergency' ? 2 : lane === 'diagnostic' ? 4 : this.options.inFlightLimit;
+    if (this.pendingByLane[lane] >= limit) {
+      throw new HelperError(lane === 'emergency' ? 'helper-safety-limit' : lane === 'diagnostic' ? 'helper-diagnostic-limit' : 'helper-inflight-limit');
+    }
     const requestId = `${command}_${++this.requestSequence}`;
-    this.inFlight += 1;
+    this.pendingByLane[lane] += 1;
     try {
       const response = await withTimeout(
         this.transport.send({ requestId, command, ...fields }),
@@ -479,7 +515,7 @@ export class WindowsHelperDriver {
       }
       return response.result;
     } finally {
-      this.inFlight -= 1;
+      this.pendingByLane[lane] -= 1;
     }
   }
 
@@ -671,20 +707,23 @@ export class WindowsHelperDriver {
 
   releaseOwnedInputs() {
     const epoch = this.epoch;
-    if (this.releaseInFlight && this.releaseEpoch === epoch) return this.releaseInFlight;
+    const generation = this.generation;
+    if (this.releaseInFlight && this.releaseEpoch === epoch && this.releaseGeneration === generation) return this.releaseInFlight;
+    const isCurrent = () => this.releaseInFlight === release && this.epoch === epoch && this.generation === generation;
     const release = this.command('releaseOwnedInputs', {}, { timeoutMs: this.options.releaseTimeoutMs, timeoutCode: 'helper-release-timeout' })
       .then(result => {
         const record = result as { released?: unknown } | undefined;
         if (!record || record.released !== true) throw new HelperError('release-unconfirmed');
-        if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseUncertain = false;
+        if (isCurrent()) this.releaseUncertain = false;
         return result;
       })
       .catch(error => {
-        if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseUncertain = true;
+        if (isCurrent()) this.releaseUncertain = true;
         throw error;
       })
-      .finally(() => { if (this.releaseInFlight === release && this.releaseEpoch === epoch) this.releaseInFlight = undefined; });
+      .finally(() => { if (this.releaseInFlight === release) this.releaseInFlight = undefined; });
     this.releaseEpoch = epoch;
+    this.releaseGeneration = generation;
     this.releaseInFlight = release;
     return release;
   }
