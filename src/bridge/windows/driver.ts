@@ -111,12 +111,10 @@ export class FakeHelperTransport implements HelperTransport {
   async close() {}
 }
 
+type HelperSettlement = { response: HelperResponse } | { error: Error };
+
 export class JsonlHelperTransport implements HelperTransport {
-  private readonly pending = new Map<string, {
-    resolve: (response: HelperResponse) => void;
-    reject: (error: Error) => void;
-    timer?: ReturnType<typeof setTimeout>;
-  }>();
+  private readonly pending = new Map<string, (outcome: HelperSettlement) => void>();
   private readonly exitListeners = new Set<(reason: string) => void>();
   private readonly requestTimeoutMs: number;
   private readonly maxLineBytes: number;
@@ -143,11 +141,9 @@ export class JsonlHelperTransport implements HelperTransport {
     process.stderr.setEncoding('utf8');
     process.stderr.on('data', (chunk: string) => this.onStderr(chunk));
     const fail = (reason: string) => {
-      for (const waiter of this.pending.values()) {
-        if (waiter.timer) clearTimeout(waiter.timer);
-        waiter.reject(new HelperError('helper-exited', reason));
+      for (const settle of this.pending.values()) {
+        settle({ error: new HelperError('helper-exited', reason) });
       }
-      this.pending.clear();
       if (this.exitNotified) return;
       this.exitNotified = true;
       for (const listener of this.exitListeners) { try { listener(reason); } catch { /* listeners are isolated */ } }
@@ -204,11 +200,7 @@ export class JsonlHelperTransport implements HelperTransport {
     try { response = JSON.parse(line) as HelperResponse; }
     catch { return; /* malformed helper output is ignored; request timeout handles it */ }
     if (!response || typeof response.requestId !== 'string') return;
-    const waiter = this.pending.get(response.requestId);
-    if (!waiter) return;
-    this.pending.delete(response.requestId);
-    if (waiter.timer) clearTimeout(waiter.timer);
-    waiter.resolve(response);
+    this.pending.get(response.requestId)?.({ response });
   }
 
   private onStderr(chunk: string): void {
@@ -243,28 +235,29 @@ export class JsonlHelperTransport implements HelperTransport {
   send(request: HelperRequest, signal?: AbortSignal): Promise<HelperResponse> {
     if (this.closed) return Promise.reject(new HelperError('helper-closed'));
     if (signal?.aborted) return Promise.reject(new HelperError('helper-aborted'));
-    if (this.pending.has(request.requestId)) return Promise.reject(new HelperError('duplicate-request-id'));
+    const { requestId } = request;
+    if (this.pending.has(requestId)) return Promise.reject(new HelperError('duplicate-request-id'));
     // Safety commands (release/stop/probe) bypass the in-flight cap so they cannot be starved.
     if (this.pending.size >= this.maxInFlight && !SAFETY_COMMANDS.has(request.command)) {
       return Promise.reject(new HelperError('helper-inflight-limit'));
     }
     return new Promise<HelperResponse>((resolve, reject) => {
-      const settle = (error?: Error, response?: HelperResponse) => {
-        const waiter = this.pending.get(request.requestId);
-        if (!waiter) return;
-        this.pending.delete(request.requestId);
-        if (waiter.timer) clearTimeout(waiter.timer);
+      const settle = (outcome: HelperSettlement) => {
+        // Only this request's waiter owns cleanup and promise settlement.
+        if (this.pending.get(requestId) !== settle) return;
+        this.pending.delete(requestId);
+        clearTimeout(timer);
         signal?.removeEventListener('abort', abort);
-        if (error) reject(error);
-        else if (response) resolve(response);
+        if ('error' in outcome) reject(outcome.error);
+        else resolve(outcome.response);
       };
-      const abort = () => settle(new HelperError('helper-aborted'));
-      signal?.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(() => settle(new HelperError('helper-response-timeout')), this.requestTimeoutMs);
+      const abort = () => settle({ error: new HelperError('helper-aborted') });
+      const timer = setTimeout(() => settle({ error: new HelperError('helper-response-timeout') }), this.requestTimeoutMs);
       timer.unref?.();
-      this.pending.set(request.requestId, { resolve: response => settle(undefined, response), reject: error => settle(error), timer });
+      this.pending.set(requestId, settle);
+      signal?.addEventListener('abort', abort, { once: true });
       try { this.process.stdin.write(`${JSON.stringify(request)}\n`); }
-      catch (error) { settle(error instanceof Error ? error : new Error(String(error))); }
+      catch (error) { settle({ error: error instanceof Error ? error : new Error(String(error)) }); }
     });
   }
 
@@ -279,11 +272,7 @@ export class JsonlHelperTransport implements HelperTransport {
   private async closeOwned(): Promise<void> {
     this.closed = true;
     const error = new HelperError('helper-closed');
-    for (const waiter of this.pending.values()) {
-      if (waiter.timer) clearTimeout(waiter.timer);
-      waiter.reject(error);
-    }
-    this.pending.clear();
+    for (const settle of this.pending.values()) settle({ error });
     try { this.process.stdin.end(); } catch { /* best effort */ }
     try { await withTimeout(this.exited, 250, 'helper-graceful-exit-timeout'); }
     catch {
