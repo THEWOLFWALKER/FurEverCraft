@@ -37,6 +37,8 @@
 
 ### 阶段 6：独立世界证据与纵向链（进行中）
 
+- **done-limited（待独立复审）** · P09 初始红灯定位为无 resolved scope 前提：独立 body pose `(2,0,3)`/adapter accepted>0，但 raw context 无 accountId，execution scope_key 为 NULL，scoped control read 有意返回空；不是持久化丢失。最小修正仅让该测试使用 resolved context，并保留 execution assertion；P09 27/27，完整 Stage6 matrix 通过，typecheck/build 通过，残留 0。证据见 `docs/superpowers/evidence/stage6-world-evidence.md`。限制：offline 独立 fixture/注入 sink，无真实 Minecraft/OS input/browser。
+
 - **not-done** · 阶段 4 SSE 仍 `not-done`：file-backed restart/durable replay/volatile separation/ring gap/scope probes valid pass，但 HTTP slow-writer/resync 独立字节观察未覆盖。阶段 5 模型恢复仍 `not-done`：真实 ProviderSession→provider→ledger→SQLite focused matrix 通过，但跨轮 provider failure、跨进程 model-turn durable continuation、完整 old revision/goal matrix及外部 provider均未覆盖。证据见 `docs/superpowers/evidence/stage4-sse.md`、`stage5-model-recovery.md`。
 
 ### 阶段 5：模型轮次恢复（进行中）

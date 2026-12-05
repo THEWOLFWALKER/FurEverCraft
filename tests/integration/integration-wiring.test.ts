@@ -33,10 +33,11 @@ function flatWorld(): SparseVoxelWorld {
   return world;
 }
 
-function make3D(options: { start?: { x?: number; y?: number; z?: number } } = {}) {
+function make3D(options: { start?: { x?: number; y?: number; z?: number }; context?: BodyContext } = {}) {
   const clock = new ManualClock();
   const world = flatWorld();
-  const body = new SimulatedBody(context, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0, ...options.start } });
+  const fixtureContext = options.context ?? context;
+  const body = new SimulatedBody(fixtureContext, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0, ...options.start } });
   const adapter = new SimulatedBodyAdapter(body, world, clock, { tickMs: 20, observationRadius: 16 });
   return { clock, world, body, adapter };
 }
@@ -516,9 +517,10 @@ describe('scoped memory places for return_to_place', () => {
 
 describe('P09 service orchestration exposure and control/server surfacing', () => {
   it('runs an attached CLI command through loopback HTTP, a scripted planner and the shared 3D body', async () => {
-    const { clock, body, adapter } = make3D();
+    const resolvedContext: BodyContext = { ...context, accountId: 'integration-account' };
+    const { clock, body, adapter } = make3D({ context: resolvedContext });
     const runtime = track(createRuntime({
-      profile: 'simulated', bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter,
+      profile: 'simulated', bridge: new FakeClientBridge(16, { context: resolvedContext }), clock, bodyAdapter: adapter,
       provider: new ScriptedModelProvider([
         { stopReason: 'tool_calls', toolCalls: [{ id: 'cli-nav', name: 'start_skill', arguments: JSON.stringify({ skill: 'navigate_to', x: 2, y: 0, z: 3 }) }] },
         { stopReason: 'end_turn', text: 'Navigation turn finished' },
