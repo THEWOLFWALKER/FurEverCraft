@@ -15,7 +15,7 @@
 
 ### 阶段 2.3：资源上界与释放优先级（进行中）
 
-- **not-done** · `JsonlHelperTransport` 已加入独立安全额度（默认 2）、普通/安全 pending 峰值、释放延迟和 stderr 不占请求额度的计量；普通满槽仍拒绝，安全通道有独立上界。typecheck/build 已通过。由于现有 JSONL synthetic fixture API 与新增场景尚未对齐，阶段 2.3 测试尚未落地，未跑红绿，不能验收或提交。Goal round 2 已恢复；当前 HEAD `83affa5`，工作树为阶段 2.3 的 driver、JSONL/driver 测试和 PROGRESS 未提交修改，继续适配 fixture 与定向红绿。资源争用串行验证已运行到全套回归：87 文件中 86 通过、1 失败；818 用例中 802 通过、2 失败、14 跳过。两项失败均在 `tests/unit/composite.test.ts`，旧 Fake helper 未提供 `released:true`，当前生产代码按释放证明合同返回 `release-unconfirmed`；不得合并为阶段通过，需修正 fixture 合同并定向回归。开发已按真实释放合同补 `released:true` 并定向资源/driver/composite 通过；生产全量尚未在这些修改后重跑，阶段仍待独立审查。
+- **not-done** · `JsonlHelperTransport` 已加入独立安全额度（默认 2）、普通/安全 pending 峰值、释放延迟和 stderr 不占请求额度的计量；普通满槽仍拒绝，安全通道有独立上界。typecheck/build 已通过。由于现有 JSONL synthetic fixture API 与新增场景尚未对齐，阶段 2.3 测试尚未落地，未跑红绿，不能验收或提交。Goal round 2 已恢复；当前 HEAD `db7d907`，工作树为阶段 2.3 的 driver、JSONL/driver 测试和 PROGRESS 未提交修改，继续适配 fixture 与定向红绿。资源争用串行验证已运行到全套回归：87 文件中 86 通过、1 失败；818 用例中 802 通过、2 失败、14 跳过。两项失败均在 `tests/unit/composite.test.ts`，旧 Fake helper 未提供 `released:true`，当前生产代码按释放证明合同返回 `release-unconfirmed`；不得合并为阶段通过，需修正 fixture 合同并定向回归。开发已按真实释放合同补 `released:true` 并定向资源/driver/composite 通过；生产全量尚未在这些修改后重跑，阶段仍待独立审查。
 
 ### 阶段 2.2：Node 释放证据与安全队列
 
@@ -30,6 +30,10 @@
 初次审查记录（已由上项修正）：
 
 - **not-done** · 本地检查点 `0675b7a`。Linux/Mono 私有环境已能编译并运行强制 dry-run 的同一 C# 核心。原样旧代码先遇到 CS0136；仅在旧版临时副本重命名冲突变量后，5 个行为场景复现；第一版修复同夹具 5/5 通过，类型检查、构建、定向测试 23 通过、1 Windows 条件跳过。独立审查仍拒绝放行：重复/迟到绑定可能清空水位复活非幂等动作，旧 generation 的空 held-set 可能释放当前输入，同时 Node driver 重绑也会重置本地序号。这些结果不是阶段通过。继续在同一工作树修正、复审；不运行真实输入。
+
+### 阶段 3.1：Persistence scope 隔离
+
+- **done-limited（待独立复审）** · 离线 SQLite 红灯复现 unresolved `scope_key IS NULL` 泄漏；修正 scoped execution read 为精确 `WHERE scope_key=?`，排除 foreign/unresolved，并验证 v7 两次启动稳定。定向 persistence 12/12，typecheck/build 通过，残留 0。持久化证据见 `docs/superpowers/evidence/stage3-persistence-scope.md`；仅 synthetic SQLite，legacy 全迁移矩阵和真实环境未覆盖。
 
 ## 2026-11-24 装配链审查与修复
 

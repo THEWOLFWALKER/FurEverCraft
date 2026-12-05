@@ -13,6 +13,27 @@ function execution() {
 }
 
 describe('SQLiteStore W04 persistence', () => {
+  it('filters foreign and unresolved execution rows from a scoped executable read', () => {
+    const store = new SQLiteStore(':memory:');
+    const scopeA = { serverProfileId: 'server-a', accountId: 'account-a', worldGenerationId: 'world-a', dimensionId: 'overworld' };
+    const scopeB = { serverProfileId: 'server-b', accountId: 'account-b', worldGenerationId: 'world-b', dimensionId: 'overworld' };
+    store.saveGoal({ goalId: 'goal-a', revision: 1, status: 'active', text: 'A', context: scopeA });
+    store.saveGoal({ goalId: 'goal-b', revision: 1, status: 'active', text: 'B', context: scopeB });
+    store.saveExecution({ executionId: 'exec-a', proposalId: 'prop-a', proposalHash: 'ha', goalId: 'goal-a', skillId: 'x', skillVersion: '1', status: 'running', context: scopeA });
+    store.saveExecution({ executionId: 'exec-b', proposalId: 'prop-b', proposalHash: 'hb', goalId: 'goal-b', skillId: 'x', skillVersion: '1', status: 'running', context: scopeB });
+    store.saveExecution({ executionId: 'exec-null', proposalId: 'prop-null', proposalHash: 'hn', goalId: 'missing', skillId: 'x', skillVersion: '1', status: 'running' });
+    const scopeKey = (store.getExecution('exec-a') as any).scopeKey;
+    expect(store.listExecutionsPageForScope({ scopeKey, scope: scopeA } as any).items.map(item => item.executionId)).toEqual(['exec-a']);
+  });
+
+  it('reopening a v4 in-memory store leaves schema migration set stable', () => {
+    const first = new SQLiteStore(':memory:');
+    expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 7 });
+    first.db.close();
+    const second = new SQLiteStore(':memory:');
+    expect(second.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get()).toMatchObject({ count: 7 });
+    second.db.close();
+  });
   it('persists proposals, action receipts and pending effects across restart', () => {
     const file = tempDb();
     const first = new SQLiteStore(file);

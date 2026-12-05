@@ -643,16 +643,14 @@ export class SQLiteStore {
   }
 
   /**
-   * Bounded, paginated control read (G7). Rows whose durable scope_key matches the attached
-   * stable identity are loaded, and legacy rows with no derivable scope (`scope_key IS NULL`)
-   * are included: they predate the scope column and v0.2 matched them with a NULL-matching
-   * predicate, so a scope-less fixture execution is still visible to a `stop`/status read
-   * instead of silently escaping cancellation. `limit + 1` detects truncation.
+   * Bounded, paginated control read (G7). Only rows whose durable scope_key matches the
+   * attached stable identity are loaded; unresolved rows are never guessed into a world.
+   * `limit + 1` detects truncation.
    */
   listExecutionsPageForScope(read: StableScopeRead, options: { limit?: number; cursor?: string } = {}) {
     const limit = boundedLimit(options.limit);
     const start = boundedCursor(options.cursor);
-    const rows = (this.db.prepare('SELECT execution_id FROM executions WHERE scope_key=? OR scope_key IS NULL ORDER BY execution_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)')
+    const rows = (this.db.prepare('SELECT execution_id FROM executions WHERE scope_key=? ORDER BY execution_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)')
       .all(read.scopeKey, limit + 1, start) as Array<{ execution_id: string }>)
       .map(row => this.getExecution(row.execution_id)).filter((row): row is NonNullable<typeof row> => Boolean(row));
     return { items: rows.slice(0, limit), truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: String(start + limit) } : {}) };
