@@ -9,7 +9,7 @@ type Frame = { id?: string; kind?: string; data: Record<string, unknown> };
 async function framesThroughSnapshot(url: string, lastId?: string) {
   const response = await fetch(`${url}/api/v1/events/stream`, {
     signal: AbortSignal.timeout(3_000),
-    ...(lastId === undefined ? {} : { headers: { 'Last-Event-ID': lastId } }),
+    headers: { Connection: 'close', ...(lastId === undefined ? {} : { 'Last-Event-ID': lastId }) },
   });
   expect(response.status).toBe(200);
   const reader = response.body!.getReader();

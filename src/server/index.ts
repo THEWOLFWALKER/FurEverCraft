@@ -6,6 +6,7 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { RuntimeAssembly } from '../execution/factory.js';
 import type { ControlService } from '../control/service.js';
 import { CommandRequestSchema } from '../control/dto.js';
+import { setTimeout as delay } from 'node:timers/promises';
 import { redact } from '../diagnostics/redaction.js';
 import { parseStreamCursor, streamCursor } from '../diagnostics/stream-cursor.js';
 
@@ -291,7 +292,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
   const maxSseConnections = Math.max(1, Math.trunc(options.maxSseConnections ?? 8));
   const maxSsePendingBytes = Math.max(1, Math.trunc(options.maxSsePendingBytes ?? 1024 * 1024));
   const slowConsumerMs = Math.max(1, Math.trunc(options.sseSlowConsumerMs ?? 5_000));
-  function streamHandler(request: FastifyRequest, reply: FastifyReply) {
+  async function streamHandler(request: FastifyRequest, reply: FastifyReply) {
     if (!authorizeRequest(request, reply)) return reply;
     const header = request.headers['last-event-id'];
     const query = request.query as { cursor?: string };
@@ -299,7 +300,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     const resume = parseStreamCursor(String(requestedFrame));
     if (!resume) return reply.code(400).send({ error: { code: 'invalid-event-cursor' } });
     const cursorText = resume.seq;
-    const bootEpoch = control.eventsBootEpoch();
+    const bootEpoch = control.eventsStreamEpoch();
     if (serverState.activeSseConnections >= maxSseConnections) {
       // Capacity is checked before hijacking so a refused subscription is a normal HTTP error.
       return reply.code(503).send({ error: { code: 'sse-capacity' } });
@@ -307,8 +308,9 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     reply.hijack();
     const raw = reply.raw;
     serverState.activeSseConnections += 1;
+    const socket = request.raw.socket;
     try {
-      raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+      raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'close', 'x-accel-buffering': 'no' });
     } catch {
       serverState.activeSseConnections = Math.max(0, serverState.activeSseConnections - 1);
       return reply;
@@ -321,28 +323,53 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     options.onSseConnection?.('open');
     let poll: ReturnType<typeof setInterval> | undefined;
     let heartbeat: ReturnType<typeof setInterval> | undefined;
-    const finish = () => {
-      if (closed) return;
+    let reap: ReturnType<typeof setTimeout> | undefined;
+    const stopWrites = () => {
       closed = true;
       if (poll) clearInterval(poll);
       if (heartbeat) clearInterval(heartbeat);
+    };
+    const finish = () => {
+      if (closed) return;
+      stopWrites();
+      // Give the terminal frame a bounded chance to flush. A peer that never reads
+      // must not retain the socket, queued bytes, or a capacity slot indefinitely.
+      reap = setTimeout(() => socket.destroy(), 250);
+      reap.unref?.();
+      try { raw.end(); } catch { socket.destroy(); }
+    };
+    const abort = () => { stopWrites(); socket.destroy(); };
+    closeSseConnections.add(finish);
+    request.raw.on('error', abort);
+    request.raw.on('aborted', abort);
+    raw.on('error', abort);
+    socket.once('close', () => {
+      stopWrites();
+      if (reap) clearTimeout(reap);
       closeSseConnections.delete(finish);
-      // Write callbacks may not fire after a destroyed socket; settle local accounting once.
+      // Write callbacks may not fire on a destroyed socket; release accounting once.
       for (const settle of [...pendingSettles]) settle();
-      pendingSettles.clear();
       serverState.activeSseConnections = Math.max(0, serverState.activeSseConnections - 1);
       options.onSseConnection?.('closed');
-      try { raw.end(); } catch { /* peer already gone */ }
-    };
-    closeSseConnections.add(finish);
+    });
     const frameOf = (event: string, payload: unknown, id?: string) => `${id === undefined ? '' : `id: ${streamCursor(bootEpoch, id)}\n`}event: ${event}\ndata: ${JSON.stringify(redact(payload))}\n\n`;
     /**
      * Track bytes handed to the socket but not yet flushed. Node invokes the write callback
      * after the chunk is accepted by the kernel, so the total is a real service-wide pending
      * budget rather than a synthetic frame counter.
      */
-    const trackWrite = (frame: string, terminal = false): boolean => {
+    const verifyStreamScope = (): boolean => {
       if (closed) return false;
+      if (control.eventsStreamEpoch() === bootEpoch) return true;
+      // Bytes already submitted to TCP cannot be revoked. Do not attach any cursor
+      // or scoped payload to this terminal signal.
+      try { raw.write(frameOf('gap', { gap: true, reason: 'stream-scope-changed' })); }
+      catch { abort(); }
+      finally { finish(); }
+      return false;
+    };
+    const trackWrite = (frame: string, terminal = false): boolean => {
+      if (!verifyStreamScope()) return false;
       const size = Buffer.byteLength(frame);
       // Always allow one in-flight frame to make progress; otherwise the service-wide cap wins.
       if (!terminal && serverState.pendingSseBytes > 0 && serverState.pendingSseBytes + size > maxSsePendingBytes) return false;
@@ -366,6 +393,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       if (sent >= maxEvents || bytes + size > maxBytes) return 'budget';
       if (event !== 'snapshot' && size > maxSsePendingBytes) return 'oversized';
       if (!trackWrite(frame)) {
+        if (closed) return 'closed';
         skippedFrames += 1;
         blockedSince ??= now();
         return 'skipped';
@@ -383,6 +411,16 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       return true;
     };
     const slowConsumer = () => skippedFrames >= 64 || (blockedSince !== undefined && now() - blockedSince >= slowConsumerMs);
+    // Backlog is flushed before live polling. Give write callbacks a chance to free the
+    // pending-byte budget; writing the whole replay synchronously labels healthy peers slow.
+    const emitInitial = async (event: string, payload: unknown, id: string): Promise<EmitResult> => {
+      for (;;) {
+        if (!verifyStreamScope()) return 'closed';
+        const result = emit(event, payload, id);
+        if (result !== 'skipped' || slowConsumer()) return result;
+        await delay(Math.min(10, slowConsumerMs));
+      }
+    };
     const head = () => control.eventsHead();
     const snapshot = (cursor: string, gap: boolean, windowed: boolean) => {
       try {
@@ -418,6 +456,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     else if (requested > initialHeadValue) initialGap = 'cursor-ahead';
     else if (requested + 1n < BigInt(availableFrom)) initialGap = 'cursor-expired';
     const snapshotCursor = String(initialHeadValue);
+    const initialSnapshot = snapshot(snapshotCursor, Boolean(initialGap), false);
     if (initialGap) {
       if (!emitCritical('gap', { gap: true, reason: initialGap, cursor: position, head: snapshotCursor, availableFrom })) { finish(); return reply; }
     }
@@ -434,7 +473,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
         try {
           const read = control.events(position, Number(backlog));
           replayEvents = read.events;
-          const snapshotSize = Buffer.byteLength(frameOf('snapshot', snapshot(snapshotCursor, Boolean(initialGap), false), snapshotCursor));
+          const snapshotSize = Buffer.byteLength(frameOf('snapshot', initialSnapshot, snapshotCursor));
           const replayBytes = replayEvents.reduce((total, event) => total + Buffer.byteLength(frameOf(event.kind, event.payload, event.seq)), 0);
           let monotonic = true;
           let previous = BigInt(position);
@@ -460,35 +499,25 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       snapshotSent = true;
     } else {
       for (const event of replayEvents) {
-        const result = emit(event.kind, event.payload, event.seq);
+        const result = await emitInitial(event.kind, event.payload, event.seq);
         if (result === 'sent') { position = event.seq; continue; }
         if (result === 'closed') return reply;
-        if (result === 'oversized') { overflow('frame-too-large'); return reply; }
-        // A connection that cannot accept the remaining replay is reset at head. Slow consumers
-        // get an explicit gap and are disconnected rather than left with a partial cursor.
-        const reason = result === 'skipped' ? 'slow-consumer' : 'replay-overflow';
-        if (!emitCritical('gap', { gap: true, reason, cursor: position, head: snapshotCursor, availableFrom })) { finish(); return reply; }
-        if (!emitCritical('snapshot', snapshot(snapshotCursor, true, false), snapshotCursor)) { finish(); return reply; }
-        position = snapshotCursor;
-        snapshotSent = true;
-        if (reason === 'slow-consumer') { finish(); return reply; }
-        break;
+        overflow(result === 'oversized' ? 'frame-too-large' : result === 'skipped' ? 'slow-consumer' : 'replay-overflow');
+        return reply;
       }
       if (!closed && !snapshotSent) {
-        const result = emit('snapshot', snapshot(snapshotCursor, Boolean(initialGap), false), snapshotCursor);
+        const result = await emitInitial('snapshot', initialSnapshot, snapshotCursor);
         if (result === 'sent') { snapshotSent = true; position = snapshotCursor; }
         else {
-          // The reserved slot was still insufficient (for example a snapshot larger than
-          // maxSseBytes); announce a gap so the client does not resume at a partial cursor.
-          emitCritical('gap', { gap: true, reason: 'stream-budget', cursor: position, head: snapshotCursor, availableFrom });
-          finish(); return reply;
+          if (result !== 'closed') overflow(result === 'skipped' ? 'slow-consumer' : 'stream-budget');
+          return reply;
         }
       }
     }
     if (!snapshotSent) { finish(); return reply; }
 
     poll = setInterval(() => {
-      if (closed) return;
+      if (!verifyStreamScope()) return;
       try {
         const read = control.events(position, Math.max(1, Math.min(256, maxEvents - sent)));
         if (read.gap) {
@@ -516,14 +545,10 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       } catch { finish(); }
     }, options.pollMs ?? 250);
     heartbeat = setInterval(() => {
-      if (closed || raw.writableNeedDrain) return;
+      if (!verifyStreamScope() || raw.writableNeedDrain) return;
       try { trackWrite(': heartbeat\n\n'); } catch { finish(); }
     }, options.heartbeatMs ?? 15_000);
     poll.unref?.(); heartbeat.unref?.();
-    request.raw.on('close', finish);
-    request.raw.on('error', finish);
-    raw.on('close', finish);
-    raw.on('error', finish);
     if (closed) { clearInterval(poll); clearInterval(heartbeat); }
     return reply;
   }
@@ -555,7 +580,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     return reply.code(404).send({ error: { code: 'not-found' } });
   });
 
-  app.addHook('onClose', async () => { for (const close of closeSseConnections) close(); closeSseConnections.clear(); });
+  app.addHook('preClose', async () => { for (const close of closeSseConnections) close(); });
   return app;
 }
 

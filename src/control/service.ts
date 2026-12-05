@@ -275,7 +275,16 @@ export class ControlService {
   }
   /** Current event sequence head; SSE snapshots are labelled with it so snapshot and cursor agree. */
   eventsHead() { return this.runtime.session.events.head(); }
-  eventsBootEpoch() { return this.runtime.session.events.bootEpoch; }
+  private eventStreamScope?: string;
+  private eventStreamGeneration?: string;
+  /** Bind stream resume IDs to the live body identity and its attachment epochs. */
+  eventsStreamEpoch() {
+    const c = this.runtime.bridge.context;
+    const scope = JSON.stringify([c.serverProfileId, c.accountId, c.worldGenerationId, c.dimension, c.connectionEpoch, c.bodyEpoch]);
+    if (this.eventStreamScope !== undefined && this.eventStreamScope !== scope) this.eventStreamGeneration = `scope_${randomUUID()}`;
+    this.eventStreamScope = scope;
+    return this.eventStreamGeneration ?? this.runtime.session.events.bootEpoch;
+  }
   private get providerMetadata(): ProviderMetadata {
     return typeof this.providerMetadataSource === 'function' ? this.providerMetadataSource() : this.providerMetadataSource;
   }

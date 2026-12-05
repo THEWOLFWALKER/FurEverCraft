@@ -107,6 +107,34 @@ async function cleanup() {
 }
 
 describe('P14 attach CLI over the real ControlService', { timeout: 30_000 }, () => {
+  it('resumes the CLI from the delivered wire ID and prints events published while disconnected', async () => {
+    const runtime = createRuntime();
+    const server = createControlServer(runtime, { pollMs: 10 });
+    const requests: Array<{ query: string | null; header?: string | string[] }> = [];
+    server.addHook('onRequest', async request => {
+      const url = new URL(request.url, 'http://127.0.0.1');
+      if (url.pathname === '/api/v1/events/stream') requests.push({ query: url.searchParams.get('cursor'), header: request.headers['last-event-id'] });
+    });
+    try {
+      const { baseUrl } = await listen(server);
+      const cli = new AttachHarness(baseUrl);
+      const initial = await cli.waitSubscription('snapshot');
+      expect(initial.cursor).toMatch(/^boot_[^:]+:0$/);
+      cli.send('disconnect');
+      expect(await cli.waitSubscription('disconnected')).toMatchObject({ cursor: initial.cursor });
+      runtime.session.events.publish('control.message', { text: 'while-terminal-detached' }, true);
+      expect(cli.raw).not.toContain('while-terminal-detached');
+      cli.send('reconnect');
+      expect(await cli.waitEvent('control.message')).toEqual({ kind: 'control.message', seq: '1', payload: { text: 'while-terminal-detached' } });
+      const resumed = await cli.waitSubscription('snapshot');
+      expect(resumed).toMatchObject({ cursor: initial.cursor.replace(/:0$/, ':1'), gap: false });
+      expect(requests).toEqual([{ query: '0', header: undefined }, { query: initial.cursor, header: undefined }]);
+      expect(cli.raw.match(/while-terminal-detached/g)).toHaveLength(1);
+      cli.send('quit');
+      await cli.attach;
+    } finally { try { await cleanup(); } finally { await runtime.close(); } }
+  });
+
   it('drives every command through readline against one Runtime and distinguishes quit from shutdown', async () => {
     const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     const server = createControlServer(runtime, { pairing: true, pairingCode: 'cli-pair', cliBearer: 'cli-secret', pollMs: 10, heartbeatMs: 60_000 });
