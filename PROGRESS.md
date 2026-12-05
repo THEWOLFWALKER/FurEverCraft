@@ -35,6 +35,12 @@
 
 - **规则** · 新增阶段验收必须核对源码真实调用链、实际合同字段和版本；区分 fixture 回显、自证投影、跨层边界与独立世界证据。未 `await`、旧 dist、恒成功 fixture、错误 scope、臆造字段/不存在 API、多契约之间字段未逐层核对，均视为假阳性风险。每阶段持久化至少一个真实红灯、一个跨层边界、一个重启/迟到/取消或资源上界场景，并记录未覆盖项为 `not-done`/`done-limited`。
 
+### 阶段 7：S01–S09 / FEC-01…61 最终审计
+
+- **done-limited** · 审计文件 `docs/superpowers/evidence/final-audit.md` 已逐项核对 S01–S09 与 FEC-01…61，明确每项状态、证据和边界。S01/S04 为 done-offline；S02/S05/S06/S07/S08 为 done-limited；S03 为 blocked-external；S09 为 not-done。阶段 4 SSE slow-writer/resync、阶段 5 跨进程 model-turn durable continuation 仍未覆盖；不宣称完整 v0.3。
+
+- **not-done** · 阶段 6 已提交 `0a810ad`（done-limited）。接下来逐项核对 handoff 的 S01–S09 与 FEC-01…61：区分 done-offline/done-limited/blocked-external/not-done，持久化每项证据与缺口；不得由测试数量推导全批完成。阶段 4/5 仍分别有 SSE slow-writer/resync 与跨进程 model-turn durable continuation 缺口。
+
 ### 阶段 6：独立世界证据与纵向链（进行中）
 
 - **done-limited（待独立复审）** · P09 初始红灯定位为无 resolved scope 前提：独立 body pose `(2,0,3)`/adapter accepted>0，但 raw context 无 accountId，execution scope_key 为 NULL，scoped control read 有意返回空；不是持久化丢失。最小修正仅让该测试使用 resolved context，并保留 execution assertion；P09 27/27，完整 Stage6 matrix 通过，typecheck/build 通过，残留 0。证据见 `docs/superpowers/evidence/stage6-world-evidence.md`。限制：offline 独立 fixture/注入 sink，无真实 Minecraft/OS input/browser。
