@@ -272,7 +272,7 @@ describe('P16 SSE cursor consistency and cleanup', { timeout: 20_000 }, () => {
     const snapshot = initial.frames.find(frame => frame.event === 'snapshot');
     expect(firstGap?.data).toMatchObject({ gap: true, reason: 'replay-overflow', cursor: '0', head });
     expect(firstGap?.id).toBeUndefined();
-    expect(snapshot?.id).toBe(head);
+    expect(snapshot?.id).toMatch(new RegExp(`^boot_[a-f0-9-]+:${head}$`));
     expect(snapshot?.data.cursor).toBe(head);
     expect(snapshot?.data.gap).toBe(true);
     initial.controller.abort();
@@ -280,23 +280,24 @@ describe('P16 SSE cursor consistency and cleanup', { timeout: 20_000 }, () => {
     await waitUntil(() => (server.server as unknown as { activeSseConnections: number }).activeSseConnections === 0 ? true : undefined);
 
     // Reconnecting at the snapshot watermark resynchronises without a gap.
-    const resumed = await sse(server.baseUrl, `/api/v1/events/stream?cursor=${head}`, {}, frames => frames.some(frame => frame.event === 'snapshot'));
+    const resumed = await sse(server.baseUrl, `/api/v1/events/stream?cursor=${encodeURIComponent(snapshot!.id!)}`, {}, frames => frames.some(frame => frame.event === 'snapshot'));
     const resumedSnapshot = resumed.frames.find(frame => frame.event === 'snapshot');
     expect(resumed.frames.some(frame => frame.event === 'gap')).toBe(false);
-    expect(resumedSnapshot?.id).toBe(head);
+    expect(resumedSnapshot?.id).toBe(snapshot?.id);
 
     // Live events continue after the snapshot, with matching cursor ids.
     server.runtime.session.events.publish('test.live', { live: true }, true);
-    const live = await sse(server.baseUrl, `/api/v1/events/stream?cursor=${head}`, {}, frames => frames.some(frame => frame.event === 'test.live'));
+    const live = await sse(server.baseUrl, `/api/v1/events/stream?cursor=${encodeURIComponent(snapshot!.id!)}`, {}, frames => frames.some(frame => frame.event === 'test.live'));
     const liveEvent = live.frames.find(frame => frame.event === 'test.live');
-    expect(liveEvent?.id).toBe(String(Number(head) + 1));
+    expect(liveEvent?.id).toBe(`${snapshot?.id?.split(':')[0]}:${Number(head) + 1}`);
     live.controller.abort();
     live.reader?.cancel().catch(() => undefined);
     resumed.controller.abort();
     resumed.reader?.cancel().catch(() => undefined);
 
     // A cursor ahead of the server is an explicit gap, never a silent rewind.
-    const ahead = await sse(server.baseUrl, '/api/v1/events/stream?cursor=999999', {}, frames => frames.some(frame => frame.event === 'snapshot'));
+    const aheadId = `${snapshot?.id?.split(':')[0]}:999999`;
+    const ahead = await sse(server.baseUrl, `/api/v1/events/stream?cursor=${encodeURIComponent(aheadId)}`, {}, frames => frames.some(frame => frame.event === 'snapshot'));
     expect(ahead.frames.find(frame => frame.event === 'gap')?.data).toMatchObject({ gap: true, reason: 'cursor-ahead' });
     expect(ahead.frames.find(frame => frame.event === 'snapshot')?.data.cursor).toBe(String(Number(head) + 1));
     ahead.controller.abort();

@@ -275,6 +275,7 @@ export class ControlService {
   }
   /** Current event sequence head; SSE snapshots are labelled with it so snapshot and cursor agree. */
   eventsHead() { return this.runtime.session.events.head(); }
+  eventsBootEpoch() { return this.runtime.session.events.bootEpoch; }
   private get providerMetadata(): ProviderMetadata {
     return typeof this.providerMetadataSource === 'function' ? this.providerMetadataSource() : this.providerMetadataSource;
   }

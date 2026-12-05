@@ -127,14 +127,6 @@ export default function App() {
   const cursor = useRef('0');
   const worldCells = (status?.context as { cells?: Record<string, string> } | undefined)?.cells ?? {};
 
-  /** SSE frames may arrive out of order after a replay/reset; the client cursor never rewinds. */
-  const advanceCursor = useCallback((next?: string) => {
-    if (!next || !/^\d+$/.test(next)) return;
-    const current = cursor.current;
-    if (!/^\d+$/.test(current)) { cursor.current = next; return; }
-    try { if (BigInt(next) >= BigInt(current)) cursor.current = next; } catch { /* keep current */ }
-  }, []);
-
   const applySnapshot = useCallback((snapshot: Snapshot) => {
     const { capabilities: nextCapabilities, goals: nextGoals, executions: nextExecutions, effects: nextEffects, places: nextPlaces, provider: nextProvider, cursor: nextCursor, ...rest } = snapshot;
     setStatus(rest as Status);
@@ -145,9 +137,8 @@ export default function App() {
     if (nextPlaces) setPlaces(nextPlaces);
     if (nextProvider) setProvider(nextProvider);
     setLoaded(previous => ({ goals: previous.goals || nextGoals !== undefined, executions: previous.executions || nextExecutions !== undefined, effects: previous.effects || nextEffects !== undefined, places: previous.places || nextPlaces !== undefined }));
-    advanceCursor(nextCursor);
     setLastUpdated(new Date().toLocaleTimeString());
-  }, [advanceCursor]);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (refreshingRef.current) return;
@@ -170,18 +161,22 @@ export default function App() {
 
   useEffect(() => {
     const stop = subscribeEvents({
+      onCursor: next => { cursor.current = next; },
       onEvent: event => {
-        advanceCursor(event.seq);
         setEvents(previous => [event, ...previous].slice(0, 80));
         // Control/runtime events are followed by a state read; the UI never derives transitions.
         if (event.kind.startsWith('control.') || event.kind.startsWith('runtime.')) void refresh();
       },
       onState: state => setStream(state),
-      onSnapshot: snapshot => { applySnapshot(snapshot); setStream('open'); setGap(previous => snapshot.gap ? previous ?? 'snapshot resync after gap' : undefined); },
-      onGap: next => { setGap(next.reason ?? 'event gap'); advanceCursor(next.cursor ?? next.head); void refresh(); },
+      onSnapshot: (snapshot, restarted) => {
+        if (restarted) setEvents([]);
+        applySnapshot(snapshot); setStream('open');
+        setGap(previous => snapshot.gap ? previous ?? 'snapshot resync after gap' : undefined);
+      },
+      onGap: next => { setGap(next.reason ?? 'event gap'); },
     }, cursor.current);
     return stop;
-  }, [advanceCursor, applySnapshot, refresh, streamEpoch]);
+  }, [applySnapshot, refresh, streamEpoch]);
 
   const submitPair = async () => {
     setPairError(undefined);

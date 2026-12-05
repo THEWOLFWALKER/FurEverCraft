@@ -7,6 +7,7 @@ import type { RuntimeAssembly } from '../execution/factory.js';
 import type { ControlService } from '../control/service.js';
 import { CommandRequestSchema } from '../control/dto.js';
 import { redact } from '../diagnostics/redaction.js';
+import { parseStreamCursor, streamCursor } from '../diagnostics/stream-cursor.js';
 
 export type ControlServerOptions = {
   host?: string;
@@ -295,8 +296,10 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     const header = request.headers['last-event-id'];
     const query = request.query as { cursor?: string };
     const requestedFrame = Array.isArray(header) ? header[0] : header ?? query.cursor ?? '0';
-    const cursorText = String(requestedFrame);
-    if (!/^\d+$/.test(cursorText)) return reply.code(400).send({ error: { code: 'invalid-event-cursor' } });
+    const resume = parseStreamCursor(String(requestedFrame));
+    if (!resume) return reply.code(400).send({ error: { code: 'invalid-event-cursor' } });
+    const cursorText = resume.seq;
+    const bootEpoch = control.eventsBootEpoch();
     if (serverState.activeSseConnections >= maxSseConnections) {
       // Capacity is checked before hijacking so a refused subscription is a normal HTTP error.
       return reply.code(503).send({ error: { code: 'sse-capacity' } });
@@ -332,7 +335,7 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       try { raw.end(); } catch { /* peer already gone */ }
     };
     closeSseConnections.add(finish);
-    const frameOf = (event: string, payload: unknown, id?: string) => `${id === undefined ? '' : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(redact(payload))}\n\n`;
+    const frameOf = (event: string, payload: unknown, id?: string) => `${id === undefined ? '' : `id: ${streamCursor(bootEpoch, id)}\n`}event: ${event}\ndata: ${JSON.stringify(redact(payload))}\n\n`;
     /**
      * Track bytes handed to the socket but not yet flushed. Node invokes the write callback
      * after the chunk is accepted by the kernel, so the total is a real service-wide pending
@@ -400,9 +403,8 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       // Reserve a final frame even when the event budget is exhausted, so a truncation is
       // explicit instead of looking like a clean end-of-stream.
       try {
-        const final = frameOf('gap', { gap: true, reason, cursor: position, head: head(), availableFrom }, position);
-        // One bounded terminal record may follow queued data. Its id stays at the last
-        // delivered position so that a reconnect does not silently skip unsent events.
+        const final = frameOf('gap', { gap: true, reason, cursor: position, head: head(), availableFrom });
+        // A terminal gap must not replace the peer's last accepted event/snapshot ID.
         if (Buffer.byteLength(final) <= 1024) trackWrite(final, true);
       } catch { /* The disconnected peer will replay from its own last cursor. */ }
       finish();
@@ -411,7 +413,9 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
     const requested = BigInt(cursorText);
     const initialHeadValue = BigInt(head());
     let initialGap: string | undefined;
-    if (requested > initialHeadValue) initialGap = 'cursor-ahead';
+    if (resume.boot !== undefined && resume.boot !== bootEpoch) initialGap = 'stream-restarted';
+    else if (resume.boot === undefined && (header !== undefined || requested !== 0n)) initialGap = 'cursor-boot-unknown';
+    else if (requested > initialHeadValue) initialGap = 'cursor-ahead';
     else if (requested + 1n < BigInt(availableFrom)) initialGap = 'cursor-expired';
     const snapshotCursor = String(initialHeadValue);
     if (initialGap) {

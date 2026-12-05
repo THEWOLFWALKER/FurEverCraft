@@ -45,7 +45,7 @@ describe('assembly review regressions', () => {
     const server = createControlServer(runtime, { pollMs: 10 });
     try {
       await runtime.start();
-      const cursor = runtime.control.eventsHead();
+      const cursor = `${runtime.session.events.bootEpoch}:${runtime.control.eventsHead()}`;
       runtime.session.events.publish('review.foreign', {}, true, { ...runtime.bridge.context, serverProfileId: 'different' });
       runtime.session.events.publish('review.visible', {}, true, runtime.bridge.context);
       const url = await server.listen({ host: '127.0.0.1', port: 0 });

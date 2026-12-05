@@ -12,6 +12,7 @@ import { createRawTcpRelay } from '../bridge/relay/raw.js';
 import net from 'node:net';
 import { createRuntime } from '../execution/factory.js';
 import { redact } from '../diagnostics/redaction.js';
+import { acceptStreamCursor, parseStreamCursor } from '../diagnostics/stream-cursor.js';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -326,6 +327,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
     printJson(output, { subscription: { state: 'connecting', cursor } });
     try {
       const response = await fetch(`${baseUrl}/api/v1/events/stream?cursor=${encodeURIComponent(cursor)}`, { headers: authHeaders(false), signal: controller.signal });
+      if (stream !== controller) { await response.body?.cancel(); return; }
       if (!response.ok) {
         const body = await response.json().catch(() => ({}));
         streamOpen = false;
@@ -338,7 +340,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       let buffer = '';
       for (;;) {
         const chunk = await reader.read();
-        if (chunk.done) break;
+        if (chunk.done || stream !== controller) break;
         buffer += decoder.decode(chunk.value, { stream: true }).replace(/\r\n/g, '\n');
         let split: number;
         while ((split = buffer.indexOf('\n\n')) >= 0) {
@@ -346,17 +348,22 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
           const parsed = parseSseFrame(frame); if (!parsed) continue;
           let payload: unknown = parsed.data;
           try { payload = JSON.parse(parsed.data); } catch { /* keep text */ }
-          if (parsed.id && /^\d+$/.test(parsed.id)) cursor = advanceEventCursor(cursor, parsed.id);
+          if (parsed.event === 'gap') {
+            // Only a delivered snapshot can advance past a gap.
+            printJson(output, { gap: payload });
+            continue;
+          }
+          if (!parsed.id) continue;
+          const id = parseStreamCursor(parsed.id);
+          if (!id) continue;
           if (parsed.event === 'snapshot') {
             const state = payload as { cursor?: string; paused?: boolean; stopping?: boolean; gap?: boolean };
-            if (state.cursor) cursor = advanceEventCursor(cursor, state.cursor);
+            if (id.seq !== state?.cursor || !acceptStreamCursor(cursor, parsed.id, true, state.gap)) continue;
+            cursor = parsed.id;
             printJson(output, { subscription: { state: 'snapshot', cursor, paused: state.paused, stopping: state.stopping, gap: state.gap } });
-          } else if (parsed.event === 'gap') {
-            const gap = payload as { cursor?: string; head?: string };
-            cursor = advanceEventCursor(cursor, gap.head ?? gap.cursor);
-            printJson(output, { gap: payload });
-          } else if (parsed.event.startsWith('control.') || parsed.event.startsWith('runtime.') || parsed.event.startsWith('tool.')) {
-            printJson(output, { event: { kind: parsed.event, seq: parsed.id, payload } });
+          } else if (acceptStreamCursor(cursor, parsed.id)) {
+            cursor = parsed.id;
+            if (/^(control|runtime|tool)\./.test(parsed.event)) printJson(output, { event: { kind: parsed.event, seq: id.seq, payload } });
           }
         }
       }
@@ -365,7 +372,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
         printJson(output, { subscription: { state: 'closed', cursor } });
       }
     } catch (error) {
-      streamOpen = false;
+      if (stream === controller) streamOpen = false;
       if (!controller.signal.aborted) printJson(output, { subscription: { state: 'error', cursor, error: error instanceof Error ? error.message : String(error) } });
     } finally {
       if (stream === controller) stream = undefined;
@@ -393,7 +400,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
     if (verb === 'reconnect' || verb === 'subscribe') {
       if (stream) disconnect('reconnect');
       // The subscription runs until it is disconnected; the REPL must keep accepting commands.
-      void connect(subverb && /^\d+$/.test(subverb) ? subverb : cursor);
+      void connect(subverb && parseStreamCursor(subverb) ? subverb : cursor);
       return {};
     }
     if (verb === 'stream' || verb === 'subscription') { printJson(output, { stream: eventState() }); return {}; }

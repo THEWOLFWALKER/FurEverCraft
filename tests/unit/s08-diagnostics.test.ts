@@ -221,8 +221,11 @@ describe('S08 FEC-55: service-wide SSE backpressure and connection cap', () => {
       const before = runtime.session.events.head();
       runtime.session.events.publish('fixture.oversized', { payload: 'x'.repeat(1024) }, true);
       const body = await stream.text();
-      expect(body).toContain(`id: ${before}\nevent: gap`);
-      expect(body).toContain('"reason":"frame-too-large"');
+      const frames = body.split('\n\n');
+      const gapFrame = frames.find(frame => frame.startsWith('event: gap\n'));
+      expect(gapFrame).toContain('"reason":"frame-too-large"');
+      expect(gapFrame).toContain(`"cursor":"${before}"`);
+      expect(body).toContain(`id: ${runtime.session.events.bootEpoch}:${before}\nevent: snapshot`);
       expect(body).not.toContain('event: fixture.oversized');
     } finally {
       clearTimeout(deadline);

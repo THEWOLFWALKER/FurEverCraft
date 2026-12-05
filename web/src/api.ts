@@ -109,28 +109,50 @@ export const api = {
   },
 };
 
+import { acceptStreamCursor, parseStreamCursor } from '../../src/diagnostics/stream-cursor.js';
+
 export type StreamState = 'connecting' | 'open' | 'closed' | 'error';
 export type StreamHandlers = {
   onEvent: (event: EventRecord) => void;
   onState: (state: StreamState) => void;
-  onSnapshot?: (snapshot: Snapshot) => void;
+  onSnapshot?: (snapshot: Snapshot, restarted: boolean) => void;
+  onCursor?: (cursor: string) => void;
   onGap?: (gap: { reason?: string; cursor?: string; head?: string; availableFrom?: string; gap?: boolean }) => void;
 };
 
 export function subscribeEvents(handlers: StreamHandlers, cursor = '0'): () => void {
   const source = new EventSource(`/api/v1/events/stream?cursor=${encodeURIComponent(cursor)}`);
-  source.onopen = () => handlers.onState('open');
-  source.onerror = () => handlers.onState('error');
+  let active = true;
+  let current = cursor;
+  const retired = new Set<string>();
+  source.onopen = () => { if (active) handlers.onState('open'); };
+  source.onerror = () => { if (active) handlers.onState('error'); };
   const push = (message: MessageEvent) => {
-    if (!message.lastEventId) return;
+    const parsed = parseStreamCursor(message.lastEventId);
+    if (!active || !parsed || !acceptStreamCursor(current, message.lastEventId)) return;
     try {
-      handlers.onEvent({ seq: message.lastEventId, eventId: message.lastEventId, kind: message.type, payload: JSON.parse(message.data), durable: true });
+      const payload = JSON.parse(message.data);
+      current = message.lastEventId;
+      handlers.onCursor?.(current);
+      handlers.onEvent({ seq: parsed.seq, eventId: current, kind: message.type, payload, durable: true });
     } catch { /* ignore malformed frames; the next snapshot repairs state */ }
   };
   source.addEventListener('snapshot', (message: MessageEvent) => {
-    try { handlers.onSnapshot?.(JSON.parse(message.data) as Snapshot); } catch { /* ignore malformed snapshot */ }
+    if (!active) return;
+    try {
+      const snapshot = JSON.parse(message.data) as Snapshot;
+      const next = parseStreamCursor(message.lastEventId);
+      const oldBoot = parseStreamCursor(current)?.boot;
+      if (!next || next.seq !== snapshot.cursor || (next.boot && retired.has(next.boot)) || !acceptStreamCursor(current, message.lastEventId, true, snapshot.gap === true)) return;
+      const restarted = !!oldBoot && oldBoot !== next.boot;
+      if (restarted) retired.add(oldBoot);
+      current = message.lastEventId;
+      handlers.onCursor?.(current);
+      handlers.onSnapshot?.(snapshot, restarted);
+    } catch { /* ignore malformed snapshot */ }
   });
   source.addEventListener('gap', (message: MessageEvent) => {
+    if (!active) return;
     try { handlers.onGap?.(JSON.parse(message.data) as { reason?: string; cursor?: string; head?: string; availableFrom?: string; gap?: boolean }); } catch { /* ignore */ }
   });
   source.onmessage = push as (message: MessageEvent) => void;
@@ -140,5 +162,5 @@ export function subscribeEvents(handlers: StreamHandlers, cursor = '0'): () => v
     'runtime.pausing', 'runtime.stopping', 'runtime.shutdown-requested', 'runtime.recovered', 'runtime.recovery_failed',
     'tool.start_skill', 'tool.send_chat', 'tool.cancel_execution',
   ]) source.addEventListener(kind, push as EventListener);
-  return () => source.close();
+  return () => { active = false; source.close(); };
 }

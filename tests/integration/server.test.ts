@@ -129,10 +129,10 @@ describe('control server offline integration', () => {
         await reader.cancel();
         streamController.abort();
         expect(body).toContain('event: snapshot');
-        const snapshotId = Number(body.match(/id: (\d+)\nevent: snapshot/)![1]);
+        const snapshotId = body.match(/id: ([^\n]+)\nevent: snapshot/)![1]!;
         const parsedSnapshot = JSON.parse(body.match(/event: snapshot\ndata: (.+)\n\n/)![1]!);
         expect(parsedSnapshot).toMatchObject({ paused: true, gap: false });
-        expect(Number(parsedSnapshot.cursor)).toBe(snapshotId);
+        expect(snapshotId).toMatch(new RegExp(`^boot_[a-f0-9-]+:${parsedSnapshot.cursor}$`));
 
         const replayController = new AbortController();
         const replay = await fetch(`${baseUrl}/events`, { headers: { 'last-event-id': String(snapshotId) }, signal: replayController.signal });

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { nextId, type BodyContext } from '../contracts/index.js';
 import type { SQLiteStore } from '../persistence/store.js';
 import { redact } from './redaction.js';
@@ -11,7 +12,7 @@ export class EventHub {
   private seq: bigint;
   private readonly subscribers = new Set<(event: Event) => void>();
   constructor(private readonly capacity = 1024, private readonly store?: SQLiteStore, private readonly defaultContext?: BodyContext) {
-    this.bootEpoch = nextId('boot');
+    this.bootEpoch = `boot_${randomUUID()}`;
     this.seq = BigInt(store?.getLatestCriticalSequence() ?? '0');
   }
   publish(kind: string, payload: unknown, durable = false, context: unknown = this.defaultContext) {
