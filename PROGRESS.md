@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 当前交付说明包（`4249c1e`）：新增 [current-delivery-4249c1e.md](docs/user-testing/current-delivery-4249c1e.md)，汇总 Linux source 与 Windows RC3 分界、RC3 SHA/不含 workspace note、默认端口/DB、pairing、稳定 scope/body/provider/gates、accepted/confirmed/unknown/ambiguous/拒绝语义、workspace note Linux-only stdin/CLI/HTTP 合同、Windows 未实测、外部门槛和秘密上传禁令。未改产品或 RC3；轻量 help/diff-check 已通过。
+
 - **done-limited** · 文档/正式 workspace.consult 使用路径一致性审计（`b9d1abb`）：README、离线用户测试、Windows 离线指南均未把 workspace note 误写成普通 Web/Windows 功能，也未建议 stale command、错误参数、重启 replay 或无笔记启动；该能力保持 Linux/source-only，paired loopback、完整 scope、stdin ≤4096 bytes、固定 `explore/gather/unspecified`、CLI/HTTP consult/cancel 合同已由源码实现。Node22 build 与 `serve --help`/`attach --help` 检查通过；未改功能、未扩 Windows ZIP、RC3 不含 workspace note。[审计证据](docs/superpowers/evidence/workspace-note-docs-b9d1abb.md)
 
 - **done-limited** · workspace note 后本地 Web/HTTP 浏览器回归（源码基线 `1866ae2`）：Node22.23.4、Playwright1.64.1、UV_THREADPOOL=1、单 worker。完整 Playwright **5/5**：普通 pairing/status/executions、执行/效果/cancel/pause/SSE、CLI/Web 同一 owner 均通过；workspace Web 回归确认普通 UI/HTTP 不暴露 workspace note/tool/正文、无页错、无跨域请求、无横溢。既有 360/768/1024 tab contrast/geometry 全通过（DOM/computed-style，不是截图比较）。无 workspace Web 控制入口，功能在 authenticated HTTP/CLI 层验证；RC3 未改。[Web E2E 证据](docs/superpowers/evidence/web-e2e-post-workspace-1866ae2.md)
