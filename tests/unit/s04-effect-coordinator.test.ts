@@ -114,6 +114,17 @@ describe('S04 EffectCoordinator', () => {
     expect(store.getEffect('e1')?.status).toBe('ambiguous');
   });
 
+  it('rejects a late confirmation carrying the pre-timeout revision', () => {
+    const { prepare, coordinator, store } = setup();
+    prepare('late');
+    expect(coordinator.markDispatched('late', { barrier: 'pre-dispatch' }).status).toBe('applied');
+    const dispatched = store.getEffect('late')!;
+    expect(coordinator.settle('late', 'ambiguous', { reason: 'timeout' }, { expectedRevision: dispatched.revision }).status).toBe('applied');
+    const late = coordinator.settle('late', 'confirmed', { receipt: 'late-after-timeout' }, { expectedRevision: dispatched.revision });
+    expect(late.status).toBe('conflict');
+    expect(store.getEffect('late')?.status).toBe('ambiguous');
+  });
+
   it('records an append-only transition log with actor and from/to status', () => {
     const { prepare, coordinator, store } = setup();
     prepare('e1');

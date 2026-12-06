@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · ActionGateway/EffectCoordinator accepted→prepared→dispatched→confirmed/unknown 与迟到回执审计（基线 `bdd244e`）：正式 skills/quarry HTTP/ledger/recovery 已验证 accepted 不等 effect confirmed；prepared 未过 dispatch barrier 不确认；unknown/ambiguous/cancel/timeout 不提升为 confirmed；scope/epoch/gap 观察不绑定时保持 unknown/ambiguous；迟到 confirmed 以旧 revision 被 CAS 拒绝且不重放。新增 late-receipt regression；Node22 单 worker 102/102、typecheck/diff-check 通过，未用真实游戏或外部 provider，未需产品修复。[Action ledger 证据](docs/superpowers/evidence/action-gateway-ledger.md)
+
 - **done-limited** · 跨进程 model-turn continuation / 活动目标重启续跑审计（基线 `b816218`）：SQLite goal/execution/effect/receipt 可恢复，活动目标可按当前 scope 在新进程重新规划；ProviderSession/AgentLoop transcript 与 provider continuation 不持久化，因此跨进程模型轮 continuation 明确 **not-done**，不伪称为 continuation。中断轮次为 `model-turn-incomplete`，unknown receipt 重放不调用 provider/不重复动作；paused goal 不自动唤醒。Node22 单 worker 48/48、typecheck/diff-check 通过；仅注入 provider/body fixture，未证明付费 provider 或真实游戏。[Continuation recovery 证据](docs/superpowers/evidence/model-continuation-recovery.md)
 
 - **done-limited** · Knowledge importer/research evidence 边界审计（基线 `3f644a1`）：30-file manifest/recheck 与 3,344 coverage 仅作声明覆盖；raw local files 缺失时 30 files missing、imported counts null、facts=0、external sample `not-run`。错误 hash/manifest/recheck/缺引用、无 owner publish 均 fail-closed，不生成 verified release 或改运行库；验证与 publish/activation 合同实测。Node22 单 worker 31/31、typecheck/diff-check 通过，未下载/发布外部知识；未发现需产品修复的过度宣称或无效门禁。[Knowledge importer evidence](docs/superpowers/evidence/knowledge-importer-boundary.md)
