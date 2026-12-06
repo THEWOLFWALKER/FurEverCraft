@@ -4,7 +4,7 @@ Audit status: `done-limited` for the offline repository evidence set; this is no
 
 ## Audit basis
 
-- Audited source commit: `0a810adb04b791e5afc5b1ed9335810e1c1ea346` (Stage 6 commit).
+- Audited source commit: `5f2a9b4` (current final-audit baseline; cloud client gate recorded).
 - Contract source: `docs/design/v0.3-implementation-handoff.md`, S01–S09 exit criteria and FEC-01…FEC-61 table.
 - Current status source: `PROGRESS.md`.
 - Evidence reviewed: `docs/superpowers/evidence/stage3-persistence-scope.md`, `stage3-interlock.md`, `stage4-sse.md`, `stage5-model-recovery.md`, `stage6-world-evidence.md`.
@@ -65,7 +65,7 @@ These labels mean the behavior was verified only within the cited offline/fixtur
 - No real Minecraft server/client, Java 26.3 live codec, Windows PowerShell/C# dry-run, SendInput, browser visual E2E, external model API, or Windows CI was run.
 - Stage 4 slow-writer/resync and Stage 5 cross-process model-turn persistence remain explicit uncovered contracts; they are not inferred from passing projections or fixture round trips.
 - Existing baseline failures, when documented in prior evidence, are not silently reclassified here.
-- This audit made no production changes and does not alter `PROGRESS.md`.
+- This audit records the later unresolved-scope count-honesty fix: `ControlService.status().executions` is undefined when stable scope is unresolved, so Web presentation shows unknown (`—`) rather than zero. Focused regression and typecheck passed. No real Minecraft server/client, browser, or external provider was used.
 
 ## Evidence file SHA256 at audit time
 

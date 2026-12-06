@@ -127,6 +127,14 @@ describe('assembly review regressions', () => {
     } finally { await runtime.close(); }
   });
 
+  it('does not report zero executions for an unresolved client-offline scope', async () => {
+    const runtime = createRuntime({ profile: 'client-offline', ...createClientOfflineBridge() });
+    try {
+      await runtime.start();
+      expect(runtime.control.status()).toMatchObject({ state: 'read-only', executions: undefined });
+    } finally { await runtime.close(); }
+  });
+
   it('rejects an unbound game goal without creating a placeholder world scope', async () => {
     const runtime = createRuntime({ profile: 'client-offline', ...createClientOfflineBridge() });
     try {

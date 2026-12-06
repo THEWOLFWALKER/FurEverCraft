@@ -133,7 +133,7 @@ export class ControlService {
       paused: this.paused,
       stopping: this.stopping,
       goal,
-      executions: read ? this.runtime.store.countExecutions(read.scopeKey) : 0,
+      executions: read ? this.runtime.store.countExecutions(read.scopeKey) : undefined,
       context: { ...this.runtime.bridge.context },
       ...(bridge ? { gameInput: bridge.control, bridgeStatus: { state: bridge.state, observer: bridge.observer,
         ...(this.runtime.runtimeProfile === 'client-offline' ? { helper: bridge.helper } : {}) } } : {}),
