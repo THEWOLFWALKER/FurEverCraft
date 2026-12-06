@@ -23,6 +23,23 @@ const guidance = Object.freeze({
   REPORT_WRITE_FAILED: 'The report could not be written completely. Use the fixed stage codes printed here; make the extracted directory writable before another run.',
 });
 
+const chinese = Object.freeze({
+  PREFLIGHT_OK: 'Windows x64、Node 和 SQLite 内存查询自检通过。',
+  PLATFORM_MISMATCH: '请使用完整离线包内置的 Windows x64 Node，不要使用系统 Node。',
+  SQLITE_LOAD_FAILED: 'SQLite 内存查询失败。请核验并重新完整解压，不要删除数据库或锁。',
+  PREFLIGHT_FAILED: '自检失败。请核验离线包并检查解压目录是否可读。',
+  START_OK: '本机合成回环已启动，使用内存数据库。',
+  START_FAILED: '未收到本机回环确认。请检查应用运行和回环策略；不会自动重试。',
+  DOCTOR_OK: '只读诊断通过。真实游戏、模型网络、系统输入和截屏均关闭。',
+  DOCTOR_FAILED: '未能确认 SQLite 或离线限制；请勿开启任何外部能力。',
+  SMOKE_OK: '已确认合成回环的采集结果及背包变化。',
+  SMOKE_FAILED: '合成回环未获确认；不会重试，将尝试退出。',
+  STOP_OK: '本次启动的进程已正常退出。',
+  STOP_FORCED: '本次启动的进程在请求终止后退出，不算正常关闭。请勿删除锁。',
+  STOP_UNCERTAIN: '未确认进程已退出。请保留报告和状态，不要按进程名终止，也不要删除锁。',
+  REPORT_WRITE_FAILED: '报告无法完整写入。请记录固定阶段码，检查解压目录写权限。',
+});
+
 export function ownedLoopbackUrl(line) {
   let doc;
   try { doc = JSON.parse(line); } catch { return undefined; }
@@ -47,6 +64,7 @@ export async function runChecks(mode, io, fallback = () => {}) {
     return false;
   }
   log('PREFLIGHT_OK');
+  if (mode === 'preflight') return !reportFailed;
   let failure = 'START_FAILED';
   let passed = false;
   let stop = 'uncertain';
@@ -172,13 +190,28 @@ function verifyRuntime(root) {
   } catch { throw { code: 'SQLITE_LOAD_FAILED' }; }
 }
 
+const zh = process.argv[2] === '--lang=zh';
+
 async function main() {
   const root = dirname(fileURLToPath(import.meta.url));
   let choice;
+  const prompt = zh
+    ? '1 - 离线回环测试（自动停止）\n2 - 只读诊断（自动停止）\n3 - 仅运行环境自检（不启动服务）\n回车 - 不启动，退出\n> '
+    : '1 - Run offline smoke (auto-stop)\n2 - Read-only diagnostics (auto-stop)\nEnter - Exit without starting\n> ';
   const tty = createInterface({ input: process.stdin, output: process.stdout });
-  try { choice = (await tty.question('1 - Run offline smoke (auto-stop)\n2 - Read-only diagnostics (auto-stop)\nEnter - Exit without starting\n> ')).trim(); }
-  finally { tty.close(); }
-  if (choice !== '1' && choice !== '2') return;
+  try {
+    if (process.stdin.isTTY) {
+      choice = await tty.question(prompt);
+    } else {
+      process.stdout.write(prompt);
+      for await (const line of tty) {
+        if (choice !== undefined) return; // Never act on a pasted batch of commands.
+        choice = line;
+      }
+    }
+  } finally { tty.close(); }
+  const mode = choice === '1' ? 'smoke' : choice === '2' ? 'doctor' : choice === '3' && zh ? 'preflight' : undefined;
+  if (!mode) return;
   const logs = join(root, 'logs');
   const report = join('logs', `${randomUUID()}.log`);
   const logfile = join(root, report);
@@ -195,18 +228,24 @@ async function main() {
     if (reportFailed) throw new Error();
     const line = lineFor(code);
     appendFileSync(logfile, line + '\n');
-    console.log(line);
+    console.log(zh ? `${code} ${chinese[code]}` : line);
   };
   let explained = false;
   const fallback = code => {
     reportFailed = true;
-    if (!explained) { console.log(lineFor('REPORT_WRITE_FAILED')); explained = true; }
-    console.log(lineFor(code));
+    if (!explained) { console.log(zh ? `REPORT_WRITE_FAILED ${chinese.REPORT_WRITE_FAILED}` : lineFor('REPORT_WRITE_FAILED')); explained = true; }
+    console.log(zh ? `${code} ${chinese[code]}` : lineFor(code));
   };
-  process.exitCode = await runChecks(choice === '1' ? 'smoke' : 'doctor', fixtureIo(root, log), fallback) ? 0 : 1;
-  console.log(reportFailed ? 'Report unavailable or incomplete; use the console stage codes.' : `Report: ${report} (relative to the extracted folder)`);
+  process.exitCode = await runChecks(mode, fixtureIo(root, log), fallback) ? 0 : 1;
+  console.log(zh
+    ? (reportFailed ? '报告不可用或不完整；请记录固定阶段码。' : `报告：${report}（相对解压目录）`)
+    : (reportFailed ? 'Report unavailable or incomplete; use the console stage codes.' : `Report: ${report} (relative to the extracted folder)`));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => { console.error('LAUNCHER_FAILED: Check that this fully extracted directory is writable. Do not delete any database or lock.'); process.exitCode = 1; });
+  main().catch(() => {
+    console.error(zh ? 'LAUNCHER_FAILED：请检查完整解压目录是否可写。不要删除数据库或锁。'
+      : 'LAUNCHER_FAILED: Check that this fully extracted directory is writable. Do not delete any database or lock.');
+    process.exitCode = 1;
+  });
 }

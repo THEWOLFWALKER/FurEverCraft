@@ -113,8 +113,13 @@ def stage(node_zip, sqlite_tar, source, target, commit):
     (target / 'NODE-LICENSE.txt').write_bytes(license_text)
     for name in ('package.json', 'package-lock.json'):
         shutil.copyfile(source / name, target / name)
+    entry_dir = source / 'packaging/windows-offline'
     for name in ('launcher.mjs', 'Start offline test.cmd'):
-        shutil.copyfile(source / 'packaging/windows-offline' / name, target / name)
+        shutil.copyfile(entry_dir / name, target / name)
+    # Git may export LF even on Windows. Normalize only the new CMD, hashing the shipped bytes.
+    chinese_cmd = '开始离线测试.cmd'
+    script = (entry_dir / chinese_cmd).read_bytes().decode('ascii')
+    (target / chinese_cmd).write_bytes(script.replace('\r\n', '\n').replace('\n', '\r\n').encode('ascii'))
     shutil.copyfile(source / 'docs/user-testing/windows-offline.md', target / 'README.md')
     evidence = {
         'platform': 'win32-x64', 'node': '22.23.4', 'abi': 127, 'better-sqlite3': '11.8.1',
@@ -123,10 +128,21 @@ def stage(node_zip, sqlite_tar, source, target, commit):
         'sqlite_archive_sha256': SQLITE_SHA, 'lock_sha256': sha(source / 'package-lock.json'), 'packages': len(production),
         'source_commit': commit, 'builder_node': '22.23.4', 'build': 'git archive; npm ci --ignore-scripts; npm run build; npm ci --omit=dev --ignore-scripts',
         'launcher_sha256': sha(target / 'launcher.mjs'), 'start_cmd_sha256': sha(target / 'Start offline test.cmd'),
+        'start_cmd_zh_sha256': sha(target / '开始离线测试.cmd'),
         'dist_sha256': {p.relative_to(target).as_posix(): sha(p) for p in sorted((target / 'dist').rglob('*')) if p.is_file()},
         'node_exe_sha256': hashlib.sha256(node).hexdigest(), 'sqlite_node_sha256': hashlib.sha256(native).hexdigest(),
     }
     (target / 'BUILD-INFO.json').write_text(json.dumps(evidence, indent=2) + '\n')
+
+
+def write_archive(target, spool):
+    with zipfile.ZipFile(spool, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
+        for path in sorted(target.rglob('*')):
+            if path.is_file():
+                archive.write(path, path.relative_to(target.parent))
+    with zipfile.ZipFile(spool) as archive:
+        if archive.testzip() is not None:
+            raise ValueError('archive CRC verification failed')
 
 
 def main():
@@ -154,13 +170,7 @@ def main():
         stage(args.node_zip, args.sqlite_tar, source, target, args.commit)
         # First assemble to a fresh file and verify the actual archive before publishing it.
         spool = Path(temporary) / 'package.zip'
-        with zipfile.ZipFile(spool, 'x', compression=zipfile.ZIP_DEFLATED, compresslevel=4) as archive:
-            for path in sorted(target.rglob('*')):
-                if path.is_file():
-                    archive.write(path, path.relative_to(target.parent))
-        with zipfile.ZipFile(spool) as archive:
-            if archive.testzip() is not None:
-                raise ValueError('archive CRC verification failed')
+        write_archive(target, spool)
         with args.output.open('xb') as output, spool.open('rb') as stream:
             shutil.copyfileobj(stream, output)
     print(f'{sha(args.output)}  {args.output.name}')

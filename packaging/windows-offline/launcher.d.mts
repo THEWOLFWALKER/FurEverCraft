@@ -9,5 +9,5 @@ type Checks = {
 };
 type Timeouts = { startupMs: number; httpMs: number; gracefulMs: number; terminateMs: number };
 export function ownedLoopbackUrl(line: string): string | undefined;
-export function runChecks(mode: 'smoke' | 'doctor', io: Checks, fallback?: Checks['log']): Promise<boolean>;
+export function runChecks(mode: 'smoke' | 'doctor' | 'preflight', io: Checks, fallback?: Checks['log']): Promise<boolean>;
 export function fixtureIo(root: string, log: Checks['log'], preflight?: Checks['preflight'], timeouts?: Partial<Timeouts>): Checks;

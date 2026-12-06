@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import re
 import struct
 import subprocess
 import tarfile
@@ -31,7 +32,7 @@ class WindowsPackageTest(unittest.TestCase):
     def test_stage_copies_locked_runtime_and_records_payload_hashes(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            source, target = base / 'source', base / 'staged'
+            source, target = base / 'source', base / '测试 带空格'
             node_zip, sqlite_tar = base / 'node.zip', base / 'sqlite.tgz'
             executable, addon = pe(0x8664, 2), pe(0x8664, 0x2002)
             with zipfile.ZipFile(node_zip, 'w') as archive:
@@ -55,11 +56,23 @@ class WindowsPackageTest(unittest.TestCase):
             put('node_modules/dev-example/index.js', 'not packaged')
             put('dist/cli/main.js', 'CLI fixture')
             put('dist/web/index.html', 'not packaged')
-            put('packaging/windows-offline/launcher.mjs', 'launcher fixture')
-            put('packaging/windows-offline/Start offline test.cmd', 'menu fixture')
+            # Export the launch sources through the same immutable Git rule as the builder.
+            repo = base / 'fixture-repo'
+            entries = repo / 'packaging/windows-offline'
+            entries.mkdir(parents=True)
+            for path in list(pack.HERE.glob('*.cmd')) + [pack.HERE / 'launcher.mjs']:
+                (entries / path.name).write_bytes(path.read_bytes())
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+            git('init', '-q')
+            git('-c', 'core.autocrlf=false', 'add', 'packaging')
+            git('-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture')
+            commit = git('rev-parse', 'HEAD')
+            exported = base / 'exported'
+            pack.export_commit(repo, commit, exported)
+            (exported / 'packaging').rename(source / 'packaging')
             put('docs/user-testing/windows-offline.md', 'guide fixture')
             target.mkdir()
-            commit = 'a' * 40
             # Substitute only vendor pins; ZIP, tar, PE, lock and stage I/O are real.
             with patch.multiple(pack, NODE_SHA=pack.sha(node_zip), SQLITE_SHA=pack.sha(sqlite_tar)):
                 wrong_version = base / 'wrong-version'
@@ -74,6 +87,48 @@ class WindowsPackageTest(unittest.TestCase):
             self.assertEqual(info['packages'], 1)
             self.assertEqual(info['launcher_sha256'], pack.sha(target / 'launcher.mjs'))
             self.assertEqual(info['start_cmd_sha256'], pack.sha(target / 'Start offline test.cmd'))
+            entry = target / '开始离线测试.cmd'
+            self.assertTrue(entry.is_file(), 'Chinese double-click entry must be staged')
+            self.assertEqual(info['start_cmd_zh_sha256'], pack.sha(entry))
+            # Parse this narrow CMD invocation contract, then execute its real staged JS target.
+            # Linux does not execute CMD or the synthetic PE; Node below is the Linux test host.
+            packaged = base / 'fixture.zip'
+            pack.write_archive(target, packaged)
+            with zipfile.ZipFile(packaged) as archive:
+                info_zh = archive.getinfo(f'{target.name}/{entry.name}')
+                self.assertTrue(info_zh.flag_bits & 0x800, 'ZIP must signal UTF-8 names')
+                self.assertEqual(archive.read(info_zh), entry.read_bytes())
+                self.assertIn(f'{target.name}/Start offline test.cmd', archive.namelist())
+                self.assertEqual(json.loads(archive.read(f'{target.name}/BUILD-INFO.json')), info)
+            raw_cmd = entry.read_bytes()
+            self.assertTrue(raw_cmd.endswith(b'\r\n'))
+            cmd = raw_cmd.decode('ascii').replace('\r\n', '\n')
+            self.assertNotIn('\n', raw_cmd.replace(b'\r\n', b'').decode('ascii'), 'CMD must use CRLF consistently')
+            self.assertNotIn('\r', cmd, 'CMD must not contain bare CR')
+            launch = re.search(r'^"%~dp0node\.exe" "%~dp0(launcher\.mjs)" (--lang=zh)$', cmd, re.M)
+            self.assertIsNotNone(launch)
+            def run_menu(text, *, english=False):
+                return subprocess.run(['node', str(target / launch[1]), *([] if english else [launch[2]])],
+                                      input=text, cwd=base, timeout=8, capture_output=True, encoding='utf-8')
+            exited = run_menu('\n')
+            self.assertEqual(exited.returncode, 0)
+            for label in ('自检', '回环', '只读诊断', '退出'):
+                self.assertIn(label, exited.stdout)
+            self.assertFalse((target / 'logs').exists())
+            for text in ('', '9\n', ' 1 \n', '1\n2\n', '1 2\n'):
+                self.assertEqual(run_menu(text).returncode, 0)
+                self.assertFalse((target / 'logs').exists(), repr(text))
+            english = run_menu('3\n', english=True)
+            self.assertEqual(english.returncode, 0)
+            self.assertIn('Read-only diagnostics', english.stdout)
+            self.assertNotIn('只读诊断', english.stdout)
+            self.assertFalse((target / 'logs').exists())
+            preflight = run_menu('3\n')
+            self.assertEqual(preflight.returncode, 1)
+            self.assertIn('PLATFORM_MISMATCH', preflight.stdout)
+            report, = (target / 'logs').glob('*.log')
+            self.assertIn('PLATFORM_MISMATCH', report.read_text())
+            self.assertNotIn('START_', report.read_text())
             self.assertEqual(info['dist_sha256'], {'dist/cli/main.js': pack.sha(target / 'dist/cli/main.js')})
             self.assertEqual((target / pack.NATIVE).read_bytes(), addon)
             self.assertEqual((target / 'node.exe').read_bytes(), executable)

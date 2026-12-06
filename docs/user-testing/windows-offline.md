@@ -5,8 +5,12 @@
 ## 测试者
 
 1. 向交付方获取 ZIP 的 SHA-256 并核对。断开互联网后，将 ZIP **全部解压**到一个较短且可写的本地目录（例如自己的 Downloads 下 `fec`），不要从压缩文件内部运行。Windows 需能正常执行便携式 x64 `node.exe`；组织策略禁止运行时，请联系管理员，不要绕过保护。
-2. 双击 `Start offline test.cmd`，按 `1` 再回车。便携 Node v22.23.4 / ABI 127 和配套 SQLite 插件先进行实际 `SELECT 1` 预检，之后启动临时 IPv4 回环 CLI。通过条件：`PREFLIGHT_OK → START_OK → DOCTOR_OK → SMOKE_OK → STOP_OK`。Smoke 用固定合成身体采石，既查执行确认又查库存变化；不会读取你的存档或游戏设置。
-3. 再双击选 `2`，只运行预检和 `/doctor`（不派发采石），预期 `PREFLIGHT_OK → START_OK → DOCTOR_OK → STOP_OK`。回车不启动。两个模式均自动请求本次服务正常退出并等进程退出。不要重复双击正在运行的测试。
+2. 双击 `开始离线测试.cmd` 打开中文菜单；也可双击 `Start offline test.cmd` 打开原英文菜单。如果你拿到的是旧 RC2，里面只有英文入口。本页介绍的中文入口须用包含它的源码提交重新打包，不能在旧包里找到。菜单只输入半角数字再回车，不必输入中文。
+3. 在菜单选择：
+   - `1` **离线回环测试**：先用便携 Node v22.23.4 / ABI 127 与 SQLite 插件执行内存 `SELECT 1`；再启动临时 IPv4 回环 CLI，以固定合成身体采石，核对执行结果和背包变化，最后关闭本次进程。预期 `PREFLIGHT_OK → START_OK → DOCTOR_OK → SMOKE_OK → STOP_OK`。不会读取你的存档或游戏设置。
+   - `2` **只读诊断**：只做预检和本机 `/doctor`，不派发采石，自动关闭本次进程。预期 `PREFLIGHT_OK → START_OK → DOCTOR_OK → STOP_OK`。
+   - `3` **仅环境自检**（中文入口）：只检查内置 Node、平台及 SQLite 内存查询，不启动服务。通过时只记录 `PREFLIGHT_OK`，没有 `START_OK` 或 `STOP_OK`。
+   - **直接回车退出**：不启动服务，也不创建报告。不要重复双击正在运行的测试。
 4. 窗口最后会显示本次报告 `logs/<UUID>.log`，相对于**本次解压目录**，不是终端当前目录。测试不同版本请解压到不同目录，不要覆盖旧包；同一目录每次启动也会生成不同报告。先自行检查，只分享窗口指出的那一份。报告仅含固定阶段码、时间、目标版本和固定指引，不含子进程流、HTTP 正文、账号、密钥、地址、SQLite 或 trace。若出现 `REPORT_WRITE_FAILED` 或报告不可用，只抄录本次窗口的固定阶段码，不用上次报告代替。无需 npm、安装 Node、构建或浏览器。
 5. `STOP_OK` 同时要求正常关闭回执和子进程退出。若启动地址未按时出现，或优雅关闭超时，启动器仅可终止本次创建的子进程；`STOP_FORCED` 表示请求终止后观察到退出，不是正常关闭；`STOP_UNCERTAIN` 表示未完成上述任一确认。断言失败不是重试依据；保留状态，不清库、不清锁、不按进程名称结束其他程序。该包只使用内存库，无法恢复此前独立的持久化运行。
 
@@ -14,6 +18,6 @@
 
 - 运行时：[Node 官方 v22.23.4 Windows x64 ZIP及 SHA-256](https://nodejs.org/dist/v22.23.4/SHASUMS256.txt)，ZIP SHA-256 `cbc74b5e0982c9dbb41525fd8fb5dcd32fbee237863f7829072f4639a1ce5f20`。
 - SQLite：[WiseLibs 11.8.1 官方 win32-x64 ABI127 资源](https://github.com/WiseLibs/better-sqlite3/releases/download/v11.8.1/better-sqlite3-v11.8.1-node-v127-win32-x64.tar.gz)，SHA-256 `d279ce668f5714ce78798f8743b85474a057bf7d1d6284884244c2898572f6d9`。GitHub 旧资产没有发行者 digest；该锁定值由官方 release URL 与同一发行资产的 [GitHub API 下载端点](https://api.github.com/repos/WiseLibs/better-sqlite3/releases/assets/221343434) 以 `Accept: application/octet-stream` 下载比对，非独立签名证明。
-- 在构建机将 Node v22.23.4 放到 PATH 中，用 Python 3.11+ 运行 `python3 packaging/windows-offline/package.py --commit <完整已提交的Git SHA> --node-zip /path/node.zip --sqlite-tar /path/sqlite.tgz --output /path/FurEverCraft-offline-win-x64-RC2.zip`（输出文件须不存在）。打包器只在新临时目录导出指定提交、锁定安装、从头构建；不接受共享 dist、不读工作树中的启动器或 README。包内 `BUILD-INFO.json` 记录完整源码 SHA、构建流程、锁文件、二进制、启动器和每个 dist 文件的 SHA-256。目标机不执行构建命令。
+- 在构建机将 Node v22.23.4 放到 PATH 中，用 Python 3.11+ 运行 `python3 packaging/windows-offline/package.py --commit <完整已提交的Git SHA> --node-zip /path/node.zip --sqlite-tar /path/sqlite.tgz --output /path/FurEverCraft-offline-win-x64-<新版本>.zip`（输出文件须不存在）。打包器只在新临时目录导出指定提交、锁定安装、从头构建；不接受共享 dist、不读工作树中的启动器或 README。包内 `BUILD-INFO.json` 记录完整源码 SHA、构建流程、锁文件、二进制、启动器、两个双击入口和每个 dist 文件的 SHA-256。目标机不执行构建命令。
 
 Linux 上运行同一 launcher 的正式回环 CLI 与 SQLite 的测试，不等于实际 Windows 启动。Windows 断网双击、实际 SQLite 加载、Defender 或组织策略须按上面验收；没有 Windows 验收日志就不宣称这些步骤已实测。

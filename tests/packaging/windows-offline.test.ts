@@ -38,6 +38,9 @@ describe('Windows offline launcher', () => {
       async doctor() { calls.push('doctor'); }, async smoke() { calls.push('smoke'); },
       async stop() { calls.push('stop'); return 'clean' as const; }, log: () => {},
     };
+    expect(await runChecks('preflight', io)).toBe(true);
+    expect(calls).toEqual(['preflight']);
+    calls.length = 0;
     expect(await runChecks('doctor', io)).toBe(true);
     expect(calls).toEqual(['preflight', 'start', 'doctor', 'stop']);
     calls.length = 0;
