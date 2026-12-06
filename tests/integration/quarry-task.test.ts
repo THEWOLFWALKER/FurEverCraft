@@ -34,7 +34,7 @@ class NoPickupAdapter extends SimulatedBodyAdapter {
   }
 }
 
-it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
+it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disconnected-after-gather'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
   const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'quarry-fixture', accountId: 'offline-quarry', bodyEpoch: '1', connectionEpoch: '1', dimension: 'overworld' };
   const clock = new ManualClock();
   const world = new SparseVoxelWorld(context, { id: 'quarry-fixture', registryVersion: 'fixture', source: 'fixture', approximate: false });
@@ -65,7 +65,18 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as con
   const observed: Record<string, ReturnType<typeof poseBlock>> = {};
   const dir = mkdtempSync(join(tmpdir(), 'fec-quarry-'));
   const db = join(dir, 'task.sqlite');
-  const runtime = createRuntime({ profile: 'simulated-3d', db, clock, bridge: new FakeClientBridge(16, { context }), bodyAdapter: adapter, modelProvider: 'openai', transport: {
+  const bridge = new FakeClientBridge(16, { context });
+  const disconnected = mode === 'disconnected-after-gather';
+  // FakeClientBridge.disconnect advances its session epoch; feed that lifecycle
+  // signal to the runtime instead of replacing the 3D observation or tool result.
+  const initialSession = bridge.sessionEpoch;
+  function disconnectFixture() {
+    if (bridge.sessionEpoch === initialSession) bridge.disconnect();
+  }
+  let effectsBeforeDisconnect: ReturnType<SQLiteStore['listEffects']> | undefined;
+  const runtime = createRuntime({ profile: 'simulated-3d', db, clock, bridge, bodyAdapter: adapter, modelProvider: 'openai',
+    ...(disconnected ? { clientLifecycle: { connect: async () => {}, disconnect: async () => disconnectFixture(), observe: async () => ({ context: body.context }) } } : {}),
+    transport: {
     async post(_url, request) {
       const messages = (request as { messages: Array<{ role: string; tool_call_id?: string; content: string }> }).messages;
       const tool = messages.filter(message => message.role === 'tool').at(-1);
@@ -80,6 +91,12 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as con
           if (mode === 'revised-after-gather') {
             atGatherGate.resolve();
             await releaseOldDecision.promise;
+            oldRememberReturned = true;
+          }
+          if (disconnected) {
+            effectsBeforeDisconnect = runtime.store.listEffects();
+            disconnectFixture();
+            runtime.sessionSupervisor.invalidate();
             oldRememberReturned = true;
           }
           return call('quarry-remember', 'remember_place', { placeId, payload: {} });
@@ -117,6 +134,7 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as con
         if (oldRememberReturned && ['scheduler.woke', 'scheduler.stale-wake', 'scheduler.wake-failed'].includes(event.kind)) settle();
         return;
       }
+      if (disconnected && oldRememberReturned && ['scheduler.woke', 'scheduler.stale-wake', 'scheduler.wake-failed'].includes(event.kind)) { settle(); return; }
       const finalTool = mode === 'no-pickup' ? 'quarry-gather' : 'quarry-return';
       if (event.kind === 'scheduler.woke' && feedbacks.at(-1)?.id === finalTool) settle();
     });
@@ -154,6 +172,19 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as con
       expect(adapter.counters.accepted).toBe(motionBefore);
       expect(runtime.store.listEffects(executions[0]!.executionId)).toEqual([expect.objectContaining({ status: 'partial' })]);
       expect(runtime.memory.querySpatial({ scope: runtime.memoryScope }).items).toEqual([]);
+    } else if (disconnected) {
+      expect(oldRememberReturned).toBe(true);
+      expect(bridge.sessionEpoch).not.toBe(initialSession);
+      expect(runtime.sessionSupervisor.state).toBe('disconnected');
+      expect(feedbacks.map(item => item.id)).toEqual(['quarry-gather', 'quarry-remember']);
+      expect(feedbacks.at(-1)?.feedback).toMatchObject({ ok: false, error: 'observation-unavailable' });
+      expect(executions).toEqual([expect.objectContaining({ goalId, skillId: 'gather_blocks', status: 'succeeded' })]);
+      expect(effectsBeforeDisconnect).toEqual([expect.objectContaining({ status: 'confirmed' })]);
+      expect(runtime.store.listEffects()).toEqual(effectsBeforeDisconnect);
+      expect(runtime.memory.querySpatial({ scope: runtime.memoryScope }).items).toEqual([]);
+      expect(adapter.inventory).toBe(1);
+      expect(adapter.counters.accepted).toBe(motionBefore);
+      expect(poseBlock(body.currentPose)).toEqual(observed['quarry-gather']);
     } else if (mode === 'revised-after-gather') {
       expect(oldRememberReturned).toBe(true);
       expect(feedbacks.map(item => item.id)).toEqual(['quarry-gather']);
@@ -189,7 +220,10 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as con
         expect(place).toBeUndefined();
         expect(persisted.listEffects(executions[0]!.executionId)).toEqual([expect.objectContaining({ status: 'partial' })]);
       }
-      else if (mode === 'revised-after-gather') {
+      else if (disconnected) {
+        expect(place).toBeUndefined();
+        expect(persisted.listEffects()).toEqual(effectsBeforeDisconnect);
+      } else if (mode === 'revised-after-gather') {
         expect(place).toBeUndefined();
         expect(persisted.getGoal(goalId)).toMatchObject({ revision: revisedRevision, status: 'paused', spec: { text: revisedText } });
         expect(persisted.listEffects()).toEqual(effectsBeforeEdit);
