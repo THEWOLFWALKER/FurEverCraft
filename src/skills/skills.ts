@@ -1,4 +1,4 @@
-import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
+import { chatDeliveryEvidence, type ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { Lease, Progress } from '../execution/runtime.js';
 import { getAttachedBodyAdapter } from '../motor/contracts.js';
 import { navigate, navigateToSkill, returnToPlaceSkill, exploreAreaSkill, gatherBlocksSkill } from './navigation.js';
@@ -94,11 +94,11 @@ export function sendChat(ctx: SkillContext, text: string): SkillResult {
   let enteredChat = false;
   try {
     // Without a real dispatch path the text is never sent; switching the UI alone is not a send.
-    const receipt: { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number; text?: string } = ctx.bridge.dispatchChat(text);
+    const receipt = ctx.bridge.dispatchChat(text);
     enteredChat = true;
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
-    // Delivery acceptance is not world confirmation: only an explicit non-ambiguous receipt is confirmed.
-    if (!acceptedReceipt(receipt)) return { ok: false, outcome: 'ambiguous', reason: 'chat-delivery-unconfirmed', value: receipt };
+    // Dispatch acceptance is not delivery. A matching observation is required.
+    if (canceled(ctx) || ctx.signal?.aborted || !chatDeliveryEvidence(receipt)) return { ok: false, outcome: 'ambiguous', reason: 'chat-delivery-unconfirmed', value: receipt };
     return { ok: true, outcome: 'confirmed', value: receipt };
   } catch (error) { return { ok: false, outcome: 'ambiguous', reason: error instanceof Error ? error.message : String(error) }; }
   finally { if (enteredChat) { try { ctx.bridge.setUi(previousUi); } catch { /* preserve ambiguous result */ } } }
@@ -113,7 +113,7 @@ async function sendChatThroughBody(ctx: SkillContext, text: string): Promise<Ski
   try {
     const receipt = await ctx.bridge.dispatchChatAsync(text, ctx.signal);
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
-    if (canceled(ctx) || ctx.signal?.aborted || !acceptedReceipt(receipt)) {
+    if (canceled(ctx) || ctx.signal?.aborted || !chatDeliveryEvidence(receipt)) {
       return { ok: false, outcome: 'ambiguous', reason: 'chat-delivery-unconfirmed', value: receipt };
     }
     return { ok: true, outcome: 'confirmed', value: receipt };

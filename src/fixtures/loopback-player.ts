@@ -416,8 +416,11 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     const echo = `fixture-chat: ${value.toString('utf8')}`;
     await transfer(rx, tx, systemChat(echo), signal);
     await waitFor(() => !active || (observedChat !== previous && observedChat?.text === echo), signal);
-    const accepted = active && epoch === bridge.context.connectionEpoch && observedChat?.text === echo && value.toString('utf8') === text;
-    return { accepted, ambiguous: !accepted, commandId, seq: Number(observedChat?.sequence ?? 0) };
+    const observed = observedChat;
+    const matched = active && epoch === bridge.context.connectionEpoch && observed !== previous && observed?.text === echo && value.toString('utf8') === text;
+    return { accepted: true, ambiguous: !matched, commandId, seq: Number(observed?.sequence ?? 0),
+      ...(matched ? { deliveryEvidence: { source: 'passive-observer', commandId, observationSequence: observed.sequence } as const } : {}),
+    };
   }
 
   const provider: ModelProvider = {

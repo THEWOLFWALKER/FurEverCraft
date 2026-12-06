@@ -451,6 +451,20 @@ describe('offline protocol player through the public serve entry point', () => {
     }).then(response => response.json());
     expect((await read('status')).inventory).toBe(0);
     expect(await write('chat-hello', 'chat', { text: 'hello from fixture' })).toMatchObject({ state: 'terminal', result: { ok: true } });
+    const chatEffects = (await read('effects')).items;
+    expect(chatEffects).toHaveLength(1);
+    expect(chatEffects[0]).toMatchObject({ status: 'confirmed', evidenceLevel: 'synthetic-contract', evidence: {
+      deliveryEvidence: { source: 'passive-observer', commandId: chatEffects[0].evidence.commandId, observationSequence: expect.stringMatching(/^[1-9]\d*$/) },
+    } });
+    expect(await write('chat-hello-again', 'chat', { text: 'hello from fixture' })).toMatchObject({ state: 'terminal', result: { ok: true } });
+    const repeatedEffects = (await read('effects')).items;
+    expect(repeatedEffects).toHaveLength(2);
+    const second = repeatedEffects.find((effect: { effectId: string }) => effect.effectId !== chatEffects[0].effectId);
+    expect(second).toMatchObject({ status: 'confirmed', evidenceLevel: 'synthetic-contract', evidence: {
+      deliveryEvidence: { source: 'passive-observer', commandId: second.evidence.commandId, observationSequence: expect.stringMatching(/^[1-9]\d*$/) },
+    } });
+    expect(second.evidence.commandId).not.toBe(chatEffects[0].evidence.commandId);
+    expect(BigInt(second.evidence.deliveryEvidence.observationSequence)).toBeGreaterThan(BigInt(chatEffects[0].evidence.deliveryEvidence.observationSequence));
     expect(await write('dig-stone', 'message', { text: 'gather stone' })).toMatchObject({ state: 'terminal' });
     expect(await read('executions')).toEqual(expect.arrayContaining([
       expect.objectContaining({ skillId: 'send_chat', status: 'succeeded', outcome: 'confirmed' }),

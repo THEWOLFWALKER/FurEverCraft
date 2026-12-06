@@ -1,5 +1,6 @@
 import { BodyContext, CellSchema, WorldSnapshot, nextId } from '../../contracts/index.js';
 import { z } from 'zod';
+import type { ChatReceipt } from '../capabilities.js';
 export type UiMode = 'gameplay'|'chat'|'inventory';
 export type FakeFault = 'disconnect'|'drop'|'delay'|'failure'|'ambiguous';
 export type FakeFaultConfig = { fault: FakeFault; count?: number; delayMs?: number; error?: string };
@@ -16,7 +17,22 @@ export class FakeClientBridge {
  walk(x:number,y:number){const f=this.fault('walk');if(f==='drop')return;if(this.ui!=='gameplay')throw new Error('ui-conflict');if(Math.abs(x-this.position.x)+Math.abs(y-this.position.y)!==1)throw new Error('non-adjacent');if(this.cell(x,y)!=='free')throw new Error('blocked-or-unknown');this.position={x,y};this.seq++;if(f==='ambiguous')throw new Error('bridge-ambiguous');}
  place(x:number,y:number){const f=this.fault('place');if(f==='drop')return {accepted:false,ambiguous:true,commandId:nextId('place'),seq:this.seq};if(this.inventory<1)throw new Error('empty-inventory');if(Math.abs(x-this.position.x)+Math.abs(y-this.position.y)!==1||this.cell(x,y)!=='free')throw new Error('invalid-place');this.inventory--;this.block(x,y);const r={accepted:true,commandId:nextId('place'),seq:this.seq};return f==='ambiguous'?{...r,ambiguous:true}:r;}
  setUi(ui:UiMode){this.ui=ui;}
- dispatchChat(text:string){if(!text)throw new Error('text-required');this.setUi('chat');const result={accepted:true,commandId:nextId('chat'),seq:this.seq,text};this.setUi('gameplay');return result;}
+ private chatSinkSequence = 0;
+ private lastChatSinkEntry?: { commandId: string; text: string; sequence: number };
+ dispatchChat(text: string): ChatReceipt {
+   if (!text) throw new Error('text-required');
+   this.setUi('chat');
+   const commandId = nextId('chat');
+   // Explicitly simulated delivery: record and observe the action at the synthetic destination.
+   this.lastChatSinkEntry = { commandId, text, sequence: ++this.chatSinkSequence };
+   this.setUi('gameplay');
+   const observed = this.lastChatSinkEntry;
+   return { accepted: true, commandId, seq: this.seq, text,
+     ...(observed.commandId === commandId && observed.text === text ? {
+       deliveryEvidence: { source: 'simulated-chat-sink', commandId, observationSequence: String(observed.sequence) } as const,
+     } : {}),
+   };
+ }
  lookAt(x:number,y:number){const dx=x-this.position.x,dy=y-this.position.y;const yawDegrees=(Math.atan2(-dx,dy)*180/Math.PI+360)%360;this.seq++;return {accepted:true,yawDegrees};}
  dig(x:number,y:number){if(this.ui!=='gameplay')throw new Error('ui-conflict');if(Math.abs(x-this.position.x)+Math.abs(y-this.position.y)!==1)throw new Error('non-adjacent');if(this.cell(x,y)!=='blocked')throw new Error('target-not-blocked');this.cells.set(`${x},${y}`,'free');this.seq++;return {accepted:true,commandId:nextId('dig'),seq:this.seq};}
  private readonly places=new Map<string,{x:number,y:number}>();

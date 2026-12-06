@@ -371,11 +371,10 @@ describe('G14 — runDemo derives outcomes from observed results and holds the o
     const scenario = (document.scenarios as Array<Record<string, unknown>>)[0]!;
     expect(scenario.dispatchAttempts).toBe(1);
     expect(scenario.messageRetried).toBe(false);
-    expect(scenario.unknownMessageNotRetried).toBe(true);
-    // Derived from the observed dispatch count, not a hardcoded success flag.
-    expect(scenario.unknownMessageNotRetried).toBe((scenario.dispatchAttempts as number) <= 1);
+    expect(scenario.outcome).toBe('confirmed');
+    expect(scenario).not.toHaveProperty('unknownMessageNotRetried');
     expect(scenario.uiHandoff).toEqual(['gameplay', 'chat', 'gameplay']);
-    expect(scenario.scenarioAssertions).toEqual({ unknownMessageNotRetried: true });
+    expect(scenario.scenarioAssertions).toEqual({ unknownDeliveryRecovery: 'not-tested' });
   });
 
   it('derives the crash-recovery outcome from the rebuilt runtime recovery result', async () => {

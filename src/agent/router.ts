@@ -1,6 +1,6 @@
 import { raceAbort } from '../providers/shared.js';
 import type { ModelContextProvider } from './model-context.js';
-import { matchesBridgeScope } from '../bridge/capabilities.js';
+import { chatDeliveryEvidence, matchesBridgeScope, type ChatReceipt } from '../bridge/capabilities.js';
 import { z } from 'zod';
 import { nextId, type BodyContext } from '../contracts/index.js';
 import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
@@ -584,8 +584,10 @@ export class ToolRouter {
         );
         if (settleSingle) {
           const receipt = result.value as { commandId?: unknown } | undefined;
+          const delivery = skill === 'send_chat' && result.outcome === 'confirmed' ? chatDeliveryEvidence(result.value as ChatReceipt | undefined) : undefined;
           settleSingle(result.outcome, {
             ...(typeof receipt?.commandId === 'string' ? { commandId: receipt.commandId } : {}),
+            ...(delivery ? { deliveryEvidence: delivery } : {}),
             ...(result.reason ? { reason: result.reason } : {}),
           });
         }

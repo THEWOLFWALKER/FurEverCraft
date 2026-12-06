@@ -3,7 +3,21 @@ import { FakeClientBridge } from './fake/index.js';
 import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
 
 export type PlaceReceipt = { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number };
-export type ChatReceipt = PlaceReceipt;
+export type ChatDeliveryEvidence = {
+  source: 'passive-observer' | 'simulated-chat-sink';
+  commandId: string;
+  observationSequence: string;
+};
+/** Acceptance is dispatch-only. A body supplies delivery evidence only after observing this command's matching echo (or synthetic sink entry). */
+export type ChatReceipt = PlaceReceipt & { deliveryEvidence?: ChatDeliveryEvidence; text?: string };
+
+export function chatDeliveryEvidence(receipt: ChatReceipt | undefined): ChatDeliveryEvidence | undefined {
+  const evidence = receipt?.deliveryEvidence;
+  if (!evidence || receipt?.accepted !== true || receipt.ambiguous === true || typeof receipt.commandId !== 'string' || !receipt.commandId
+    || evidence.commandId !== receipt.commandId || !['passive-observer', 'simulated-chat-sink'].includes(evidence.source)
+    || typeof evidence.observationSequence !== 'string' || !/^[1-9]\d*$/.test(evidence.observationSequence)) return undefined;
+  return { source: evidence.source, commandId: evidence.commandId, observationSequence: evidence.observationSequence };
+}
 
 /** Small body capability surface shared by simulated and client bridges. */
 export interface ClientBridgeCapabilities {
@@ -16,7 +30,7 @@ export interface ClientBridgeCapabilities {
   walk(x: number, y: number): void;
   place(x: number, y: number): PlaceReceipt;
   setUi(ui: 'gameplay' | 'chat' | 'inventory'): void;
-  dispatchChat?(text: string): { accepted: boolean; ambiguous?: boolean; commandId: string; seq: number };
+  dispatchChat?(text: string): ChatReceipt;
   /** The receipt can confirm delivery only after matching backend evidence. */
   dispatchChatAsync?(text: string, signal?: AbortSignal): Promise<ChatReceipt>;
   /** Optional oriented look. Absent means the body cannot orient; skills must fail closed. */

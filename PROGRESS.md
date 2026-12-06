@@ -3,7 +3,7 @@
 ## 2026-12-06：恢复点（文档核对基线 `41c7729`）
 
 - **done-limited** · Windows x64 RC2 仅限项目授权的内部测试，不公开分发；**RC1 禁用，不要运行或转发**。RC2 来自固定提交 `9d2df8f801d5bf02aa360294334a245f79723824`，不是当前 HEAD 构建；整包 71,139,360 字节，SHA-256 `7ce35d8a88a29817dcba1505c344cdee02da524aef09730229c8086c4e82c4c5`。本次只读复核整包哈希、8,203 个唯一条目及 CRC、提交中的 lock/launcher/CMD/README 与包内 native/309 个 dist 哈希。既有 [Linux 验证](packaging/windows-offline/rc2-verification.md)不等于 Windows 验收；真实 Windows 双击、SQLite 加载、Defender/组织策略与断网运行均未跑。见 [Windows 使用与来源说明](docs/user-testing/windows-offline.md)。
-- **not-done** · 下一包：聊天 `accepted ≠ effect` 正在审查，未认定修复或验收；先找正式入口和独立世界效果证据，不把发送回执升级为确认。[维护性复盘与交接](docs/superpowers/evidence/maintainability-checkpoint.md) · [委派与审查规则](docs/superpowers/agent-review-policy.md)。
+- **done-limited** · 聊天 `accepted ≠ 已送达`：正式 `chat`/`message` 工具链只认受信 adapter 提供的同 commandId、允许来源和有效观察序号；缺证落 ambiguous，不当作未派发，同一请求重开回放只派发一次。回环两次同文使用不同命令及递增观察帧；只证明合成回环/模拟 sink，不证明真实客户端或其他玩家收到。Demo 明确未测未知送达恢复。Node 22 单 worker 5 文件 66/66，含旧 trace 的未解析 scoped status 与独立 store 零计数前提修正；typecheck 通过。独立 doctor 包仍并行，最终合并构建与全量回归未经此包验证。[聊天送达证据](docs/superpowers/evidence/chat-delivery-observation.md) · [维护性复盘与交接](docs/superpowers/evidence/maintainability-checkpoint.md)。
 
 - **done-offline** · 新增[离线用户测试手册](docs/user-testing/offline.md)，并用[阶段 4 记录](docs/superpowers/evidence/stage4-sse.md)纠正历史审计的慢读空缺。Node 22.23.4 / ABI 127 实际 SQLite open/query/close 得到 `{ ok: 1 }`，应用 build 与 CLI/assembly 定向回归 24/24 通过；不是本提交全量回归，也未启动浏览器或游戏。
 - **done-limited** · Web 执行总数与分页分离：已知零显示 `0`，未解析作用域、关闭或读取失败显示 `—`。回环 HTTP/SSE 与实际 App 输出验证新 boot 丢弃迟到的旧 HTTP 200/500/401、快照恢复读数且不解除已知配对/写门禁、命令失败不抹掉读数。Node 22.23.4 单 worker 定向 6 文件 29/29；应用与 Web 类型检查及构建退出 0。[证据与复现](docs/superpowers/evidence/web-executions-sse.md)。未启动浏览器，非全量验收；Windows RC1 禁用。

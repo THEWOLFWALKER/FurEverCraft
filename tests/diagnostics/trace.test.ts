@@ -163,7 +163,10 @@ describe('P21 offline trace and replay', () => {
       // Replay had no sink/transport handle and dispatched nothing.
       expect(adapter.counters).toMatchObject({ submitted: 0, accepted: 0, rejected: 0, releases: 0 });
       expect(counters.networkRequests).toBe(0);
-      expect(runtime.control.status().executions).toBe(0);
+      // The anonymous body has no resolved stable scope, so status cannot report a scoped count.
+      expect(runtime.control.status().executions).toBeUndefined();
+      // The independent store count still proves replay created no executions.
+      expect(runtime.store.countExecutions()).toBe(0);
     } finally { runtime.close(); }
   });
 

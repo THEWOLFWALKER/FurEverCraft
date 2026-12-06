@@ -182,7 +182,7 @@ function runScenario(scenario: ScenarioName, db: string) {
       let dispatchAttempts = 0;
       if (dispatch) bridge.dispatchChat = (text: string) => { dispatchAttempts += 1; return dispatch(text); };
       const chat=sendChat({bridge,lease:{leaseId:'demo',owner:'demo',resources:['ui','textEntry'],until:Date.now()+1000,generation:1,contextEpoch:''},report:()=>{}},'offline hello');
-      return {scenario,outcome:chat.outcome,navigation:moved.status,uiHandoff,dispatchAttempts,messageRetried:dispatchAttempts>1,unknownMessageNotRetried:dispatchAttempts<=1,...(chat.reason === undefined ? {} : {reason:chat.reason}),scenarioAssertions:{unknownMessageNotRetried:true}};
+      return {scenario,outcome:chat.outcome,navigation:moved.status,uiHandoff,dispatchAttempts,messageRetried:dispatchAttempts>1,...(chat.reason === undefined ? {} : {reason:chat.reason}),scenarioAssertions:{unknownDeliveryRecovery:'not-tested'}};
     }
     if (scenario === 'crash-recovery') {
       // A real execution row must exist before the effect FK; the crash window leaves the

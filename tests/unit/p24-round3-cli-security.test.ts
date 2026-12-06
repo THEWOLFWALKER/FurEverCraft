@@ -173,11 +173,10 @@ describe('Round 3 — CLI utility commands respect the single owner', () => {
       // Retry/UI claims come from the bridge calls that actually happened.
       expect(byName['chat-ui']?.dispatchAttempts).toBe(1);
       expect(byName['chat-ui']?.messageRetried).toBe(false);
-      // Derived from the observed dispatch count, not a hardcoded success flag.
-      expect(byName['chat-ui']?.unknownMessageNotRetried).toBe(true);
-      expect(byName['chat-ui']?.unknownMessageNotRetried).toBe(byName['chat-ui']?.dispatchAttempts <= 1);
+      expect(byName['chat-ui']?.outcome).toBe('confirmed');
+      expect(byName['chat-ui']).not.toHaveProperty('unknownMessageNotRetried');
       expect(byName['chat-ui']?.uiHandoff).toEqual(['gameplay', 'chat', 'gameplay']);
-      expect(byName['chat-ui']?.scenarioAssertions).toEqual({ unknownMessageNotRetried: true });
+      expect(byName['chat-ui']?.scenarioAssertions).toEqual({ unknownDeliveryRecovery: 'not-tested' });
       // Reconciliation outcome and status come from the rebuilt runtime's recovery result.
       expect(byName['crash-recovery']?.outcome).toBe('reconciled');
       expect(byName['crash-recovery']?.reconciled).toEqual([{ effectId: 'effect_demo', status: 'ambiguous' }]);
