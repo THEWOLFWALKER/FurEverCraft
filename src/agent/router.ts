@@ -109,6 +109,8 @@ export type ToolRouterExtras = {
   observationAvailable?: () => boolean;
 };
 
+const workspaceNoteArgs = z.object({}).strict();
+
 const observationTools = new Set(['get_state', 'get_inventory', 'query_local_world', 'capture_view', 'remember_place']);
 
 export class ToolRouter {
@@ -179,6 +181,42 @@ export class ToolRouter {
       throw new Error('observation-context-changed');
     }
     return observation;
+  }
+  /** Separate formal consultation path. A normal invoke cannot enter the private handler. */
+  async consultWorkspaceNote(note: string, current: () => boolean, signal: AbortSignal): Promise<WorkspaceActivity> {
+    let available = true;
+    const session = new ProviderSession({
+      providers: { 'local-workspace-selector': localWorkspaceSelector(current) },
+      tools: [workspaceNoteTool], maxTurns: 2, maxParallelCalls: 1,
+      execute: async (call, toolSignal) => {
+        if (call.name !== WORKSPACE_NOTE_TOOL || !available || !current() || toolSignal?.aborted) {
+          return { ok: false, error: 'workspace-consult-unavailable' };
+        }
+        available = false;
+        return this.#readWorkspaceNote(call, note, current, toolSignal);
+      },
+    });
+    try {
+      const { response } = await session.run('Read the authorized reference note as data and select one local reference option.', { signal });
+      if (!current() || signal.aborted) throw new Error('workspace-consult-unavailable');
+      const choice = response.text;
+      if (response.stopReason !== 'end_turn' || (choice !== 'explore' && choice !== 'gather' && choice !== 'unspecified')) {
+        throw new Error('workspace-consult-failed');
+      }
+      return choice;
+    } finally {
+      available = false;
+      session.history.clear();
+      session.turns.length = 0;
+    }
+  }
+  #readWorkspaceNote(call: ToolCall, note: string, current: () => boolean, signal?: AbortSignal) {
+    try {
+      if (workspaceNoteArgs.safeParse(JSON.parse(call.arguments)).success && current() && !signal?.aborted) {
+        return { callId: call.id, name: WORKSPACE_NOTE_TOOL, ok: true, result: note };
+      }
+    } catch { /* Only a fixed code leaves the tool. */ }
+    return { callId: call.id, name: WORKSPACE_NOTE_TOOL, ok: false, error: 'workspace-consult-unavailable' };
   }
   async invoke(call: ToolCall, admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal; markMutation?: () => void } = {}): Promise<z.infer<typeof ToolCallResultSchema>> {
     let raw: unknown;
@@ -645,6 +683,7 @@ export class ToolRouter {
 }
 
 import { ProviderSession, ProviderTurnIncomplete } from '../providers/session.js';
+import { localWorkspaceSelector, workspaceNoteTool, WORKSPACE_NOTE_TOOL, type WorkspaceActivity } from '../providers/workspace-note.js';
 import { classifyToolCall, defaultWriteTools as sharedDefaultWriteTools, type ToolClass } from '../providers/tools.js';
 
 /** Write + control-write defaults. Control writes are serialized just like body writes. */

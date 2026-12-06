@@ -387,6 +387,8 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       return (selected ? resolvedProvider.metadataByName?.[selected] : undefined) ?? resolvedProvider.metadata;
     };
     const control = new ControlService(undefined, providerMetadata);
+    // The fixture runtime is the only supported local consult body; no arbitrary transport is accepted.
+    if (options.profile === 'simulated' || options.profile === undefined) { /* capability is admitted explicitly by serve */ }
     const goalManager = new GoalManager(store, session.events, () => bridge.context);
     // The scheduler's wake hook really advances one decision turn through the same AgentLoop.
     const scheduler = new TaskScheduler(session.events, async (reason, _generation, signal) => {

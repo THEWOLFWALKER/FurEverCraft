@@ -12,7 +12,8 @@ import { CheckpointTurnIncomplete } from '../agent/router.js';
 import { restoreCheckpoint } from '../providers/checkpoint.js';
 import {
   CancelPayloadSchema, ChatPayloadSchema, CommandRequestSchema, GoalRevisePayloadSchema, GoalSetPayloadSchema,
-  MessagePayloadSchema, type CommandRequest, type CommandResult, type ProviderMetadata,
+  MessagePayloadSchema, WorkspaceConsultIdPrefix, WorkspaceConsultIdSchema, WorkspaceConsultPayloadSchema, WorkspaceConsultCancelPayloadSchema,
+  type CommandRequest, type CommandResult, type ProviderMetadata,
 } from './dto.js';
 
 const canonicalize = (value: unknown): unknown => Array.isArray(value)
@@ -60,6 +61,10 @@ export class ControlService {
       return false;
     }
   }
+  private workspaceNote?: { text: string; scopeKey: string; fence: string };
+  private readonly workspaceIds = new Set<string>();
+  private readonly workspaceCancelIds = new Set<string>();
+  private readonly workspaceRuns = new Map<string, AbortController>();
   private pausing = false;
   private stopping = false;
   private quitting = false;
@@ -103,6 +108,7 @@ export class ControlService {
 
   /** Used by Runtime.close too, so direct shutdown cannot leave the control API writable. */
   beginShutdown(): void {
+    this.workspaceNote = undefined;
     this.abortActive(); this.closed = true; this.quitting = true; this.stopping = true; this.paused = true;
   }
 
@@ -347,10 +353,76 @@ export class ControlService {
     if (this.inflight.get(claimKey) === payloadHash) this.inflight.delete(claimKey);
   }
 
-  async command(input: unknown): Promise<CommandResult> {
+  /** Called by the explicit paired loopback serve path after its fixed fixture starts. */
+  allowWorkspaceNote(scopeKey: string, text: string): void {
+    const scope = this.stableScopeRead();
+    if (!scope || scope.scopeKey !== scopeKey || !this.runtime.observationAvailable()) return;
+    this.workspaceNote = { text, scopeKey, fence: this.controlFence() };
+  }
+
+  private async workspaceCommand(request: CommandRequest, authorized: (() => boolean) | undefined): Promise<CommandResult> {
+    const payloadHash = canonicalPayloadHash({ command: request.command, payload: {} });
+    const envelope = (state: CommandResult['state'], code?: string, result?: unknown): CommandResult => ({
+      requestId: WorkspaceConsultIdSchema.safeParse(request.requestId).success ? request.requestId : 'invalid',
+      command: request.command, state, payloadHash, ...(code ? { code } : {}), ...(result ? { result } : {}),
+    });
+    const cancel = request.command === 'workspace.consult.cancel';
+    const payload = (cancel ? WorkspaceConsultCancelPayloadSchema : WorkspaceConsultPayloadSchema).safeParse(request.payload);
+    if (!WorkspaceConsultIdSchema.safeParse(request.requestId).success || request.expectedRevision !== undefined || !payload.success) {
+      return envelope('rejected', 'workspace-consult-invalid');
+    }
+    const note = this.workspaceNote;
+    const generation = this.abortSignal;
+    const current = () => {
+      if (!note || this.workspaceNote !== note || generation.aborted || this.closed || this.pausing || this.paused || this.stopping || !authorized?.()) return false;
+      if (this.stableScopeRead()?.scopeKey !== note.scopeKey || this.controlFence() !== note.fence || !this.runtime.observationAvailable()) {
+        this.workspaceNote = undefined; // No later replacement body can inherit this authorization.
+        return false;
+      }
+      return true;
+    };
+    try {
+      // Cancellation is an operator lifecycle action: it remains admissible while paused,
+      // but still requires the paired request and an active consultation in this process.
+      if (cancel) {
+        if (this.workspaceIds.has(request.requestId) || this.workspaceCancelIds.has(request.requestId) || this.runtime.store.hasActionReceiptId(request.requestId)) {
+          return envelope('conflict', 'workspace-consult-duplicate');
+        }
+        const target = WorkspaceConsultCancelPayloadSchema.parse(request.payload).consultId;
+        const active = this.workspaceRuns.get(target);
+        if (!active || active.signal.aborted || !note || this.workspaceNote !== note || !authorized?.()) return envelope('rejected', 'workspace-consult-not-active');
+        this.workspaceCancelIds.add(request.requestId); // At most one successful cancel per admitted consultation.
+        active.abort();
+        return envelope('terminal', undefined, { canceled: true });
+      }
+      if (!current() || !note) return envelope('rejected', 'workspace-consult-unavailable');
+      if (this.workspaceIds.has(request.requestId) || this.workspaceCancelIds.has(request.requestId) || this.runtime.store.hasActionReceiptId(request.requestId)) {
+        return envelope('conflict', 'workspace-consult-duplicate');
+      }
+      if (this.workspaceIds.size >= 128) return envelope('rejected', 'workspace-consult-capacity');
+      if (this.workspaceRuns.size) return envelope('rejected', 'workspace-consult-busy');
+      const controller = new AbortController();
+      const signal = AbortSignal.any([generation, controller.signal]);
+      const live = () => !signal.aborted && current();
+      this.workspaceIds.add(request.requestId);
+      this.workspaceRuns.set(request.requestId, controller);
+      try {
+        const activity = await this.runtime.router.consultWorkspaceNote(note.text, live, signal);
+        if (!live()) return envelope('rejected', 'workspace-consult-unavailable');
+        if (activity !== 'explore' && activity !== 'gather' && activity !== 'unspecified') return envelope('rejected', 'workspace-consult-failed');
+        return envelope('terminal', undefined, { activity });
+      } finally { this.workspaceRuns.delete(request.requestId); }
+    } catch {
+      return envelope('rejected', generation.aborted || this.workspaceNote !== note ? 'workspace-consult-unavailable' : 'workspace-consult-failed');
+    }
+  }
+
+  async command(input: unknown, workspaceAuthorized?: () => boolean): Promise<CommandResult> {
     const parsed = CommandRequestSchema.safeParse(input);
     if (!parsed.success) return { requestId: typeof (input as any)?.requestId === 'string' ? (input as any).requestId : 'invalid', command: 'message', state: 'rejected', code: 'invalid-command', payloadHash: canonicalPayloadHash(input) };
     const request = parsed.data;
+    if (request.command === 'workspace.consult' || request.command === 'workspace.consult.cancel') return this.workspaceCommand(request, workspaceAuthorized);
+    if (request.requestId.startsWith(WorkspaceConsultIdPrefix)) return { requestId: 'invalid', command: request.command, state: 'rejected', code: 'reserved-request-id', payloadHash: '' };
     const payloadHash = canonicalPayloadHash({ command: request.command, payload: request.payload, expectedRevision: request.expectedRevision });
     // Once closed the store is gone; refuse every command rather than touching a closed DB.
     if (this.closed) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'runtime-closed', payloadHash };
@@ -447,6 +519,9 @@ export class ControlService {
     const claimKey = `${receipt.scope}:${request.requestId}`;
     const payload = request.payload;
     switch (request.command) {
+      case 'workspace.consult':
+      case 'workspace.consult.cancel':
+        throw new Error('workspace-consult-unavailable'); // Never enters the durable command runner.
       case 'arm': {
         z.object({}).strict().parse(payload);
         const service = this.runtime.bridgeService;

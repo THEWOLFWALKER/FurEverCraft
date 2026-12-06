@@ -270,13 +270,22 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
 
   app.post('/api/v1/commands', async (request, reply) => {
     if (!authorizeWrite(request, reply)) return reply;
+    const consult = (request.body as { command?: unknown } | undefined)?.command;
+    const isConsult = consult === 'workspace.consult' || consult === 'workspace.consult.cancel';
+    const workspaceAuthorized = () => {
+      const session = sessionOf(request);
+      const csrf = request.headers['x-csrf-token'];
+      return Boolean(pairing && isLoopback(request) && hostOk(request) && request.headers.origin === `http://${request.headers.host}`
+        && session && typeof csrf === 'string' && safeEqualHashes(Buffer.from(session.csrfHash, 'hex'), hash(csrf).toString('hex')));
+    };
+    if (isConsult && !workspaceAuthorized()) return reply.code(403).send({ error: { code: 'workspace-paired-session-required' } });
     const parsed = CommandRequestSchema.safeParse(request.body);
     if (!parsed.success) {
-      const requestId = typeof (request.body as { requestId?: unknown })?.requestId === 'string' ? (request.body as { requestId: string }).requestId : 'invalid';
+      const requestId = !isConsult && typeof (request.body as { requestId?: unknown })?.requestId === 'string' ? (request.body as { requestId: string }).requestId : 'invalid';
       return reply.code(400).send({ requestId, command: 'invalid', state: 'rejected', code: 'invalid-command' });
     }
     try {
-      const result = await control.command(parsed.data);
+      const result = await control.command(parsed.data, isConsult ? workspaceAuthorized : undefined);
       if (result.state === 'conflict') return reply.code(409).send(redact(result));
       if (result.state === 'rejected') return reply.code(400).send(redact(result));
       return redact(result);

@@ -29,6 +29,10 @@ import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
 import { runPlayReplay } from './play-replay.js';
 import { createLoopbackPlayer } from '../fixtures/loopback-player.js';
 import { createClientOfflineBridge } from '../bridge/client-offline.js';
+import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
+import { readWorkspaceNote } from './workspace-note-input.js';
+import { randomUUID } from 'node:crypto';
+import { WorkspaceConsultIdPrefix, WorkspaceConsultIdSchema } from '../control/dto.js';
 
 /**
  * Credentials must never arrive as argv values: they are visible in process listings and shell
@@ -397,6 +401,7 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       printJson(output, { commands: [
         'help', 'status', 'doctor', 'pair <code>',
         'goal show [id]', 'goal set <id> <text>', 'goal revise <id> <revision> <change>',
+        'workspace consult', 'workspace cancel <consultId>',
         'message <text>', 'checkpoint-message <goalId> <revision> <text>', 'resume-message <goalId> <revision> <requestId> <payloadHash> <text>',
         'chat <text>', 'arm', 'disarm', 'pause', 'resume', 'recover', 'stop', 'save',
         'cancel <executionId>', 'executions', 'effects [executionId]', 'events [cursor] [limit]',
@@ -469,6 +474,22 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       })).body);
       return {};
     }
+    if (verb === 'workspace') {
+      if (subverb === 'consult' && rest.length === 0 || subverb === 'cancel' && rest.length === 1 && WorkspaceConsultIdSchema.safeParse(rest[0]).success) {
+        const local = new URL(baseUrl);
+        if (local.protocol !== 'http:' || local.hostname !== '127.0.0.1' || local.username || local.password || local.pathname !== '/' || local.search || local.hash || !sessionCookie) {
+          throw new Error('workspace-paired-loopback-required');
+        }
+        const requestId = `${WorkspaceConsultIdPrefix}${randomUUID()}`;
+        const response = await fetch(`${baseUrl}/api/v1/commands`, {
+          method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', ...authHeaders(true) },
+          body: JSON.stringify({ requestId, command: subverb === 'cancel' ? 'workspace.consult.cancel' : 'workspace.consult', payload: subverb === 'cancel' ? { consultId: rest[0] } : {} }),
+        });
+        printJson(output, await response.json());
+        return {};
+      }
+      throw new Error('usage: workspace consult | workspace cancel <consultId>');
+    }
     if (verb === 'message' || verb === 'chat') {
       const text = [subverb, ...rest].filter(Boolean).join(' ');
       if (!text) throw new Error(`usage: ${verb} <text>`);
@@ -495,7 +516,10 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       if (!line.trim()) continue;
       const words = parseWords(line);
       try { const outcome = await command(words); if (outcome.exit) break; }
-      catch (error) { printJson(output, { command: words.join(' '), error: error instanceof Error ? error.message : String(error) }); }
+      catch (error) {
+        if (words[0] === 'workspace') printJson(output, { command: 'workspace', error: 'workspace-command-failed' });
+        else printJson(output, { command: words.join(' '), error: error instanceof Error ? error.message : String(error) });
+      }
     }
   } finally {
     rl.close();
@@ -565,7 +589,7 @@ export function buildServeStartupDocument(fields: ServeStartupFields, options: {
   return JSON.stringify(redacted);
 }
 
-export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string; loopbackPlayer?: boolean; fixtureDisconnectOnWalk?: string; fixtureAutoReconnect?: boolean }) {
+export async function runServe(options: { db?: string; host?: string; port?: string; profile?: string; pairing?: boolean; pairingCode?: string; cliBearer?: string; webRoot?: string; allowedOrigin?: string; config?: string; provider?: string; model?: string; baseUrl?: string; apiKey?: string; loopbackPlayer?: boolean; fixtureDisconnectOnWalk?: string; fixtureAutoReconnect?: boolean; workspaceNoteStdin?: boolean; noteServerProfile?: string; noteAccount?: string; noteWorld?: string; noteDimension?: string }) {
   const configPath = options.config ? resolve(options.config) : undefined;
   const profileConfig = configPath ? loadProfileConfig(configPath, 'serve') : undefined;
   const db = options.db ?? (options.loopbackPlayer ? ':memory:' : process.env.MINECRAFT_AGENT_DB ?? '/tmp/minecraft-agent.sqlite');
@@ -595,6 +619,17 @@ export async function runServe(options: { db?: string; host?: string; port?: str
     throw new Error('invalid-loopback-player-disconnect-step');
   }
   if (options.fixtureAutoReconnect && !options.loopbackPlayer) throw new Error('fixture-auto-reconnect-requires-loopback-player');
+  let note: { scopeKey: string; text: string } | undefined;
+  const scopeFields = [options.noteServerProfile, options.noteAccount, options.noteWorld, options.noteDimension];
+  if (options.workspaceNoteStdin) {
+    if (!options.loopbackPlayer || !pairing || host !== '127.0.0.1' || profile !== 'simulated' || allowModelNetwork || provider || options.model !== undefined || options.baseUrl !== undefined) {
+      throw new Error('workspace-note-requires-paired-offline-loopback');
+    }
+    if (!scopeFields.every(value => typeof value === 'string' && value.length <= 128 && /^[a-zA-Z0-9_.:/-]+$/.test(value))) throw new Error('workspace-note-scope-required');
+    const scope = resolveStableScope({ serverProfileId: options.noteServerProfile, accountId: options.noteAccount, worldGenerationId: options.noteWorld, dimension: options.noteDimension });
+    if (scope.status !== 'resolved') throw new Error('workspace-note-scope-required');
+    note = { scopeKey: canonicalScopeKey(scope.scope), text: await readWorkspaceNote(process.stdin) };
+  } else if (scopeFields.some(field => field !== undefined)) throw new Error('workspace-note-stdin-required');
   const clientOffline = profile === 'client-offline' ? createClientOfflineBridge(profileConfig) : undefined;
   const runtime = options.loopbackPlayer ? createLoopbackPlayer(db, { disconnectOnWalk, autoReconnect: options.fixtureAutoReconnect }).runtime : createRuntime({
     profile: profile as 'simulated' | 'simulated-3d' | 'client-offline', db,
@@ -608,6 +643,10 @@ export async function runServe(options: { db?: string; host?: string; port?: str
     }
     server = createControlServer(runtime, { host, pairing, pairingCode: codes.pairingCode, cliBearer, webRoot: options.webRoot, allowedOrigin: options.allowedOrigin });
     await runtime.start();
+    if (note) {
+      runtime.control.allowWorkspaceNote(note.scopeKey, note.text);
+      note = undefined;
+    }
     const url = await listenServer(server, host, Number(options.port ?? 3000));
     console.log(buildServeStartupDocument({
       url, profile, db, pairing, cliBearer, webRoot: options.webRoot,
@@ -973,6 +1012,11 @@ export function main(argv = process.argv) {
   program.command('demo').option('--db <path>').option('--scenario <scenario>').action((options) => { void runDemo(options.db, options.scenario); });
   program.command('serve').option('--db <path>').option('--config <path>', 'strict serve profile config').option('--host <host>', 'bind host', '127.0.0.1').option('--port <port>', 'bind port', '3000')
     .option('--loopback-player', 'run an offline player fixture with synthetic protocol peers and a fake input sink')
+    .option('--workspace-note-stdin', 'one bounded UTF-8 local reference note from stdin; paired offline loopback only')
+    .option('--note-server-profile <id>', 'authorize note for exactly this server profile')
+    .option('--note-account <id>', 'authorize note for exactly this account')
+    .option('--note-world <id>', 'authorize note for exactly this world generation')
+    .option('--note-dimension <id>', 'authorize note for exactly this dimension')
     .option('--fixture-disconnect-on-walk <n>', 'drop the local fixture connection on the nth walk dispatch')
     .option('--fixture-auto-reconnect', 'reconnect the local fixture when its observation stream is lost')
     .option('--no-pairing', 'disable local pairing (loopback-open development mode)')

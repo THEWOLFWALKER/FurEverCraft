@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Ephemeral workspace note consult（基线 `ae34632`）：paired loopback serve 的显式 stdin（严格 UTF-8、非空、无 NUL、≤4096 bytes、5s timeout）绑定完整 stable scope，默认关闭；私有 strict `workspace_read_note {}` + 独立 deterministic local selector 只产生 `explore/gather/unspecified`，不接宿主 FS/网络/任意 transport，不进入普通/scheduler/resume 或 durable receipt/event。正式 authenticated command/attach、reserved ID（128 无驱逐）、重复/注入/未配对/非法编码/超限、note/scope/body fence 与重启不 replay 已验证；workspace 2/2，相关 provider/control/server/attach 62/62，typecheck/build/diff-check 通过。仅 Linux simulated/loopback，非通用模型，未验证 Windows/真实游戏/外部 provider。[workspace note 证据](docs/superpowers/evidence/workspace-note-ae34632.md)
+
 - **done-limited** · Windows x64 内部 RC3（源码 `1dc38b48b549d96798fb4c972e90d2593e37affc`）：在无网络命名空间使用原始固定 vendor 与 npm 缓存完成不可变构建。ZIP 71,161,001 字节，SHA-256 `5558d7e5f0122afc5254d44811df73438d39e7ea5d8d5e5e91d5e2737f7e4327`；8,210 唯一条目 CRC 正常，独立重编译 315 个 dist 文件逐字节一致，中文入口 UTF-8 文件名/ASCII CRLF 脚本及双入口哈希已核对。包位于仓库外；未改 RC2。Windows 双击、便携 SQLite 和 Defender 未验证。[RC3 交付证据](docs/superpowers/evidence/windows-offline-rc3-1dc38b4.md)
 
 - **done-limited** · Windows 中文双击入口（基线 `5f28606`）：打包源码新增 `开始离线测试.cmd` 与独立环境自检，保留英文入口、日志阶段码和关闭路径。测试由临时不可变 Git export 走真实 stage/ZIP，核对中文 UTF-8 文件名、ASCII/CRLF CMD、双入口哈希，并实际运行 Linux staged Node 菜单；Python 3/3、Node22 定向 32/32、typecheck/build/diff-check。原始 vendor 缓存 SHA 均匹配；本项验证未生成发布 ZIP，未运行 Windows 双击、便携 SQLite 或 Defender。[中文入口证据](docs/superpowers/evidence/windows-chinese-launcher-5f28606.md)

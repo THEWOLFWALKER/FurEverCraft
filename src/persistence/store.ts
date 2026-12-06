@@ -644,6 +644,11 @@ export class SQLiteStore {
     return this.receiptRow(row);
   }
 
+  /** Collision check without reading or returning legacy receipt payloads. */
+  hasActionReceiptId(commandId: string) {
+    return Boolean(this.db.prepare('SELECT 1 FROM action_receipts WHERE command_id=? LIMIT 1').get(commandId));
+  }
+
   hasActionReceipt(scope: string, commandId: string) { return this.getActionReceipt(scope, commandId) !== undefined; }
 
   hasTurnCheckpoint(key: TurnCheckpointKey) {
