@@ -1,5 +1,10 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-12-06：P0 正式只读身体接线审查
+
+- **blocked-external** · 正式 `client-offline` 仍是 fail-closed 诊断入口：候选 observer 只生成 `synthetic`、`controlEligible=false` 的投影；返回的 body position/inventory/snapshot/input 均不可用，`observationReady=false`，缺少经核实的 Java 26.3 协议/registry、完整 passive observer 帧和物理确认。本批禁止连接真实客户端/服务器、下载资产或执行真实输入，因此不能把 loopback-player、synthetic candidate 或 3D fixture 计作生产身体链。
+- [审查证据](docs/superpowers/evidence/astra-product-wiring-01dec52.md)与开发审查确认：`WorldState` 定义存在但没有正式实例接线；`model-context` 只能读取 attached BodyAdapter 或 bridge snapshot，不消费 CandidateObservation 的 synthetic projection。允许的离线验收仍是 fail-closed：缺 real body/fake body 均拒绝、gap/stale 不提升为 pose、CLI/Web/doctor 显示只读诊断；真实 observer→WorldState→observed-server adapter→model/CLI 链待外部前提。
+
 ## 2026-12-06：v8 作用域隔离与批量控制收口
 
 - **done-limited** · Node 22.23.4 / ABI 127 下的最终冻结已通过独立复审：源码与 diff 指纹分别为 `6b77ae3d43b6ef2bf785e050c7b331c4d037397d3ae2d0127b59af80308f2740`、`1599de8a065df96aec473ca09aa029d6819719ccc1c84baf79d916558fe97cf1`；typecheck/build 退出 0；两个离线演示分别完成 autonomous（模拟位置 x=3）与 crash-recovery（ambiguous pending 1→1）；全量离线矩阵 92 文件、849 通过、14 平台跳过（863 总计），退出 0。[冻结证据](/tmp/fec-plan0.voJfnMtC/stage3-legacy-freeze3.log)
