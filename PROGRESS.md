@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Windows 离线包可重建/当前源码交付审计（基线 `4d6126a`）：当前 HEAD `4d6126a3...` 与历史 RC2 来源 `9d2df8f8...` 的路径差异仅 root README；package.py/launcher/lock/user guide 未漂移。builder 强制完整 commit SHA、fresh export/temp、拒绝 dirty/shared dist/node_modules，锁文件/Node22.3.4/ABI127/native PE/hash/manifest 均有校验；用户手册明确 mode1 synthetic smoke、mode2 doctor、SHA/完整解压与未含真实 Minecraft/输入/截图/服务器/model network。Node22 packager/launcher/CLI/diagnostic 36/36、Python packager 3/3、typecheck/build/diff-check 通过；仓库无当前 ZIP，故不伪造 checksum。无需 RC3：生成需 vendor archives，且不能替代 Windows 实测；Windows/Defender/组织策略仍 external。[Windows package 证据](docs/superpowers/evidence/windows-package-current-source-4d6126a.md)
+
 - **done-limited** · SQLite schema/migration 5–8 与跨进程 scope/CAS/恢复审计（基线 `744f882`）：future schema 版本 fail-closed 且不改文件；v4/v7→v8 有 WAL-inclusive backup、逐版本事务、失败回滚/重开；v5 不猜 unresolved scope，v8 隔离缺失/冲突 scope；独立 file-backed stores 的 scope read 不串数据。Node22 单 worker 43/43、typecheck/diff-check 通过；无产品修复，未证明 Windows/游戏或任意外部 SQLite writer。[Schema/CAS 证据](docs/superpowers/evidence/schema-migrations-cas-744f882.md)
 
 - **not-done** · Workspace 原型→正式 ToolRegistry/agent execution 边界审计（基线 `c7e7a56`）：正式 ToolRouter/provider loop 是闭合 `argsByTool` + switch 合同，当前没有 `workspace.read/search` schema、稳定 root/account scope、admission 或生产接线；真实 Router 调用返回 `unknown-tool` 且原型 audit 为空，证明不能绕过 Router。未直接接线或发明权限合同，原型仍仅限 explicit-root 离线测试。Node22 单 worker 75/75、typecheck/diff-check 通过。[Workspace 边界证据](docs/superpowers/evidence/workspace-toolregistry-boundary-c7e7a56.md)
