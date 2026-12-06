@@ -127,6 +127,7 @@ describe('P19 knowledge releases', () => {
     expect(first.limits.maxItems).toBe(20);
   });
 
+  it('caches identical query work and invalidates on publish', () => { const knowledge = new KnowledgeService(); knowledge.publish(releaseOne()); const first = knowledge.query({ predicate: 'block.hardness' }); const stats1 = knowledge.queryStats(); const second = knowledge.query({ predicate: 'block.hardness' }); expect(second).toEqual(first); expect(knowledge.queryStats()).toMatchObject({ cacheHits: stats1.cacheHits + 1 }); const replacement = releaseOne(); replacement.releaseId = 'release-2'; replacement.version = '2.0.0'; knowledge.publish(replacement); knowledge.query({ predicate: 'block.hardness' }); expect(knowledge.queryStats().cacheMisses).toBeGreaterThan(stats1.cacheMisses); });
   it('survives a store restart with the same active release', () => {
     const file = tempDb();
     const first = new SQLiteStore(file);

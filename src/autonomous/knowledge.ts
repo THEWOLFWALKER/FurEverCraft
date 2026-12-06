@@ -320,6 +320,9 @@ export class KnowledgeService {
   private readonly store?: SQLiteStore;
   private readonly scopeProvider?: () => unknown;
   private readonly fixedScope?: unknown;
+  private readonly queryCache = new Map<string, KnowledgeQueryResult>();
+  private cacheHits = 0; private cacheMisses = 0;
+  queryStats() { return { cacheHits: this.cacheHits, cacheMisses: this.cacheMisses, size: this.queryCache.size }; }
   constructor(options: KnowledgeServiceOptions = {}) {
     this.now = options.now ?? (() => Date.now());
     this.store = options.store;
@@ -328,6 +331,7 @@ export class KnowledgeService {
   }
 
   publish(release: KnowledgeRelease, activate = true): KnowledgeReleaseRef {
+    this.queryCache.clear();
     validateKnowledgeRelease(release);
     if (this.store) {
       const stored = this.store.publishKnowledgeRelease({ releaseId: release.releaseId, version: release.version, payload: release, createdAt: release.createdAt }, activate);
@@ -344,6 +348,7 @@ export class KnowledgeService {
     return { releaseId: release.releaseId, version: release.version, createdAt: release.createdAt };
   }
   activate(releaseId: string): KnowledgeReleaseRef {
+    this.queryCache.clear();
     if (this.store) { const stored = this.store.activateKnowledgeRelease(releaseId); return { releaseId: stored.releaseId, version: stored.version, createdAt: stored.createdAt }; }
     const release = this.memoryReleases.get(releaseId);
     if (!release) fail('knowledge-release-missing', releaseId);
@@ -369,6 +374,9 @@ export class KnowledgeService {
 
   query(input: KnowledgeQuery = {}, options: { scope?: unknown } = {}): KnowledgeQueryResult {
     const parsed = KnowledgeQuerySchema.parse(input);
+    const cacheKey = JSON.stringify([parsed, options.scope ?? this.trustedScope()]);
+    const cached = this.queryCache.get(cacheKey); if (cached) { this.cacheHits++; return structuredClone(cached); } this.cacheMisses++;
+    const finishCached = (result: Omit<KnowledgeQueryResult, 'unknown'> & { unknown?: boolean }) => { const out = finish(result); this.queryCache.set(cacheKey, structuredClone(out)); return out; };
     const namespace = parsed.namespace ?? 'rule';
     const suppliedScope = options.scope !== undefined ? options.scope : parsed.scope !== undefined ? parsed.scope : this.trustedScope();
     const scopeResolution = suppliedScope === undefined ? undefined : resolveKnowledgeScope(suppliedScope);
@@ -376,8 +384,8 @@ export class KnowledgeService {
     const requestedScope = scopeResolution?.status === 'resolved' ? scopeResolution.scope : undefined;
     const base = { namespace, conflicts: [] as KnowledgeConflict[], sourceVersions: {} as Record<string, string>, limits: { maxItems: MAX_KNOWLEDGE_ITEMS, maxCursor: MAX_KNOWLEDGE_CURSOR }, scopeStatus };
     const release = this.resolve(parsed.releaseId);
-    if (!release) return finish({ ...base, status: 'source_unavailable', items: [], truncated: false, unknown: true, reason: 'release-missing' });
-    if (release.integrity === 'failed') return finish({ ...base, status: 'integrity-failed', items: [], truncated: false, unknown: true, reason: 'release-integrity-failed', releaseId: release.releaseId, releaseVersion: release.version });
+    if (!release) return finishCached({ ...base, status: 'source_unavailable', items: [], truncated: false, unknown: true, reason: 'release-missing' });
+    if (release.integrity === 'failed') return finishCached({ ...base, status: 'integrity-failed', items: [], truncated: false, unknown: true, reason: 'release-integrity-failed', releaseId: release.releaseId, releaseVersion: release.version });
     const limit = Math.min(parsed.limit ?? MAX_KNOWLEDGE_ITEMS, MAX_KNOWLEDGE_ITEMS);
     const start = parsed.cursor === undefined ? 0 : Number(parsed.cursor);
     if (!Number.isInteger(start) || start < 0) fail('invalid-knowledge-cursor', String(parsed.cursor));
@@ -422,7 +430,7 @@ export class KnowledgeService {
       status = 'unknown_due_to_incomplete_coverage';
       reason = coverageStateResult?.completeness === 'partial' ? 'coverage-partial' : 'coverage-unknown';
     }
-    return finish({
+    return finishCached({
       ...base,
       releaseId: release.releaseId, releaseVersion: release.version,
       status, items,
