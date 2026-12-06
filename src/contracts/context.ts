@@ -107,7 +107,9 @@ export function resolveStableScope(context: Partial<BodyContext> | undefined): S
   if (!context.serverProfileId) missing.push('serverProfileId');
   if (!context.accountId) missing.push('accountId');
   if (!context.worldGenerationId) missing.push('worldGenerationId');
-  if (!dimension) missing.push('dimensionId');
+  // The offline bridge uses this exact value before dimension evidence exists.
+  // It is not a stable domain identifier, even when account and world are known.
+  if (!dimension || dimension === 'unknown') missing.push('dimensionId');
   if (missing.length) return { status: 'unresolved', missing };
   return {
     status: 'resolved',

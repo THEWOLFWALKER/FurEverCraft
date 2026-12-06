@@ -6,6 +6,8 @@
 
 ## 2026-12-06：P0 正式只读身体接线审查
 
+- **done-offline** · [未知维度拒绝目标写入](tests/unit/assembly-review-regressions.test.ts)：`client-offline` 使用的裸 `unknown` 此前会在账号、世界均已知时被共享解析器认作有效维度，导致 ControlService 接受 `goal.set`。修复后 `dimension`/`dimensionId` 两个入口均报告缺少 dimensionId，不产生稳定记忆键；控制请求返回 `goal-scope-unresolved`，目标表没有该行。`fixture:unknown` 仍可用，未封禁其他身份字段同名值。此修复未重写旧库或改变直接 store API。Node 22.23.4 应用 typecheck、单 worker 身份/持久化/采石任务及重开 38/38 通过。
+
 - **done-limited** · [正式 CLI serve 观察验收](tests/unit/p24-round4-cli.test.ts)：loopback relay 经 IPC 把候选帧接到 HTTP 状态，等待锚点→收到锚点→断连三个阶段已验证。仅候选诊断显示 synthetic 锚点的新鲜度和会话/观察/阶段世代；稳定身份仍 unresolved，断连后锚点和世代不再返回。可信 pose、inventory、cells、ui 各为 unknown/available:false，arm 被拒绝。Web 源码已有分项表，未验证浏览器渲染；此例不证明独立 CLI status 输出候选元数据，也未测试超时 stale 或重连后世代比较。Node 22.23.4 应用 typecheck/build、单 worker CLI 套件 9/9 通过。
 - **blocked-external** · 正式 `client-offline` 仍是 fail-closed 诊断入口：候选 observer 只生成 `synthetic`、`controlEligible=false` 的投影；返回的 body position/inventory/snapshot/input 均不可用，`observationReady=false`，缺少经核实的 Java 26.3 协议/registry、完整 passive observer 帧和物理确认。本批禁止连接真实客户端/服务器、下载资产或执行真实输入，因此不能把 loopback-player、synthetic candidate 或 3D fixture 计作生产身体链。
 - **done-limited** · 唯一动作入口离线审查通过：正式模型技能从 Router→Executor→ActionGateway→Skill→Motor/InputSink（或受控 legacy adapter）进入；效果写入与结算只经 gateway，stop/pause/quit 的 owner release 是明确控制例外。Direct skill/fixture API 和 simulated/native sink 不能证明真实客户端或 OS 输入，只能作为受限边界证据。

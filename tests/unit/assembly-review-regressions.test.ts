@@ -3,6 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createClientOfflineBridge } from '../../src/bridge/client-offline.js';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { EventHub } from '../../src/diagnostics/events.js';
+import { resolveStableScope } from '../../src/contracts/context.js';
+import { memoryScopeToStableScope } from '../../src/autonomous/memory.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { Executor, InputArbiter } from '../../src/execution/runtime.js';
 import { SQLiteStore } from '../../src/persistence/store.js';
@@ -132,6 +134,32 @@ describe('assembly review regressions', () => {
       const result = await runtime.control.command({ requestId: 'goal', command: 'goal.set', payload: { goalId: 'unbound', text: 'walk' } });
       expect(result).toMatchObject({ state: 'rejected', code: 'goal-scope-unresolved' });
       expect(runtime.store.getGoal('unbound')).toBeUndefined();
+    } finally { await runtime.close(); }
+  });
+
+  it('treats the offline dimension sentinel as unresolved through both identity field names', () => {
+    const { dimension, ...bridgeContext } = createClientOfflineBridge().body.context;
+    const identity = { ...bridgeContext, accountId: 'fixture-account', worldGenerationId: 'fixture-world' };
+    const unresolved = { status: 'unresolved', missing: ['dimensionId'] };
+    expect(resolveStableScope({ ...identity, dimension })).toEqual(unresolved);
+    expect(resolveStableScope({ ...identity, dimensionId: dimension } as typeof identity)).toEqual(unresolved);
+    expect(memoryScopeToStableScope({ ...identity, dimensionId: dimension })).toBeUndefined();
+    // Only the dimension sentinel is reserved; identity fields are opaque IDs.
+    expect(resolveStableScope({ ...identity, accountId: 'unknown', worldGenerationId: 'unbound', dimension: 'fixture:unknown' })).toMatchObject({ status: 'resolved' });
+  });
+
+  it('does not admit a goal while an identified offline session still has unknown dimension', async () => {
+    const assembly = createClientOfflineBridge();
+    // Preserve the official read-only assembly and its dimension sentinel; only
+    // add the stable account and world IDs an operator could already know.
+    const context = { ...assembly.body.context, accountId: 'fixture-account', worldGenerationId: 'fixture-world' };
+    const body = Object.create(assembly.body, { context: { value: context } }) as typeof assembly.body;
+    const runtime = createRuntime({ profile: 'client-offline', ...assembly, body });
+    try {
+      await runtime.start();
+      const result = await runtime.control.command({ requestId: 'unknown-dimension-goal', command: 'goal.set', payload: { goalId: 'unknown-dimension', text: 'walk', status: 'paused' } });
+      expect(result).toMatchObject({ state: 'rejected', code: 'goal-scope-unresolved' });
+      expect(runtime.store.getGoal('unknown-dimension')).toBeUndefined();
     } finally { await runtime.close(); }
   });
 
