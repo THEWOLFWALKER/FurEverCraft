@@ -16,7 +16,11 @@ export type CommandRequest = z.infer<typeof CommandRequestSchema>;
 
 export const GoalSetPayloadSchema = z.object({ goalId: z.string().min(1), text: z.string().min(1), status: z.enum(['active', 'paused', 'completed', 'canceled']).optional() }).strict();
 export const GoalRevisePayloadSchema = z.object({ goalId: z.string().min(1), change: z.string().min(1), expectedRevision: z.number().int().nonnegative().optional() }).strict();
-export const MessagePayloadSchema = z.object({ text: z.string().min(1), goalId: z.string().optional(), goalRevision: z.number().int().nonnegative().optional() }).strict();
+export const MessagePayloadSchema = z.object({
+  text: z.string().min(1), goalId: z.string().optional(), goalRevision: z.number().int().nonnegative().optional(),
+  checkpoint: z.literal(true).optional(),
+  resume: z.object({ requestId: z.string().min(1).max(256), payloadHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
+}).strict().refine(p => (!p.checkpoint && !p.resume) || (Boolean(p.goalId) && p.goalRevision !== undefined && !(p.checkpoint && p.resume)), 'model-continuation-requires-goal-revision');
 export const ChatPayloadSchema = z.object({ text: z.string().min(1) }).strict();
 export const CancelPayloadSchema = z.object({ executionId: z.string().min(1) }).strict();
 

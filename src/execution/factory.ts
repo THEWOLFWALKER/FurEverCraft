@@ -100,6 +100,7 @@ export type RuntimeFactoryOptions = {
   shutdownGraceMs?: number;
 };
 export type ShutdownReport = { complete: boolean; uncertain: string[] };
+type SettleShutdownReceipt = (report: ShutdownReport) => void | (() => void);
 export type RuntimeAssembly = {
   runtimeProfile: RuntimeProfile;
   gameBundle: ResolvedBundle;
@@ -133,6 +134,10 @@ export type RuntimeAssembly = {
   /** Present only when the canonical provider session is the production loop. */
   providerSession?: ProviderSession;
   canonicalProviderPath: boolean;
+  modelCheckpointDurable: boolean;
+  modelResumeFromClean: boolean;
+  enableModelCheckpointInterlock(): void;
+  poisonModelCheckpointInterlock(): void;
   /** P09 bridge service orchestration attached to this runtime, when provided. */
   bridgeService?: BridgeService;
   /** Explicit dependency container the runtime was assembled from. */
@@ -146,7 +151,7 @@ export type RuntimeAssembly = {
   whenActionsSettle(): Promise<void>;
   start(): Promise<void>;
   recover(): Promise<import('./session.js').RecoveryResult>;
-  close(settleReceipt?: (report: ShutdownReport) => void, initialUncertainty?: string[]): Promise<ShutdownReport>;
+  close(settleReceipt?: SettleShutdownReceipt, initialUncertainty?: string[]): Promise<ShutdownReport>;
 };
 
 /**
@@ -297,7 +302,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
   ownership?.acquire();
   const shutdown = (bridge as { shutdown?: () => Promise<void> }).shutdown;
   const bridgeService = options.bridgeService?.service;
-  const persistControlInterlock = Boolean(ownership && (bridgeService || options.clientLifecycle || shutdown || !simulatedProfile));
+  let persistControlInterlock = Boolean(ownership && (bridgeService || options.clientLifecycle || shutdown || !simulatedProfile));
   let store: SQLiteStore;
   try {
     store = options.store ?? new SQLiteStore(ownership?.databasePath ?? dbPath);
@@ -306,10 +311,9 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     throw error;
   }
   try {
-    if (ownership) {
-      const previous = store.getRuntimeInterlock();
-      if (previous && previous.status !== 'clean') throw new Error('runtime-control-interlock-unclean');
-    }
+    const previousInterlock = ownership ? store.getRuntimeInterlock() : undefined;
+    if (previousInterlock && previousInterlock.status !== 'clean') throw new Error('runtime-control-interlock-unclean');
+    if (ownership && store.hasReadyTurnCheckpoint()) persistControlInterlock = true;
     // A fresh owner is the only process allowed on this store. Any receipt still pending was
     // written by a dead process, so settle it as unknown before commands can be replayed.
     // A failure here must fail construction (and release ownership) rather than replay accepted.
@@ -391,7 +395,11 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       // there is nothing to drive and the wake is a no-op.
       const active = goalManager.activeForScope(bridge.context)[0];
       if (!active) return;
-      await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, AbortSignal.any([signal, control.abortSignal]), { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId });
+      const scope = resolveStableScope(bridge.context);
+      if (scope.status !== 'resolved') return;
+      const checkpointKey = { scopeKey: canonicalScopeKey(scope.scope), goalId: active.goal_id, goalRevision: active.revision };
+      if (store.hasTurnCheckpoint(checkpointKey)) return;
+      await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, AbortSignal.any([signal, control.abortSignal]), { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId, checkpointKey });
     }, 25);
     // Wire the scheduler to the event stream so goal/execution/effect/session events coalesce
     // into a single wake instead of a per-tick model call.
@@ -461,6 +469,20 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       runtimeProfile: profile, gameBundle, bridge, store, session, router, get provider() { return currentProvider(); }, get providerMetadata() { return providerMetadata(); }, loop, clock, control, goalManager, scheduler, sessionSupervisor,
       memory, get memoryScope() { return memoryScopeOf(bridge.context); }, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
+      modelCheckpointDurable: Boolean(ownership && loop.canonicalPath),
+      modelResumeFromClean: previousInterlock?.status === 'clean' && !ownership?.reclaimedStaleOwner,
+      enableModelCheckpointInterlock() {
+        if (!ownership || !loop.canonicalPath || closing) throw new Error('model-continuation-unavailable');
+        if (!persistControlInterlock) {
+          store.setRuntimeInterlock('active');
+          persistControlInterlock = true;
+        }
+      },
+      poisonModelCheckpointInterlock() {
+        if (!ownership) return;
+        try { store.setRuntimeInterlock('uncertain', { reason: 'model-checkpoint-invalidation-failed' }); }
+        catch { /* A previously active interlock and held ownership still fence takeover. */ }
+      },
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
       dependencies, ownerId: session.ownerId, inputsEnabled, ownership, observationAvailable,
       cancelOwnedExecutions() { executor.cancelAll('operator-interrupt'); },
@@ -484,11 +506,12 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         })().catch(error => { startPromise = undefined; throw error; });
       },
       recover: recoverRuntime,
-      close(settleReceipt?: (report: ShutdownReport) => void, initialUncertainty: string[] = []): Promise<ShutdownReport> {
+      close(settleReceipt?: SettleShutdownReceipt, initialUncertainty: string[] = []): Promise<ShutdownReport> {
         if (shutdownPromise) return shutdownPromise;
         let resolveShutdown!: (report: ShutdownReport) => void;
         shutdownPromise = new Promise<ShutdownReport>(resolve => { resolveShutdown = resolve; });
         const uncertain = [...initialUncertainty];
+        if (control.modelCheckpointInvalidationFailed) uncertain.push('model-checkpoint-invalidation-failed');
         const attempt = (name: string, fn: () => unknown) => { try { fn(); } catch { uncertain.push(name); } };
         closing = true;
         cancelReconnect();
@@ -500,15 +523,28 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
         attempt('execution-cancel-failed', () => executor.cancelAll('runtime-close'));
         attempt('lifecycle-cancel-failed', () => lifecycle.humanControl('runtime-close'));
         attempt('provider-cancel-failed', () => loop.stop());
-        const checkpoint = () => attempt('shutdown-receipt-write-failed', () => settleReceipt?.({ complete: uncertain.length === 0, uncertain: [...uncertain] }));
+        const checkpoint = () => attempt('shutdown-receipt-write-failed', () => {
+          const notify = store.transaction(() => settleReceipt?.({ complete: uncertain.length === 0, uncertain: [...uncertain] }));
+          notify?.();
+        });
         const finalize = (): ShutdownReport => {
-          checkpoint();
+          if (!uncertain.length) {
+            if (persistControlInterlock) attempt('model-checkpoint-clean-commit-failed', () => {
+              const notify = store.transaction(() => {
+                store.sealTurnCheckpoints(session.ownerId);
+                store.setRuntimeInterlock('clean');
+                return settleReceipt?.({ complete: true, uncertain: [] });
+              });
+              notify?.();
+            });
+            else checkpoint();
+          }
           if (uncertain.length) {
             if (persistControlInterlock) attempt('interlock-uncertain-write-failed', () => store.setRuntimeInterlock('uncertain', { reason: uncertain.join(',') }));
+            checkpoint();
             return { complete: false, uncertain };
           }
           try {
-            if (persistControlInterlock) store.setRuntimeInterlock('clean');
             if (ownsStore) store.close();
             const released = ownership?.release();
             return released === false ? { complete: false, uncertain: ['ownership-release-failed'] } : { complete: true, uncertain: [] };

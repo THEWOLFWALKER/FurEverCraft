@@ -30,7 +30,14 @@ export type SQLiteStoreOptions = {
 };
 
 /** Highest schema this build writes. A database above it must refuse write startup. */
-export const SUPPORTED_SCHEMA_VERSION = 8;
+export const SUPPORTED_SCHEMA_VERSION = 9;
+
+export type TurnCheckpointKey = { scopeKey: string; goalId: string; goalRevision: number };
+export type TurnCheckpointSource = TurnCheckpointKey & { requestId: string; payloadHash: string; owner: string };
+const checkpointMatch = 'scope_key=@scopeKey AND goal_id=@goalId AND goal_revision=@goalRevision';
+const checkpointCurrent = `EXISTS (SELECT 1 FROM goals WHERE goal_id=@goalId AND scope_key=@scopeKey
+  AND context_status='resolved' AND revision=@goalRevision AND status='active')`;
+const checkpointSource = `${checkpointMatch} AND request_id=@requestId AND payload_hash=@payloadHash`;
 
 /**
  * Schema versions this build applies, in order. Version 5 adds durable scope identity,
@@ -39,7 +46,7 @@ export const SUPPORTED_SCHEMA_VERSION = 8;
  * The list is exported so a diagnostic or migration test can prove the
  * requested version set matches what `migrate()` actually applies.
  */
-export const SCHEMA_MIGRATIONS = [5, 6, 7, 8] as const;
+export const SCHEMA_MIGRATIONS = [5, 6, 7, 8, 9] as const;
 
 /** Version at which the durable effect attribution columns and transitions table exist (FEC-35/FEC-24). */
 export const EFFECT_ATTRIBUTION_SCHEMA_VERSION = 6;
@@ -228,6 +235,11 @@ export class SQLiteStore {
       else if (version === 6) this.applyVersion(6, () => this.migrateV6());
       else if (version === 7) this.applyVersion(7, () => this.migrateV7());
       else if (version === 8) this.applyVersion(8, () => this.migrateV8());
+      else if (version === 9) this.applyVersion(9, () => this.db.exec(`CREATE TABLE model_turn_checkpoints(
+        scope_key TEXT NOT NULL, goal_id TEXT PRIMARY KEY, goal_revision INTEGER NOT NULL,
+        request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, owner TEXT NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('open', 'candidate', 'ready', 'held')),
+        history TEXT CHECK(length(CAST(history AS BLOB)) <= 8192))`));
     }
   }
 
@@ -633,6 +645,63 @@ export class SQLiteStore {
   }
 
   hasActionReceipt(scope: string, commandId: string) { return this.getActionReceipt(scope, commandId) !== undefined; }
+
+  hasTurnCheckpoint(key: TurnCheckpointKey) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM model_turn_checkpoints WHERE ${checkpointMatch}`).get(key));
+  }
+
+  openTurnCheckpoint(source: TurnCheckpointSource) {
+    return this.db.prepare(`INSERT INTO model_turn_checkpoints(scope_key, goal_id, goal_revision, request_id, payload_hash, owner, state)
+      SELECT @scopeKey, @goalId, @goalRevision, @requestId, @payloadHash, @owner, 'open' WHERE ${checkpointCurrent}
+      ON CONFLICT(goal_id) DO UPDATE SET goal_revision=excluded.goal_revision, request_id=excluded.request_id,
+        payload_hash=excluded.payload_hash, owner=excluded.owner, state='open', history=NULL
+      WHERE model_turn_checkpoints.scope_key=excluded.scope_key AND model_turn_checkpoints.goal_revision < excluded.goal_revision`).run(source).changes === 1;
+  }
+
+  finishTurnCheckpoint(source: TurnCheckpointSource, outcome: 'completed' | 'held' | 'candidate', history?: string) {
+    const open = `${checkpointSource} AND owner=@owner AND state='open' AND ${checkpointCurrent}`;
+    if (outcome === 'completed') return this.db.prepare(`DELETE FROM model_turn_checkpoints WHERE ${open}`).run(source).changes === 1;
+    return this.db.prepare(`UPDATE model_turn_checkpoints SET state=@outcome, history=@history WHERE ${open}`)
+      .run({ ...source, outcome, history: outcome === 'candidate' ? history ?? null : null }).changes === 1;
+  }
+
+  hasReadyTurnCheckpoint() {
+    return Boolean(this.db.prepare("SELECT 1 FROM model_turn_checkpoints WHERE state='ready' LIMIT 1").get());
+  }
+
+  isOpenTurnCheckpoint(source: TurnCheckpointSource) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM model_turn_checkpoints WHERE ${checkpointSource} AND owner=@owner AND state='open' AND ${checkpointCurrent}`).get(source));
+  }
+
+  /** Only the immediately following clean owner may recover; an intervening owner retires it. */
+  sealTurnCheckpoints(owner: string) {
+    this.db.prepare("UPDATE model_turn_checkpoints SET state='held', history=NULL WHERE state='ready' AND owner<>?").run(owner);
+    this.db.prepare(`UPDATE model_turn_checkpoints SET state='ready' WHERE owner=@owner AND state='candidate' AND EXISTS (
+      SELECT 1 FROM goals g WHERE g.goal_id=model_turn_checkpoints.goal_id AND g.scope_key=model_turn_checkpoints.scope_key
+      AND g.revision=model_turn_checkpoints.goal_revision AND g.status='active' AND g.context_status='resolved')`).run({ owner });
+    this.db.prepare("UPDATE model_turn_checkpoints SET state='held', history=NULL WHERE state='candidate'").run();
+  }
+
+  invalidateTurnCheckpoints(key?: TurnCheckpointKey) {
+    this.db.prepare(`UPDATE model_turn_checkpoints SET state='held', history=NULL ${key ? `WHERE ${checkpointMatch}` : ''}`)
+      .run(...(key ? [key] : []));
+  }
+
+  claimTurnCheckpoint(source: TurnCheckpointSource, receiptScope: string, fromClean: boolean, validate: (history: string) => boolean) {
+    if (!fromClean) return undefined;
+    return this.transaction(() => {
+      const prior = this.db.prepare(`SELECT owner, history FROM model_turn_checkpoints WHERE ${checkpointSource}
+        AND state='ready' AND owner<>@owner AND ${checkpointCurrent}
+        AND EXISTS (SELECT 1 FROM action_receipts WHERE scope=@receiptScope AND command_id=@requestId
+          AND payload_hash=@payloadHash AND status='unknown' AND result_code='model-turn-incomplete')`)
+        .get({ ...source, receiptScope }) as { owner: string; history: string | null } | undefined;
+      if (!prior?.history || !validate(prior.history)) return undefined;
+      const claimed = this.db.prepare(`UPDATE model_turn_checkpoints SET state='held', history=NULL, owner=@owner
+        WHERE ${checkpointSource} AND state='ready' AND owner=@previousOwner AND ${checkpointCurrent}`)
+        .run({ ...source, previousOwner: prior.owner });
+      return claimed.changes === 1 ? prior.history : undefined;
+    });
+  }
 
   /**
    * Settle receipts that were still pending when the previous process died. The command may or

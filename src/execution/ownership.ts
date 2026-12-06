@@ -69,6 +69,8 @@ export class RuntimeOwnershipLock {
     this.attempts = Math.max(1, options.attempts ?? 4);
   }
 
+  private reclaimed = false;
+  get reclaimedStaleOwner(): boolean { return this.reclaimed; }
   get held(): boolean { return this.record !== undefined; }
   get owner(): OwnershipRecord | undefined { return this.record; }
 
@@ -83,6 +85,7 @@ export class RuntimeOwnershipLock {
         throw owned();
       }
       if (!this.reclaim(existing)) continue;
+      this.reclaimed = true;
     }
     throw owned();
   }

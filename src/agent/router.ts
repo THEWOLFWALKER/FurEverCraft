@@ -644,13 +644,26 @@ export class ToolRouter {
   }
 }
 
-import { ProviderSession } from '../providers/session.js';
+import { ProviderSession, ProviderTurnIncomplete } from '../providers/session.js';
 import { classifyToolCall, defaultWriteTools as sharedDefaultWriteTools, type ToolClass } from '../providers/tools.js';
 
 /** Write + control-write defaults. Control writes are serialized just like body writes. */
 export const defaultWriteTools: readonly string[] = sharedDefaultWriteTools;
 
-type AgentRunOptions = { goalId?: string; goalRevision?: number; owner?: string; store?: SQLiteStore };
+import { CheckpointHistory, continuationTools } from '../providers/checkpoint.js';
+import type { TurnCheckpointKey, TurnCheckpointSource } from '../persistence/store.js';
+
+type AgentRunOptions = {
+  goalId?: string; goalRevision?: number; owner?: string; store?: SQLiteStore;
+  checkpointKey?: TurnCheckpointKey;
+  checkpoint?: TurnCheckpointSource;
+  checkpointCurrent?: () => boolean;
+  continuation?: { claim: () => ModelMessage[] | undefined; current: () => boolean };
+};
+
+export class CheckpointTurnIncomplete extends ProviderTurnIncomplete {
+  constructor(toolTurnsCompleted: number, readonly resumeEligible: boolean) { super(toolTurnsCompleted, undefined); }
+}
 
 export class AgentLoop {
   private readonly session?: ProviderSession;
@@ -671,12 +684,14 @@ export class AgentLoop {
     (this.session?.modelProvider ?? this.provider).cancel();
   }
   private runContext: { goalId?: string; goalRevision?: number; owner?: string } = {};
+  private readonly modelContext?: ModelContextProvider;
   constructor(
     private readonly provider: ModelProvider,
     private readonly router: ToolRouter,
     private readonly maxTurns = 8,
     options: { canonical?: boolean; providerName?: string; providers?: Record<string, ModelProvider>; modelContext?: ModelContextProvider; writeTools?: Iterable<string>; sessionId?: string } = {},
   ) {
+    this.modelContext = options.modelContext;
     // The canonical provider session is the production path when a real configured provider is
     // used. Scripted/fixture/injected providers keep the legacy loop, which is also the offline
     // test/fixture path. Both drive the same ToolRouter and tool definitions.
@@ -744,6 +759,65 @@ export class AgentLoop {
     return { response: { stopReason: 'max-turns', text: '' }, trace };
   }
 
+  private freshSession(source: { goalId?: string; goalRevision?: number; owner?: string }, readOnly: boolean) {
+    return new ProviderSession({
+      providers: { selected: this.session!.modelProvider },
+      tools: readOnly ? defaultTools.filter(tool => continuationTools.has(tool.name)) : defaultTools,
+      context: this.modelContext,
+      maxTurns: this.maxTurns,
+      reportsMutationBoundary: true,
+      execute: (call, signal, markMutation) => readOnly && !continuationTools.has(call.name)
+        ? Promise.resolve({ callId: call.id, name: call.name, ok: false, error: 'model-continuation-read-only' })
+        : this.router.invoke(call, { goalId: source.goalId, goalRevision: source.goalRevision, owner: source.owner, signal, markMutation }),
+    });
+  }
+
+  private async runCheckpoint(input: ModelMessage | undefined, signal: AbortSignal, options: AgentRunOptions) {
+    const { store, checkpoint: source, checkpointCurrent: current } = options;
+    if (!source || !store || !current?.()) throw new Error('model-continuation-unavailable');
+    if (!store.openTurnCheckpoint(source)) throw new Error('model-turn-checkpoint-held');
+    const session = this.freshSession(source, false);
+    const history = new CheckpointHistory();
+    let providerFailed = false;
+    try {
+      await session.run(input ?? '', {
+        signal, goalId: source.goalId, expectedRevision: source.goalRevision,
+        getGoalRevision: () => current() && store.isOpenTurnCheckpoint(source) ? source.goalRevision : undefined,
+        onPairedTools: (calls, results) => history.pair(calls, results),
+        onProviderFailure: () => { providerFailed = true; },
+      });
+      if (!store.finishTurnCheckpoint(source, 'completed')) throw new Error('goal-revision-conflict');
+      // This command is opted into minimal history; do not persist raw assistant text,
+      // tool arguments/results or traces via the ordinary command receipt either.
+      return { response: { stopReason: 'completed' }, trace: [] };
+    } catch {
+      const state = providerFailed && !signal.aborted ? history.serialize() : undefined;
+      let applied = false;
+      try { applied = store.finishTurnCheckpoint(source, state ? 'candidate' : 'held', state); }
+      catch { /* The open row remains a durable hold, never a candidate. */ }
+      if (session.turnCursor > 0 || state) throw new CheckpointTurnIncomplete(session.turnCursor, Boolean(state && applied));
+      throw new Error('model-checkpoint-failed');
+    }
+  }
+
+  private async runContinuation(input: ModelMessage | undefined, signal: AbortSignal, options: AgentRunOptions) {
+    const continuation = options.continuation!;
+    const history = continuation.current() ? continuation.claim() : undefined;
+    if (!history) throw new Error('model-continuation-unavailable');
+    const session = this.freshSession(options, true);
+    session.prepareContext();
+    session.history.replace(history);
+    try {
+      await session.run(input ?? '', {
+        signal, goalId: options.goalId, expectedRevision: options.goalRevision,
+        getGoalRevision: () => continuation.current() ? options.goalRevision : undefined,
+      });
+      return { response: { stopReason: 'completed' }, trace: [] };
+    } catch {
+      throw new Error('model-continuation-failed');
+    }
+  }
+
   /**
    * Canonical production path: one provider-neutral transcript, tool-result pairing,
    * write-tool replay ledger and goal-revision fencing all live in ProviderSession.
@@ -756,7 +830,10 @@ export class AgentLoop {
     this.canonicalQueue = new Promise<void>(resolve => { release = resolve; });
     await previous.catch(() => undefined);
     try {
-      if (signal?.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+      if (signal.aborted) throw new DOMException('The operation was aborted', 'AbortError');
+      if (options.continuation) return await this.runContinuation(messages.at(-1), signal, options);
+      if (options.checkpointKey && options.store?.hasTurnCheckpoint(options.checkpointKey)) throw new Error('model-turn-checkpoint-held');
+      if (options.checkpoint) return await this.runCheckpoint(messages.at(-1), signal, options);
       this.runContext = { goalId: options.goalId, goalRevision: options.goalRevision, owner: options.owner };
       // Preserve any earlier messages of this call (usually just the user turn) in canonical
       // history, then run the final message so ProviderSession owns the tool loop.

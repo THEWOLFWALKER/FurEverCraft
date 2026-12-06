@@ -40,7 +40,15 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - **恢复一个活动目标**：在新的回环实例给启动命令加 `--fixture-disconnect-on-walk 2`，attach 中输入 `goal set walk-test walk 0 3`。等待 status 确认夹具链路断开，输入 `recover`，对照 `goal show walk-test`、`executions` 和新位置。验证的是同一目标在新夹具连接上重新规划，不是恢复模型的半轮对话。attach 的 `disconnect` / `reconnect` 控制 SSE 订阅，不用于断开游戏链路。
 - **免服务的协议回放**：`npm run cli -- bridge --mode play-replay --input configs/java-26.3-play-replay.fixture.json`。检查报告标记 `synthetic`；得到候选锚点不等于真实位置，不会授权输入。固定知识样本另见[知识校验步骤](../knowledge/README.md)，校验无需向运行库发布。
 
-## 4. 失败时留下什么
+## 4. 显式模型续接（受限，非回环演示）
+
+这项能力需要文件数据库、稳定账号/世界范围、活动目标和配置好的 canonical provider。不要为演示开启模型网络；离线验证用注入 transport。正常 `message`、`recover` 和 scheduler wake 不会隐式续接。
+
+1. 在已连接的 attach 客户端使用 `checkpoint-message <goalId> <revision> <text>`。只有原轮完整执行了允许记录的工具、后续 provider 请求失败且返回 `unknown / model-turn-incomplete` 并带 `result.resumeEligible: true`，才保留该回执的 `requestId` 和 `payloadHash`。这不表示旧命令成功。
+2. 正常 `shutdown`，等待清理确认。若退出不确定或下次启动必须回收 stale owner lock，不尝试续接。用相同数据库重启、重新 attach，再用 `resume-message <goalId> <revision> <requestId> <payloadHash> <text>`。若允许，它发起新的只读 provider 决策，只返回固定完成状态。旧请求 ID 重放仍然只是原回执；它不会再次执行工具。
+3. 恢复只允许一次且不授权写入；目前仅记录确定的 `place_one` 与新鲜 `get_inventory` 配对，恢复轮仅允许 `get_inventory`。半对、未知结果、取消、非正常关闭、目标修订或 scope 改变不可续接。要放弃保留的旧修订，可用 `goal revise` 明确开始新计划；先核对世界事实，不要用新请求盲重试旧动作。
+
+## 5. 失败时留下什么
 
 记下 Git SHA、Node/ABI、入口/profile、是否内存库、触发命令、预期与实际、错误码、执行 ID、requestId（如有）及前后状态。标注哪个值来自输入接收端、哪个来自观测，哪个是 unknown。若只知道动作可能已派发，先保留回执，**不要重发来验证**。服务拒绝接管未正常关闭的库时，保留原库，不清锁、不伪造 clean。
 

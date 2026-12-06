@@ -397,7 +397,8 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       printJson(output, { commands: [
         'help', 'status', 'doctor', 'pair <code>',
         'goal show [id]', 'goal set <id> <text>', 'goal revise <id> <revision> <change>',
-        'message <text>', 'chat <text>', 'arm', 'disarm', 'pause', 'resume', 'recover', 'stop', 'save',
+        'message <text>', 'checkpoint-message <goalId> <revision> <text>', 'resume-message <goalId> <revision> <requestId> <payloadHash> <text>',
+        'chat <text>', 'arm', 'disarm', 'pause', 'resume', 'recover', 'stop', 'save',
         'cancel <executionId>', 'executions', 'effects [executionId]', 'events [cursor] [limit]',
         'places', 'provider', 'capabilities', 'config',
         'subscribe [cursor]', 'disconnect', 'reconnect', 'stream',
@@ -455,6 +456,17 @@ export async function runAttach(url: string, io: CliIo = {}, options: AttachOpti
       const revision = Number(rest[1]);
       if (!Number.isInteger(revision) || revision < 0) throw new Error('usage: goal revise <id> <revision> <change>');
       printJson(output, (await postCommand('goal.revise', { goalId: rest[0], expectedRevision: revision, change: rest.slice(2).join(' ') }, revision)).body);
+      return {};
+    }
+    if (verb === 'checkpoint-message' || verb === 'resume-message') {
+      const goalRevision = Number(rest[0]);
+      const resume = verb === 'resume-message';
+      const text = rest.slice(resume ? 3 : 1).join(' ');
+      if (!subverb || !/^\d+$/.test(rest[0] ?? '') || !Number.isSafeInteger(goalRevision) || !text.trim()
+        || (resume && (!rest[1] || !/^[a-f0-9]{64}$/.test(rest[2] ?? '')))) throw new Error('invalid-model-continuation-command');
+      printJson(output, (await postCommand('message', { text, goalId: subverb, goalRevision,
+        ...(resume ? { resume: { requestId: rest[1], payloadHash: rest[2] } } : { checkpoint: true }),
+      })).body);
       return {};
     }
     if (verb === 'message' || verb === 'chat') {

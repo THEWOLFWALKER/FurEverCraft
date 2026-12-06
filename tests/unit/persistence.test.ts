@@ -218,13 +218,53 @@ it('backs up WAL contents and rolls back interrupted v8 before reopening the sam
   } finally { writer.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
 });
 
+it('does not migrate a v8 diagnostic reader; a writer backs up and applies v9 exactly once', () => {
+  const file = tempDb();
+  try {
+    new SQLiteStore(file).close();
+    const old = new Database(file);
+    try { old.exec('DROP TABLE model_turn_checkpoints; DELETE FROM schema_migrations WHERE version=9'); }
+    finally { old.close(); }
+    const ro = new SQLiteStore(file, { readonly: true });
+    try {
+      expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toEqual({ version: 8 });
+      expect(ro.db.prepare("SELECT name FROM sqlite_master WHERE name='model_turn_checkpoints'").get()).toBeUndefined();
+    } finally { ro.close(); }
+    expect(fs.readdirSync(path.dirname(file)).some(name => name.includes('.backup-'))).toBe(false);
+    new SQLiteStore(file).close();
+    const writer = new SQLiteStore(file);
+    try { expect(writer.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations WHERE version=9').get()).toEqual({ count: 1 }); }
+    finally { writer.close(); }
+    expect(fs.readdirSync(path.dirname(file)).filter(name => name.includes('.backup-'))).toHaveLength(1);
+  } finally { fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+});
+
+it('fences late checkpoint writes by goal revision, owner and request identity', () => {
+  const store = new SQLiteStore(':memory:');
+  const scope = { serverProfileId: 'server', accountId: 'account', worldGenerationId: 'world', dimension: 'overworld', connectionEpoch: 'one', bodyEpoch: 'one' };
+  const old = { scopeKey: keyFor(scope), goalId: 'test', goalRevision: 1, owner: 'A', requestId: 'first', payloadHash: 'a'.repeat(64) };
+  const current = { ...old, goalRevision: 2, owner: 'B', requestId: 'next' };
+  try {
+    store.saveGoal({ goalId: 'test', revision: 1, status: 'active', text: '', context: scope });
+    expect(store.openTurnCheckpoint(old)).toBe(true);
+    expect(store.finishTurnCheckpoint({ ...old, owner: 'B' }, 'completed')).toBe(false);
+    store.saveGoal({ goalId: 'test', revision: 2, status: 'active', text: '', context: scope });
+    expect(store.finishTurnCheckpoint(old, 'candidate', '{}')).toBe(false);
+    expect(store.openTurnCheckpoint(current)).toBe(true);
+    expect(store.finishTurnCheckpoint({ ...current, payloadHash: 'b'.repeat(64) }, 'completed')).toBe(false);
+    expect(store.finishTurnCheckpoint(old, 'completed')).toBe(false);
+    expect(store.hasTurnCheckpoint(current)).toBe(true);
+    expect(store.finishTurnCheckpoint(current, 'completed')).toBe(true);
+  } finally { store.close(); }
+});
+
 describe('SQLiteStore W04 persistence', () => {
   it('fails closed on a database schema newer than this binary', () => {
     const file = tempDb();
     const db = new Database(file);
     try { db.exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (999, 'future');"); }
     finally { db.close(); }
-    expect(() => new SQLiteStore(file)).toThrow('database-schema-too-new:999>8');
+    expect(() => new SQLiteStore(file)).toThrow('database-schema-too-new:999>9');
     const probe = new Database(file, { readonly: true });
     try { expect(probe.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toEqual({ version: 999 }); }
     finally { probe.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
@@ -267,17 +307,17 @@ describe('SQLiteStore W04 persistence', () => {
     const ro = new SQLiteStore(file, { readonly: true });
     expect(ro.readonlyMode).toBe(true);
     expect(fs.statSync(file).mtimeMs).toBe(before.mtimeMs);
-    expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 8 });
+    expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 9 });
     ro.db.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true });
     expect(hashBefore.length).toBeGreaterThan(0);
   });
 
   it('reopening a v4 in-memory store leaves schema migration set stable', () => {
     const first = new SQLiteStore(':memory:');
-    expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 8 });
+    expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 9 });
     first.db.close();
     const second = new SQLiteStore(':memory:');
-    expect(second.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get()).toMatchObject({ count: 8 });
+    expect(second.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get()).toMatchObject({ count: 9 });
     second.db.close();
   });
   it('persists proposals, action receipts and pending effects across restart', () => {

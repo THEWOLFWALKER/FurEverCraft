@@ -16,14 +16,21 @@ export class EventHub {
     this.seq = BigInt(store?.getLatestCriticalSequence() ?? '0');
   }
   publish(kind: string, payload: unknown, durable = false, context: unknown = this.defaultContext) {
+    return this.stage(kind, payload, durable, context)();
+  }
+  /** Persist now, but notify only after the caller's synchronous transaction has committed.
+   * Discard the callback on rollback; no other events may be published in between. */
+  stage(kind: string, payload: unknown, durable = false, context: unknown = this.defaultContext): () => Event {
     const sequence = this.seq + 1n;
     const event: Event = { seq: sequence.toString(), eventId: nextId('event'), kind, payload: redact(payload), durable: durable && this.store !== undefined, context: redact(context) };
     if (event.durable) this.store!.addCriticalEvent(event);
-    this.seq = sequence;
-    this.events.push(event);
-    while (this.events.length > this.capacity) this.events.shift();
-    for (const subscriber of this.subscribers) { try { subscriber(event); } catch { /* isolate consumers */ } }
-    return event;
+    return () => {
+      this.seq = sequence;
+      this.events.push(event);
+      while (this.events.length > this.capacity) this.events.shift();
+      for (const subscriber of this.subscribers) { try { subscriber(event); } catch { /* isolate consumers */ } }
+      return event;
+    };
   }
   subscribe(listener: (event: Event) => void) { this.subscribers.add(listener); return () => this.subscribers.delete(listener); }
   /** Highest sequence assigned so far, including non-durable events. Used to build SSE snapshots. */

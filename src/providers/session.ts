@@ -36,6 +36,8 @@ export type ProviderSessionRunOptions = {
   /** Goal revision fixed when the user turn started. A changed revision fences old tool work. */
   expectedRevision?: number;
   getGoalRevision?: (goalId: string) => number | undefined;
+  onPairedTools?: (calls: ToolCall[], results: ReadonlyMap<string, unknown>) => void;
+  onProviderFailure?: () => void;
 };
 
 /** Raw provider tool-call ids are provenance; canonical history uses the internal id. */
@@ -204,13 +206,14 @@ export class ProviderSession {
     for (let turn = 0; turn < this.maxTurns; turn++) {
       requireCurrent();
       let response: ModelResponse;
+      const messages = this.requestMessages(options.goalId);
+      requireCurrent();
       try {
-        const messages = this.requestMessages(options.goalId);
-        requireCurrent();
         const request = this.modelProvider.complete(messages, this.tools, signal);
         response = await (signal ? raceAbort(request, signal) : request);
       } catch (error) {
-        if (signal?.aborted) throw abortError();
+        requireCurrent();
+        if (!isAbort(error)) options.onProviderFailure?.();
         throw error;
       }
       requireCurrent();
@@ -309,6 +312,7 @@ export class ProviderSession {
       if (this.turns.length > 128) this.turns.shift();
       requireCurrent();
       if (sawAbort) throw abortError();
+      options.onPairedTools?.(planned.map(plan => plan.call), results);
     }
     throw new ProviderError('provider-max-turns');
   }

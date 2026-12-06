@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 显式跨进程模型轮续接（基线 `f16a903`）：文件 SQLite v9 只存有限、已配对的工具证据，并按稳定 scope、活动目标修订、原回执 ID/hash 和 owner 校验。独立 Node/正式 HTTP+attach 证明旧请求仍为 `unknown`、重放不再派发；新 owner 发起独立只读决策，服务端拒绝新 ID 的重复写，fixture sink 只落一次。SQLite seal/commit 故障只发布已提交的 `unknown`；可检测的 stale-lock 交接无恢复资格，目标修订、pause/stop 后的迟到 provider 回包不完成恢复。Node 22.23.4 typecheck/build/diff-check 通过；单 worker 全套 104 文件、961 passed、14 skipped（Windows 平台条件），新增跨进程套件 24/24。仅注入 transport/sink，不恢复 opaque session，未验证真实游戏、原生输入或外部 provider。[跨进程续接证据](docs/superpowers/evidence/model-turn-checkpoint-f16a903.md)
+
 - **done-limited** · 用户测试与可分享报告（基线 `5e898cb`）：手册增加最小报告模板、独立运行与失败记录指引，明确禁止上传原库及旁车、trace、完整终端输出或配对凭据。Linux 真实 launcher 预检拒绝回归覆盖两份解压目录隔离、固定报告内容及不泄露凭据/路径哨兵；无产品代码改动。Node 22.23.4 定向 29/29、typecheck/build/diff-check 通过；未运行 Windows 或游戏、未重建包。[报告证据](docs/superpowers/evidence/shareable-offline-reports-5e898cb.md)
 
 - **done-limited / blocked-external** · Windows helper/OS input 与 body boundary 安全合同审计（基线 `cb2022e`）：allowOsInput/allowScreenCapture/upstream/auth 默认关闭；无 helper、错误 token/response、过期 lease、失焦、进程异常、watchdog/timeout、release/stop uncertain 均不得伪称输入成功或 clean cleanup。Helper 具备 request deadline、无 input 自动重试、request-id/epoch/generation/sequence/dedup、held-input replacement、release-before-shutdown；Bridge/Runtime 在不确定清理时撤 admission、保留 uncertain interlock/ownership，诊断脱敏。Node22 单 worker 53/53、typecheck/diff-check 通过；未运行真实 SendInput/桌面截图/Windows helper/游戏，原生行为 blocked-external。[Windows helper 证据](docs/superpowers/evidence/windows-helper-boundary-cb2022e.md)

@@ -8,6 +8,8 @@ import { redact } from '../diagnostics/redaction.js';
 import { collectDoctorReport, type DoctorOptions, type DoctorReport } from '../diagnostics/doctor.js';
 import { bodyStateFromObservation, legacyBodyStateView, matchesBodyObservation, type BodyStateView, type WorldObservation } from '../motor/contracts.js';
 import { ProviderTurnIncomplete } from '../providers/session.js';
+import { CheckpointTurnIncomplete } from '../agent/router.js';
+import { restoreCheckpoint } from '../providers/checkpoint.js';
 import {
   CancelPayloadSchema, ChatPayloadSchema, CommandRequestSchema, GoalRevisePayloadSchema, GoalSetPayloadSchema,
   MessagePayloadSchema, type CommandRequest, type CommandResult, type ProviderMetadata,
@@ -48,6 +50,16 @@ const lifecycleCommands = new Set<CommandRequest['command']>(['disarm', 'pause',
 
 export class ControlService {
   private paused = false;
+  private checkpointInvalidationFailed = false;
+  get modelCheckpointInvalidationFailed() { return this.checkpointInvalidationFailed; }
+  private invalidateModelCheckpoints(key?: import('../persistence/store.js').TurnCheckpointKey): boolean {
+    try { this.runtime.store.invalidateTurnCheckpoints(key); return true; }
+    catch {
+      this.checkpointInvalidationFailed = true;
+      this.runtime.poisonModelCheckpointInterlock();
+      return false;
+    }
+  }
   private pausing = false;
   private stopping = false;
   private quitting = false;
@@ -379,7 +391,7 @@ export class ControlService {
       this.releaseClaim(claimKey, payloadHash);
       return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'receipt-unavailable', payloadHash };
     }
-    const execution = this.execute(request, { scope, context, requestJsonHash, contextStatus });
+    const execution = this.execute(request, { scope, context, requestJsonHash, contextStatus, payloadHash });
     const settledRun = execution.then(() => undefined, () => undefined);
     this.activeRuns.set(claimKey, settledRun);
     const commit = (result: CommandResult) => {
@@ -417,7 +429,7 @@ export class ControlService {
       if (error instanceof ProviderTurnIncomplete) {
         return commit({
           requestId: request.requestId, command: request.command, state: 'unknown', code: 'model-turn-incomplete',
-          result: { toolTurnsCompleted: error.toolTurnsCompleted }, payloadHash,
+          result: { toolTurnsCompleted: error.toolTurnsCompleted, ...(error instanceof CheckpointTurnIncomplete && error.resumeEligible ? { resumeEligible: true } : {}) }, payloadHash,
         });
       }
       const message = error instanceof Error ? error.message : String(error);
@@ -431,7 +443,7 @@ export class ControlService {
     }
   }
 
-  private async execute(request: CommandRequest, receipt: { scope: string; context: BodyContext; requestJsonHash: string; contextStatus: string }): Promise<CommandResult> {
+  private async execute(request: CommandRequest, receipt: { scope: string; context: BodyContext; requestJsonHash: string; contextStatus: string; payloadHash: string }): Promise<CommandResult> {
     const claimKey = `${receipt.scope}:${request.requestId}`;
     const payload = request.payload;
     switch (request.command) {
@@ -476,8 +488,32 @@ export class ControlService {
         if (this.paused) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'paused', result: { queued: false }, payloadHash: '' };
         const goal = p.goalId ? this.scopedGoal(p.goalId) : undefined;
         if (p.goalId && !goal) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'goal-scope-mismatch', payloadHash: '' };
+        const store = this.runtime.store;
+        const scope = this.stableScopeRead();
+        const goalRevision = p.goalRevision ?? goal?.revision;
+        const checkpointKey = scope && p.goalId && goalRevision !== undefined
+          ? { scopeKey: scope.scopeKey, goalId: p.goalId, goalRevision } : undefined;
+        const owner = this.runtime.ownerId;
+        const fence = this.controlFence();
+        const current = () => {
+          const row = checkpointKey && store.getGoalScoped(checkpointKey.goalId, checkpointKey.scopeKey);
+          return Boolean(row?.status === 'active' && row.revision === goalRevision && !this.paused && !this.stopping
+            && !this.checkpointInvalidationFailed && this.controlFence() === fence && this.runtime.observationAvailable());
+        };
+        if (p.checkpoint || p.resume) {
+          if (!checkpointKey || !this.runtime.modelCheckpointDurable || !current()) throw new Error('model-continuation-unavailable');
+          this.runtime.enableModelCheckpointInterlock();
+        } else if (checkpointKey && store.hasTurnCheckpoint(checkpointKey)) throw new Error('model-turn-checkpoint-held');
+        const source = p.checkpoint && checkpointKey ? { ...checkpointKey, owner, requestId: request.requestId, payloadHash: receipt.payloadHash } : undefined;
+        const resume = p.resume;
+        const continuation = resume && checkpointKey ? { current, claim: () => {
+          let messages: ReturnType<typeof restoreCheckpoint>;
+          const claimed = store.claimTurnCheckpoint({ ...checkpointKey, owner, ...resume }, receipt.scope, this.runtime.modelResumeFromClean,
+            history => Boolean(messages = restoreCheckpoint(history)));
+          return claimed ? messages : undefined;
+        } } : undefined;
         const run = await this.runtime.loop.run([{ role: 'user', content: p.text }], undefined, this.abortSignal, {
-          goalId: p.goalId, goalRevision: p.goalRevision ?? goal?.revision, store: this.runtime.store, owner: this.runtime.ownerId,
+          goalId: p.goalId, goalRevision, store, owner, checkpointKey, checkpoint: source, checkpointCurrent: source ? current : undefined, continuation,
         });
         if (this.stopping) return { requestId: request.requestId, command: request.command, state: 'rejected', code: 'stopping', result: { queued: false }, payloadHash: '' };
         if (run.response.stopReason === 'goal-revision-conflict') return { requestId: request.requestId, command: request.command, state: 'conflict', code: 'goal-revision-conflict', result: run, payloadHash: '' };
@@ -489,6 +525,7 @@ export class ControlService {
         // Stop/quit is terminal: a later pause must not clear `stopping`, or a replay of resume
         // could reopen a runtime whose scheduler and body were already shut down.
         this.abortActive(); this.paused = true; this.pausing = true;
+        const retired = this.invalidateModelCheckpoints();
         // Pause reaches the real scheduler and skill lifecycle, not just a control flag.
         try { this.runtime.scheduler.pause(); } catch { /* scheduler already stopped */ }
         try { this.runtime.lifecycle.humanControl('pause'); } catch { /* lifecycle already terminal */ }
@@ -503,10 +540,10 @@ export class ControlService {
           ]);
         } finally { this.pausing = false; }
         const releaseUncertain = this.runtime.bridgeService?.status().shutdown.releaseUncertain === true;
-        const complete = settled && !releaseUncertain;
+        const complete = settled && !releaseUncertain && retired;
         this.runtime.session.events.publish('runtime.pausing', { settled, releaseUncertain }, true);
         return { requestId: request.requestId, command: request.command, state: complete ? 'terminal' : 'unknown',
-          ...(complete ? {} : { code: releaseUncertain ? 'input-release-unverified' : 'execution-settlement-timeout' }),
+          ...(complete ? {} : { code: !retired ? 'model-checkpoint-invalidation-failed' : releaseUncertain ? 'input-release-unverified' : 'execution-settlement-timeout' }),
           result: { paused: true, settled, releaseUncertain }, payloadHash: '' };
       }
       case 'resume': {
@@ -541,15 +578,29 @@ export class ControlService {
         if (this.stopping) { const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody(); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' }; }
         const fence = this.controlFence();
         this.abortActive(); this.stopping = true; this.paused = true; this.runtime.scheduler.close(); this.runtime.lifecycle.humanControl('stop');
+        const retired = this.invalidateModelCheckpoints();
         const body = await this.releaseBody();
         if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
         // Capture what was in flight: the aborted message receipt settles before the stop event is published.
         await this.settled(this.activeExcept(claimKey));
         if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
         const canceled = await this.cancelActiveExecutions();
-        this.runtime.session.events.publish('runtime.stopping', { reason: 'stop', canceled, body }, true); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' };
+        this.runtime.session.events.publish('runtime.stopping', { reason: 'stop', canceled, body }, true);
+        return { requestId: request.requestId, command: request.command, state: retired ? 'accepted' : 'unknown',
+          ...(!retired ? { code: 'model-checkpoint-invalidation-failed' } : {}), result: { stopping: true, canceled, body }, payloadHash: '' };
       }
-      case 'cancel': { const p = CancelPayloadSchema.parse(payload); const execution = this.runtime.store.getActionableExecution(p.executionId, this.runtime.bridge.context); if (execution?.executionId !== p.executionId) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'execution-not-found', payloadHash: '' }; const invoke = await this.runtime.router.invoke({ id: request.requestId, name: 'cancel_execution', arguments: JSON.stringify(p) }); const after = this.runtime.store.getExecutionById(execution.executionId); return { requestId: request.requestId, command: request.command, state: terminal.has(after?.status ?? '') ? 'terminal' : invoke.ok ? 'accepted' : 'unknown', code: invoke.ok ? undefined : invoke.error, result: after, payloadHash: '' }; }
+      case 'cancel': {
+        const p = CancelPayloadSchema.parse(payload);
+        const execution = this.runtime.store.getActionableExecution(p.executionId, this.runtime.bridge.context);
+        if (execution?.executionId !== p.executionId) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'execution-not-found', payloadHash: '' };
+        const goal = this.scopedGoal(execution.goalId);
+        const scope = this.stableScopeRead();
+        const retired = !goal || !scope || this.invalidateModelCheckpoints({ scopeKey: scope.scopeKey, goalId: execution.goalId, goalRevision: goal.revision });
+        const invoke = await this.runtime.router.invoke({ id: request.requestId, name: 'cancel_execution', arguments: JSON.stringify(p) });
+        const after = this.runtime.store.getExecutionById(execution.executionId);
+        return { requestId: request.requestId, command: request.command, state: !retired ? 'unknown' : terminal.has(after?.status ?? '') ? 'terminal' : invoke.ok ? 'accepted' : 'unknown',
+          code: !retired ? 'model-checkpoint-invalidation-failed' : invoke.ok ? undefined : invoke.error, result: after, payloadHash: '' };
+      }
       case 'save': { const checkpoint = { checkpointId: `runtime-${this.runtime.clock.now()}`, executionId: 'runtime', revision: (this.runtime.store.getLatestCheckpoint('runtime')?.revision ?? 0) + 1, payload: this.status() }; this.runtime.store.saveCheckpoint(checkpoint); return { requestId: request.requestId, command: request.command, state: 'terminal', result: checkpoint, payloadHash: '' }; }
       case 'quit': {
         if (this.quitting) return { requestId: request.requestId, command: request.command, state: 'accepted', code: 'shutdown-in-progress', payloadHash: '' };
@@ -566,7 +617,7 @@ export class ControlService {
         const envelope = (report: { complete: boolean; uncertain: string[] }): CommandResult => ({
           requestId: request.requestId, command: request.command, state: report.complete ? 'accepted' : 'unknown',
           ...(report.complete ? {} : { code: 'shutdown-unverified' }),
-          result: { stopping: true, canceled, body, cleanup: report.complete ? 'complete' : 'uncertain', uncertain: report.uncertain }, payloadHash,
+          result: { stopping: true, canceled, body, cleanup: report.complete ? 'complete' : 'uncertain', uncertain: report.uncertain, closed: report.complete }, payloadHash,
         });
         let receiptWritten = false;
         const report = await this.runtime.close(shutdown => {
@@ -574,8 +625,8 @@ export class ControlService {
           this.runtime.store.updateActionReceipt(receipt.scope, request.requestId, shutdown.complete ? 'completed' : 'unknown', durable.result, receipt.context, {
             code: durable.code, fullResult: durable, requestJsonHash: receipt.requestJsonHash, contextStatus: receipt.contextStatus,
           });
-          receiptWritten = true;
-          try { this.runtime.session.events.publish('control.quit', { requestId: request.requestId, state: durable.state, result: durable.result }, true); } catch { /* receipt already committed */ }
+          const notify = this.runtime.session.events.stage('control.quit', { requestId: request.requestId, state: durable.state, result: durable.result }, true);
+          return () => { receiptWritten = true; notify(); };
         }, body.error && body.error !== 'release-capability-unavailable' ? ['body-release-unverified'] : []);
         const result = envelope(receiptWritten ? report : {
           complete: false, uncertain: [...new Set([...report.uncertain, 'shutdown-receipt-unverified'])],
