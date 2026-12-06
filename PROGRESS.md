@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Knowledge importer/research evidence 边界审计（基线 `3f644a1`）：30-file manifest/recheck 与 3,344 coverage 仅作声明覆盖；raw local files 缺失时 30 files missing、imported counts null、facts=0、external sample `not-run`。错误 hash/manifest/recheck/缺引用、无 owner publish 均 fail-closed，不生成 verified release 或改运行库；验证与 publish/activation 合同实测。Node22 单 worker 31/31、typecheck/diff-check 通过，未下载/发布外部知识；未发现需产品修复的过度宣称或无效门禁。[Knowledge importer evidence](docs/superpowers/evidence/knowledge-importer-boundary.md)
+
 - **done-limited** · 候选观察 stale-age/epoch freshness 护栏复核（基线 `f5e181f`）：正式 ToolRouter/observer 路径已验证 current/non-gap、UTC age、body/connection epoch 和 exact scope 分层拒绝；stale/unknown 不降级为 false/成功，epoch 变化的 action settle 为 ambiguous，不能重放未知动作。确定性 fixtures 覆盖 fresh success、stale-age reject、epoch change、scope mismatch、reopen/取消边界；Node22 单 worker 86/86，typecheck/diff-check 通过。未做泛化重构，未碰 CAS/owner/doctor/browser/Windows/chat。[观察 freshness 证据](docs/superpowers/evidence/observation-freshness-review.md)
 
 - **done-limited** · Remember 目标版本 CAS（基线 `bd36e95`）：绑定目标的 remember place/scope 写入在同一 `BEGIN IMMEDIATE` 事务内校验 goal id+expected revision；第二 SQLite 连接先推进目标后，旧版本记点冲突且不写 place/index；无目标记点合同不变，未改变异步观察或 cancel execution 语义。Node22 定向 remember-admission/memory/integration 53/53、typecheck/diff-check 通过；覆盖为确定性第二连接 gate，不是运行中第二 writer 修改演示。[Remember CAS 证据](docs/superpowers/evidence/remember-goal-cas.md)
