@@ -34,7 +34,7 @@ class NoPickupAdapter extends SimulatedBodyAdapter {
   }
 }
 
-it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
+it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
   const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'quarry-fixture', accountId: 'offline-quarry', bodyEpoch: '1', connectionEpoch: '1', dimension: 'overworld' };
   const clock = new ManualClock();
   const world = new SparseVoxelWorld(context, { id: 'quarry-fixture', registryVersion: 'fixture', source: 'fixture', approximate: false });
@@ -52,6 +52,15 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence
   let placeAtEdit: ReturnType<SQLiteStore['findPlaceByScope']>;
   const anchorBlock = { x: 0, y: 0, z: 0 };
   const feedbacks: Array<{ id?: string; feedback: ToolFeedback }> = [];
+  function gate() {
+    let resolve!: () => void;
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  const atGatherGate = gate();
+  const releaseOldDecision = gate();
+  let oldRememberReturned = false;
+  const revisedText = 'Quarry complete; hold position and do not record the old anchor.';
   const motionBefore = adapter.counters.accepted;
   const observed: Record<string, ReturnType<typeof poseBlock>> = {};
   const dir = mkdtempSync(join(tmpdir(), 'fec-quarry-'));
@@ -66,7 +75,15 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence
       if (tool.tool_call_id) observed[tool.tool_call_id] = poseBlock(body.currentPose);
       if (!feedback.ok) return finish(`tool refused: ${tool.tool_call_id}: ${feedback.error}`);
       switch (tool.tool_call_id) {
-        case 'quarry-gather': return feedback.result?.outcome === 'confirmed' ? call('quarry-remember', 'remember_place', { placeId, payload: {} }) : finish('gather unconfirmed');
+        case 'quarry-gather': {
+          if (feedback.result?.outcome !== 'confirmed') return finish('gather unconfirmed');
+          if (mode === 'revised-after-gather') {
+            atGatherGate.resolve();
+            await releaseOldDecision.promise;
+            oldRememberReturned = true;
+          }
+          return call('quarry-remember', 'remember_place', { placeId, payload: {} });
+        }
         case 'quarry-remember': return feedback.result?.verificationStatus === 'verified' && feedback.result.payload ? call('quarry-away', 'start_skill', { skill: 'navigate_to', ...away }) : finish('anchor unverified');
         case 'quarry-away': {
           if (feedback.result?.outcome !== 'confirmed') return finish('departure unconfirmed');
@@ -88,25 +105,45 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence
     expect(runtime.canonicalProviderPath).toBe(true);
     await runtime.start();
     const url = await server.listen({ port: 0, host: '127.0.0.1' });
-    async function command(requestId: string, command: string, payload: object) {
-      const response = await fetch(`${url}/api/v1/commands`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId, command, payload }), signal: AbortSignal.timeout(10_000) });
+    async function command(requestId: string, command: string, payload: object, expectedRevision?: number) {
+      const response = await fetch(`${url}/api/v1/commands`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId, command, payload, expectedRevision }), signal: AbortSignal.timeout(5_000) });
       return { status: response.status, body: await response.json() as { state: string; result?: { revision?: number; response?: { text?: string } } } };
     }
     // Wait for the scheduler to settle its own model turn, not for the command receipt alone.
     let settle!: () => void;
     const woke = new Promise<void>(resolve => { settle = resolve; });
     const unsubscribe = runtime.session.events.subscribe(event => {
+      if (mode === 'revised-after-gather') {
+        if (oldRememberReturned && ['scheduler.woke', 'scheduler.stale-wake', 'scheduler.wake-failed'].includes(event.kind)) settle();
+        return;
+      }
       const finalTool = mode === 'no-pickup' ? 'quarry-gather' : 'quarry-return';
       if (event.kind === 'scheduler.woke' && feedbacks.at(-1)?.id === finalTool) settle();
     });
-    const goal = await command('quarry-goal', 'goal.set', { goalId, status: 'active', text: 'Gather one coal ore, remember the quarry, walk away, and return to it.' });
-    expect(goal).toMatchObject({ status: 200, body: { state: 'terminal', result: { revision: expect.any(Number) } } });
     let deadline: NodeJS.Timeout | undefined;
+    let revisedRevision: number | undefined;
+    let effectsBeforeEdit: ReturnType<SQLiteStore['listEffects']> | undefined;
+    let poseBeforeRevision: ReturnType<typeof poseBlock> | undefined;
     try {
-      await Promise.race([woke, new Promise<never>((_, reject) => {
-        deadline = setTimeout(() => reject(new Error('goal did not settle a quarry turn')), 5000);
-      })]);
-    } finally { clearTimeout(deadline); unsubscribe(); }
+      const goal = await command('quarry-goal', 'goal.set', { goalId, status: 'active', text: 'Gather one coal ore, remember the quarry, walk away, and return to it.' });
+      expect(goal).toMatchObject({ status: 200, body: { state: 'terminal', result: { revision: expect.any(Number) } } });
+      const limit = new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => reject(new Error('goal did not settle the expected quarry checkpoint')), 5000);
+      });
+      if (mode === 'revised-after-gather') {
+        await Promise.race([atGatherGate.promise, limit]);
+        expect(adapter.inventory).toBe(1);
+        effectsBeforeEdit = runtime.store.listEffects();
+        expect(effectsBeforeEdit).toEqual([expect.objectContaining({ status: 'confirmed' })]);
+        poseBeforeRevision = poseBlock(body.currentPose);
+        const revision = goal.body.result!.revision!;
+        revisedRevision = revision + 1;
+        const revisionResponse = await command('quarry-revision', 'goal.set', { goalId, status: 'paused', text: revisedText }, revision);
+        expect(revisionResponse).toMatchObject({ status: 200, body: { state: 'terminal', result: { revision: revisedRevision, status: 'paused', spec: { text: revisedText } } } });
+        releaseOldDecision.resolve();
+      }
+      await Promise.race([woke, limit]);
+    } finally { releaseOldDecision.resolve(); clearTimeout(deadline); unsubscribe(); }
     expect(world.get(ore).cell).toBe('free');
     const anchor = observed['quarry-remember'];
     const executions = runtime.control.executions();
@@ -117,6 +154,15 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence
       expect(adapter.counters.accepted).toBe(motionBefore);
       expect(runtime.store.listEffects(executions[0]!.executionId)).toEqual([expect.objectContaining({ status: 'partial' })]);
       expect(runtime.memory.querySpatial({ scope: runtime.memoryScope }).items).toEqual([]);
+    } else if (mode === 'revised-after-gather') {
+      expect(oldRememberReturned).toBe(true);
+      expect(feedbacks.map(item => item.id)).toEqual(['quarry-gather']);
+      expect(executions).toEqual([expect.objectContaining({ goalId, skillId: 'gather_blocks', status: 'succeeded' })]);
+      expect(runtime.store.listEffects()).toEqual(effectsBeforeEdit);
+      expect(runtime.memory.querySpatial({ scope: runtime.memoryScope }).items).toEqual([]);
+      expect(poseBlock(body.currentPose)).toEqual(poseBeforeRevision);
+      expect(adapter.counters.accepted).toBe(motionBefore);
+      expect(adapter.inventory).toBe(1);
     } else {
       expect(executions.map(row => [row.goalId, row.skillId, row.status]).sort()).toEqual([
         [goalId, 'gather_blocks', 'succeeded'], [goalId, 'navigate_to', 'succeeded'], [goalId, 'return_to_place', mode === 'blocked-anchor' ? 'suspended' : 'succeeded'],
@@ -143,7 +189,11 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence
         expect(place).toBeUndefined();
         expect(persisted.listEffects(executions[0]!.executionId)).toEqual([expect.objectContaining({ status: 'partial' })]);
       }
-      else expect(place).toMatchObject({ payload: anchor, verificationStatus: 'verified', provenance: { source: 'simulated', evidenceRef: expect.stringMatching(/^simulated:/) } });
+      else if (mode === 'revised-after-gather') {
+        expect(place).toBeUndefined();
+        expect(persisted.getGoal(goalId)).toMatchObject({ revision: revisedRevision, status: 'paused', spec: { text: revisedText } });
+        expect(persisted.listEffects()).toEqual(effectsBeforeEdit);
+      } else expect(place).toMatchObject({ payload: anchor, verificationStatus: 'verified', provenance: { source: 'simulated', evidenceRef: expect.stringMatching(/^simulated:/) } });
       if (mode === 'blocked-anchor') expect(place).toEqual(placeAtEdit);
       expect(persisted.findPlaceByScope(placeId, { ...scope, accountId: 'other-account' })).toBeUndefined();
     } finally { persisted.close(); }
