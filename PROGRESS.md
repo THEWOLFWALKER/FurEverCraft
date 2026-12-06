@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Agent provider/network gate 与能力矩阵 truthful boundary 审计（基线 `6a77a98`）：默认 network off；无 provider 的 allowModelNetwork、禁用 gate 的 provider、缺 key/model、client-offline/loopback 非本地组合均拒绝；injected transport/simulated 只报 fixture/offline，不冒充 live network。provider/status/capabilities/CLI 报告矩阵无误报。Node22 单 worker 65/65、typecheck/diff-check 通过；未调用外部模型/网络，未发现产品缺陷。[Provider gate 证据](docs/superpowers/evidence/provider-network-gate.md)
+
 - **done-limited** · Active goal 自动续跑/paused scheduler wake 与 interlock 安全重启审计（基线 `441bdcf`）：正式 GoalManager/TaskScheduler 仅选择当前 resolved scope 的 active goal；paused/unresolved/foreign goal 不唤醒，wake coalescing 与 generation stale-wake 保护保留。Runtime 启动 owner→SQLite 前置检查，非 clean interlock 拒绝，pending receipt 先恢复；clean shutdown 写 clean 并释放锁，uncertain 保留 owner 防并发接管。Node22 单 worker 45/45、typecheck/diff-check 通过；未使用游戏或付费 API，未发现产品缺陷。[Active scheduler/interlock 证据](docs/superpowers/evidence/active-goal-scheduler-interlock.md)
 
 - **done-limited** · ActionGateway/EffectCoordinator accepted→prepared→dispatched→confirmed/unknown 与迟到回执审计（基线 `bdd244e`）：正式 skills/quarry HTTP/ledger/recovery 已验证 accepted 不等 effect confirmed；prepared 未过 dispatch barrier 不确认；unknown/ambiguous/cancel/timeout 不提升为 confirmed；scope/epoch/gap 观察不绑定时保持 unknown/ambiguous；迟到 confirmed 以旧 revision 被 CAS 拒绝且不重放。新增 late-receipt regression；Node22 单 worker 102/102、typecheck/diff-check 通过，未用真实游戏或外部 provider，未需产品修复。[Action ledger 证据](docs/superpowers/evidence/action-gateway-ledger.md)
