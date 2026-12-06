@@ -96,6 +96,8 @@ h1 { font-size: clamp(28px, 3.5vw, 36px); line-height: 1.2; font-weight: 650; le
 .app-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 24px; padding: 5px; background: #e8f0f8; border: 1px solid var(--border-soft); border-radius: 14px; width: fit-content; max-width: 100%; }
 .app-tabs button { min-height: 40px; padding: 8px 18px; border-radius: 10px; font-size: 12px; border-color: transparent; background: transparent; color: var(--text-secondary); }
 .app-tabs button[aria-pressed="true"] { background: var(--surface); border-color: var(--border-soft); color: var(--primary); box-shadow: 0 2px 5px #365b7e09; }
+/* Keep the selected tab's light surface instead of the filled primary-button hover. */
+.app-tabs button[aria-pressed="true"]:hover:not(:disabled) { background: var(--surface); }
 .grid > *, .panel, main, .row, .kv-row { min-width: 0; }
 .overview-grid { align-items: start; }
 .panel {

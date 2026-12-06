@@ -2,6 +2,8 @@
 
 ## 2026-12-06：恢复点（文档核对基线 `41c7729`）
 
+- **done-limited** · 新授权下使用已安装的 headless Chromium 验证本地合成夹具：初次通过正式 E2E 单 worker 3/3，包括未解析 scope 的正确拒绝、有效 scope 的操作流与 CLI 单所有者；修复选中标签 hover 对比后单 worker 4/4。360/768/1024 实测页面未横溢，选中标签悬停文字对比由 1.14:1 提升至 5.08:1。结果仅限本地 Chromium，未测真实游戏、其他浏览器或全页面无障碍，历史 `not-run` 不回填。[本地浏览器验收](docs/superpowers/evidence/local-browser-acceptance.md) · [标签对比度回归](docs/superpowers/evidence/web-tab-contrast.md)。
+
 - **done-limited** · Windows x64 RC2 仅限项目授权的内部测试，不公开分发；**RC1 禁用，不要运行或转发**。RC2 来自固定提交 `9d2df8f801d5bf02aa360294334a245f79723824`，不是当前 HEAD 构建；整包 71,139,360 字节，SHA-256 `7ce35d8a88a29817dcba1505c344cdee02da524aef09730229c8086c4e82c4c5`。本次只读复核整包哈希、8,203 个唯一条目及 CRC、提交中的 lock/launcher/CMD/README 与包内 native/309 个 dist 哈希。既有 [Linux 验证](packaging/windows-offline/rc2-verification.md)不等于 Windows 验收；真实 Windows 双击、SQLite 加载、Defender/组织策略与断网运行均未跑。见 [Windows 使用与来源说明](docs/user-testing/windows-offline.md)。
 - **done-limited** · 聊天 `accepted ≠ 已送达`：正式 `chat`/`message` 工具链只认受信 adapter 提供的同 commandId、允许来源和有效观察序号；缺证落 ambiguous，不当作未派发，同一请求重开回放只派发一次。回环两次同文使用不同命令及递增观察帧；只证明合成回环/模拟 sink，不证明真实客户端或其他玩家收到。Demo 明确未测未知送达恢复。Node 22 单 worker 5 文件 66/66，含旧 trace 的未解析 scoped status 与独立 store 零计数前提修正；typecheck 通过。此处为聊天包的独立验证；当前整合结果见下方 doctor 记录。[聊天送达证据](docs/superpowers/evidence/chat-delivery-observation.md) · [维护性复盘与交接](docs/superpowers/evidence/maintainability-checkpoint.md)。
 
