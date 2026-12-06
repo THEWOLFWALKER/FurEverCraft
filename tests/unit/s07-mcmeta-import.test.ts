@@ -192,19 +192,19 @@ describe('S07 mcmeta importer', () => {
     } finally { cleanup(); }
   });
 
-  it('documents the committed 18-sample manifest as not-run when raw samples are absent', () => {
+  it('documents the committed 30-file sample subset as not-run when raw samples are absent', () => {
     const manifest = JSON.parse(readFileSync('docs/research/26.3-evidence-manifest.json', 'utf8'));
-    const recheck = JSON.parse(readFileSync('docs/research/26.3-evidence-recheck-2026-10-24.json', 'utf8'));
+    const recheck = JSON.parse(readFileSync('docs/research/26.3-evidence-recheck-2026-11-24.json', 'utf8'));
     const parsed = parseResearchManifest(manifest, recheck);
     expect(parsed.ok).toBe(true);
     if (!parsed.ok) return;
-    expect(parsed.info.entries).toHaveLength(18);
+    expect(parsed.info.entries).toHaveLength(30);
     expect(parsed.info.target).toMatchObject({ edition: 'java', version: '26.3', protocol: 777, dataVersion: 5023 });
     const empty = mkdtempSync(join(tmpdir(), 'furecraft-mcmeta-empty-'));
     try {
       const result = importMcmetaDirectory({ rootDir: empty, manifest, recheck });
       expect(result.status).toBe('failed');
-      expect(result.integrity).toMatchObject({ filesDiscovered: 18, filesChecked: 0, filesMissing: 18 });
+      expect(result.integrity).toMatchObject({ filesDiscovered: 30, filesChecked: 0, filesMissing: 30 });
       expect(result.coverage.discovered).toMatchObject({ recipeFiles: 2042, tagFiles: 883, lootTableFiles: 1447, itemRegistryItems: 1658, itemComponentItems: 1658 });
       // Unknown import counts are null, never zero.
       expect(Object.values(result.coverage.imported).every(count => count === null)).toBe(true);
