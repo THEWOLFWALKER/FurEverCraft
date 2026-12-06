@@ -1,5 +1,9 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-12-06：受限 26.3 知识库子集
+
+- **done-limited** · 基于固定 mcmeta commit、immutable URL 和 SHA-256 清单抓取并校验 30 个 JSON 样本（manifest 18 项 + 独立 recheck 补充 12 项），Node 22 下 importer 验证 `filesChecked=30, missing=0, mismatched=0, parseFailures=0`，生成 3344 条 partial facts 的 validated release（未写入默认 SQLite）。[使用说明](docs/knowledge/README.md)与可复现抓取脚本 `scripts/fetch-mcmeta-26.3-subset.mjs` 已记录来源和限制：这不是完整 26.3 知识库，不证明实时世界、碰撞、库存、工具耐久或采石可达性；缺少引用保持 unknown。
+
 ## 2026-12-06：P0 正式只读身体接线审查
 
 - **blocked-external** · 正式 `client-offline` 仍是 fail-closed 诊断入口：候选 observer 只生成 `synthetic`、`controlEligible=false` 的投影；返回的 body position/inventory/snapshot/input 均不可用，`observationReady=false`，缺少经核实的 Java 26.3 协议/registry、完整 passive observer 帧和物理确认。本批禁止连接真实客户端/服务器、下载资产或执行真实输入，因此不能把 loopback-player、synthetic candidate 或 3D fixture 计作生产身体链。

@@ -1,0 +1,221 @@
+{
+  "source": "misode/mcmeta",
+  "sourceVersion": "26.3",
+  "commits": [
+    "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+    "d96c75fec200c4580dd75e033a76341521165461",
+    "2240df2376509bfaf12becbb36e156e29f8ecb4d"
+  ],
+  "entries": [
+    {
+      "path": "version.json",
+      "sha256": "88bec449ce0f0d2eae011c004bd0f6f0c2487111759bf7773f5231e7257a1f67",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/version.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "pack.mcmeta",
+      "sha256": "445e02cadfc0787dd57826f4ff234c14247d337db9d4b8782df65621477f6b9f",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/pack.mcmeta",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/chest.json",
+      "sha256": "a2138509c2a81236a271552e7249643bc1b251779a3284a64036b15d40859f2d",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/chest.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/oak_button.json",
+      "sha256": "a0576d800d960f25439255eea2d4801f65917119f259d8c5f5b0389ae7df8324",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/oak_button.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/yellow_dye_from_dandelion.json",
+      "sha256": "4728bf94b3a518ea7c1b79ede2a30680bcd722d6c91a4edcd200e79dfff8fea1",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/yellow_dye_from_dandelion.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/baked_potato.json",
+      "sha256": "4956343d57cc9fb0e6a361b335981e0f6e1788aa5bd5016609ac167bf222d13f",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/baked_potato.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/poplar_planks.json",
+      "sha256": "f660edc7c9a6c8e5035fec710dc4157811daa19127779ef1b4fd318ecc7be288",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/poplar_planks.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/straw_bed.json",
+      "sha256": "26e1f130797a95ebeb585f41aab62b3d3c9fd4107b2514ac060317cc7d823785",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/straw_bed.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/mushroom_stew.json",
+      "sha256": "c742a6108eca2da160f10f067fab227d719a641aa845ef094a6d791b19af676e",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/mushroom_stew.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/recipe/white_cushion.json",
+      "sha256": "d47e69d68e2757eb191905798a0658cd2bcb27888ec2ca095bbc9befaf9ef3b1",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/recipe/white_cushion.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/tags/item/logs.json",
+      "sha256": "439a696d433df1387db440b32017d1ae9a5b1ffad9ffce5d5c9cdc3a02b29484",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/tags/item/logs_that_burn.json",
+      "sha256": "6697c4380b98c6d240f59ba291974c61067e6e4e45bce4464ed7a0a15c333b93",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/logs_that_burn.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/tags/item/poplar_logs.json",
+      "sha256": "9f2c1c5cf9a53e7cb2d21dc770b4c10c1bde4fefe5c2c46e1c3d95b53b69e968",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/poplar_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/tags/item/mushrooms.json",
+      "sha256": "4416eaf0cb32ddf49c68f18e52ca63860af853c46fcc2dffe3669b65b2582180",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/mushrooms.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/loot_table/blocks/oak_leaves.json",
+      "sha256": "e1c58772bb83cb72bda1638ac2b3aa8d217d04dafeb25c023e05d3ea2fea8983",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/loot_table/blocks/oak_leaves.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "data/minecraft/predicate/tool/can_shear.json",
+      "sha256": "df7789475f06b2749d5ed2abed03d338aab91b52ffa0f21c5d5c7086d7128868",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/predicate/tool/can_shear.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "data"
+    },
+    {
+      "path": "item_components/data.json",
+      "sha256": "6f55ec3af4a0876988a2a10479200a7da8472d28875a774f2c0e51fe14ecb482",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/d96c75fec200c4580dd75e033a76341521165461/item_components/data.json",
+      "commit": "d96c75fec200c4580dd75e033a76341521165461",
+      "branch_kind": "summary"
+    },
+    {
+      "path": "item/data.json",
+      "sha256": "9c564cecf0358caaaa03e5b6501174a2879331e86d2820e2c475a24465f2f9cc",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/2240df2376509bfaf12becbb36e156e29f8ecb4d/item/data.json",
+      "commit": "2240df2376509bfaf12becbb36e156e29f8ecb4d",
+      "branch_kind": "registries"
+    },
+    {
+      "path": "data/minecraft/predicate/tool/can_silk_touch.json",
+      "sha256": "00bcd845091707afaafe07803a1ed67a625dfb4bedf211d5a69fe2bfa3b8b4d0",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/predicate/tool/can_silk_touch.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/acacia_logs.json",
+      "sha256": "a3fe4062ef8bb3451c897eb79914295a11f65798067f46125973c6fcbc38cd4a",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/acacia_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/birch_logs.json",
+      "sha256": "2a11ab5f2ebe93d1711c665f111b5ff2d64506a6df2a3fc74c0052ebefa18430",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/birch_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/cherry_logs.json",
+      "sha256": "651f86e2ab999dcd89ca1bdf2e0cf8ed532b15e65d6a71bb6ea4dda59ebcc49e",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/cherry_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/crimson_stems.json",
+      "sha256": "d8a1ace15b4c981ad4e454dc064c7551e31f40430c93efadca268a008bcf8fbd",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/crimson_stems.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/dark_oak_logs.json",
+      "sha256": "482327a22a5acf4dcd54076ae08ef869c3a05b4ebc3c41eec4349c1c0af8fc6d",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/dark_oak_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/jungle_logs.json",
+      "sha256": "4ae9b365f5d403065b424f54a80018da98fbc73dd9b21564dca5a0ed77e89f2d",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/jungle_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/mangrove_logs.json",
+      "sha256": "0e314f82ca811b358eac141f3fd65b5f886ca1de9a5055a370901118c4096f1e",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/mangrove_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/oak_logs.json",
+      "sha256": "939819db71415f16498a0f19ab34e80c9cd60e08a507b31f60d49762575613e0",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/oak_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/pale_oak_logs.json",
+      "sha256": "272aa7c38e04ab5616d8b70bd319fb7867fa9fa54ca4f815f338ba22084268ac",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/pale_oak_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/spruce_logs.json",
+      "sha256": "129c6d79945e1bc246fb8ff32b8a6848035c6ba63f0a6d65c18adfbd41111307",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/spruce_logs.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    },
+    {
+      "path": "data/minecraft/tags/item/warped_stems.json",
+      "sha256": "7515406d2b3d3f41697dc6b31579d2750730de34638196df3b9ba1618e3afbaa",
+      "immutable_url": "https://github.com/misode/mcmeta/blob/538b2b167248c648b2198f2c0d56eced10dfc0cf/data/minecraft/tags/item/warped_stems.json",
+      "commit": "538b2b167248c648b2198f2c0d56eced10dfc0cf",
+      "branch_kind": "unknown"
+    }
+  ]
+}
