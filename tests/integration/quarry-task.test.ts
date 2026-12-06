@@ -34,7 +34,7 @@ class NoPickupAdapter extends SimulatedBodyAdapter {
   }
 }
 
-it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
+it.each(['pickup', 'no-pickup', 'blocked-anchor'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
   const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'quarry-fixture', accountId: 'offline-quarry', bodyEpoch: '1', connectionEpoch: '1', dimension: 'overworld' };
   const clock = new ManualClock();
   const world = new SparseVoxelWorld(context, { id: 'quarry-fixture', registryVersion: 'fixture', source: 'fixture', approximate: false });
@@ -45,9 +45,12 @@ it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scope
   const ore = { x: 1, y: 0, z: 0 };
   world.setBlock(ore, 'full_cube', 'coal_ore');
   const body = new SimulatedBody(context, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0 } });
-  const adapter = mode === 'pickup'
-    ? new SimulatedBodyAdapter(body, world, clock, { tickMs: 20, observationRadius: 16 })
-    : new NoPickupAdapter(body, world, clock);
+  const adapter = mode === 'no-pickup'
+    ? new NoPickupAdapter(body, world, clock)
+    : new SimulatedBodyAdapter(body, world, clock, { tickMs: 20, observationRadius: 16 });
+  let motionAtEdit: number | undefined;
+  let placeAtEdit: ReturnType<SQLiteStore['findPlaceByScope']>;
+  const anchorBlock = { x: 0, y: 0, z: 0 };
   const feedbacks: Array<{ id?: string; feedback: ToolFeedback }> = [];
   const motionBefore = adapter.counters.accepted;
   const observed: Record<string, ReturnType<typeof poseBlock>> = {};
@@ -65,7 +68,16 @@ it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scope
       switch (tool.tool_call_id) {
         case 'quarry-gather': return feedback.result?.outcome === 'confirmed' ? call('quarry-remember', 'remember_place', { placeId, payload: {} }) : finish('gather unconfirmed');
         case 'quarry-remember': return feedback.result?.verificationStatus === 'verified' && feedback.result.payload ? call('quarry-away', 'start_skill', { skill: 'navigate_to', ...away }) : finish('anchor unverified');
-        case 'quarry-away': return feedback.result?.outcome === 'confirmed' ? call('quarry-return', 'start_skill', { skill: 'return_to_place', placeId }) : finish('departure unconfirmed');
+        case 'quarry-away': {
+          if (feedback.result?.outcome !== 'confirmed') return finish('departure unconfirmed');
+          if (mode === 'blocked-anchor') {
+            // External edit at the transport boundary, after the independent body left.
+            motionAtEdit = adapter.counters.accepted;
+            placeAtEdit = runtime.store.findPlaceByScope(placeId, runtime.memoryScope);
+            world.setBlock(anchorBlock, 'full_cube', 'stone');
+          }
+          return call('quarry-return', 'start_skill', { skill: 'return_to_place', placeId });
+        }
         case 'quarry-return': return finish(feedback.result?.outcome === 'confirmed' ? 'quarry task complete' : 'return unconfirmed');
         default: return finish('unexpected tool result');
       }
@@ -84,7 +96,8 @@ it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scope
     let settle!: () => void;
     const woke = new Promise<void>(resolve => { settle = resolve; });
     const unsubscribe = runtime.session.events.subscribe(event => {
-      if (event.kind === 'scheduler.woke' && feedbacks.length) settle();
+      const finalTool = mode === 'no-pickup' ? 'quarry-gather' : 'quarry-return';
+      if (event.kind === 'scheduler.woke' && feedbacks.at(-1)?.id === finalTool) settle();
     });
     const goal = await command('quarry-goal', 'goal.set', { goalId, status: 'active', text: 'Gather one coal ore, remember the quarry, walk away, and return to it.' });
     expect(goal).toMatchObject({ status: 200, body: { state: 'terminal', result: { revision: expect.any(Number) } } });
@@ -106,13 +119,19 @@ it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scope
       expect(runtime.memory.querySpatial({ scope: runtime.memoryScope }).items).toEqual([]);
     } else {
       expect(executions.map(row => [row.goalId, row.skillId, row.status]).sort()).toEqual([
-        [goalId, 'gather_blocks', 'succeeded'], [goalId, 'navigate_to', 'succeeded'], [goalId, 'return_to_place', 'succeeded'],
+        [goalId, 'gather_blocks', 'succeeded'], [goalId, 'navigate_to', 'succeeded'], [goalId, 'return_to_place', mode === 'blocked-anchor' ? 'suspended' : 'succeeded'],
       ]);
       expect(adapter.inventory).toBe(1);
       expect(anchor).toEqual({ x: 0, y: 0, z: 0 });
       expect(observed['quarry-away']).toEqual(away);
       expect(observed['quarry-away']).not.toEqual(anchor);
-      expect(poseBlock(body.currentPose)).toEqual(anchor);
+      if (mode === 'blocked-anchor') {
+        expect(world.get(anchorBlock).cell).toBe('blocked');
+        expect(feedbacks.at(-1)).toMatchObject({ id: 'quarry-return', feedback: { ok: false, result: { status: 'suspended' } } });
+        expect(poseBlock(body.currentPose)).toEqual(away);
+        expect(adapter.counters.accepted).toBe(motionAtEdit);
+        expect(placeAtEdit).toMatchObject({ verificationStatus: 'verified', payload: anchor });
+      } else expect(poseBlock(body.currentPose)).toEqual(anchor);
     }
     const scope = runtime.memoryScope;
     await server.close();
@@ -125,6 +144,7 @@ it.each(['pickup', 'no-pickup'] as const)('handles %s evidence through one scope
         expect(persisted.listEffects(executions[0]!.executionId)).toEqual([expect.objectContaining({ status: 'partial' })]);
       }
       else expect(place).toMatchObject({ payload: anchor, verificationStatus: 'verified', provenance: { source: 'simulated', evidenceRef: expect.stringMatching(/^simulated:/) } });
+      if (mode === 'blocked-anchor') expect(place).toEqual(placeAtEdit);
       expect(persisted.findPlaceByScope(placeId, { ...scope, accountId: 'other-account' })).toBeUndefined();
     } finally { persisted.close(); }
   } finally {
