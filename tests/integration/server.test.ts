@@ -6,6 +6,10 @@ import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { createControlServer } from '../../src/server/index.js';
 import { ScriptedModelProvider } from '../../src/providers/scripted/index.js';
+import { ManualClock, type BodyContext } from '../../src/contracts/index.js';
+import { SparseVoxelWorld } from '../../src/motor/geometry.js';
+import { SimulatedBody } from '../../src/fixtures/simulated-body.js';
+import { SimulatedBodyAdapter } from '../../src/fixtures/body-adapter.js';
 
 const openServers: Array<{ close: () => Promise<void> }> = [];
 
@@ -58,6 +62,15 @@ describe('control server offline integration', () => {
       await close();
     } finally { runtime.close(); }
   });
+  it('runs a scripted 3D skill through loopback HTTP commands', async () => {
+    const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'http-world', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld', accountId: 'http-3d' };
+    const clock = new ManualClock(); const world = new SparseVoxelWorld(context, { id: 'http-fixture', registryVersion: 'v1', source: 'fixture', approximate: false });
+    for (let x = -2; x <= 8; x++) for (let z = -2; z <= 8; z++) { world.setBlock({ x, y: -1, z }, 'full_cube', 'stone'); for (let y = 0; y <= 4; y++) world.setAir({ x, y, z }); }
+    const body = new SimulatedBody(context, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0 } }); const adapter = new SimulatedBodyAdapter(body, world, clock, { tickMs: 1, observationRadius: 16 });
+    const runtime = createRuntime({ profile: 'simulated-3d', bridge: new FakeClientBridge(16, { context }), bodyAdapter: adapter, provider: new ScriptedModelProvider([{ stopReason: 'tool_calls', toolCalls: [{ id: 'nav-http', name: 'start_skill', arguments: JSON.stringify({ skill: 'navigate_to', x: 2, y: 0, z: 2 }) }] }, { stopReason: 'end_turn', text: 'moved' }]) });
+    try { const server = createControlServer(runtime); const { baseUrl, close } = await listen(server); await runtime.start(); const post = (body: unknown) => fetch(`${baseUrl}/api/v1/commands`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); const response = await jsonResponse(await post({ requestId: 'http-message-3d', command: 'message', payload: { text: 'go there' } })); expect(response.body).toMatchObject({ state: 'terminal' }); expect(runtime.control.executions()).toEqual([expect.objectContaining({ status: 'succeeded' })]); expect(body.currentPose.x).toBeGreaterThan(1.5); expect(body.currentPose.z).toBeGreaterThan(1.5); await close(); } finally { await runtime.close(); }
+  });
+
   it('serves JSON routes and a JSON 404', async () => {
     const runtime = createRuntime();
     try {
