@@ -311,6 +311,7 @@ export type KnowledgeServiceOptions = {
   /** Current trusted scope, resolved per call. Model tool arguments never reach this. */
   scopeProvider?: () => unknown;
   trustedScope?: unknown;
+  maxCacheEntries?: number;
 };
 /** Bounded queries over one fixed knowledge release. Rules and examples are separate namespaces. */
 export class KnowledgeService {
@@ -321,6 +322,7 @@ export class KnowledgeService {
   private readonly scopeProvider?: () => unknown;
   private readonly fixedScope?: unknown;
   private readonly queryCache = new Map<string, KnowledgeQueryResult>();
+  private readonly maxCacheEntries: number;
   private cacheHits = 0; private cacheMisses = 0;
   queryStats() { return { cacheHits: this.cacheHits, cacheMisses: this.cacheMisses, size: this.queryCache.size }; }
   constructor(options: KnowledgeServiceOptions = {}) {
@@ -328,6 +330,7 @@ export class KnowledgeService {
     this.store = options.store;
     this.scopeProvider = options.scopeProvider;
     this.fixedScope = options.trustedScope;
+    this.maxCacheEntries = Math.max(1, Math.trunc(options.maxCacheEntries ?? 128));
   }
 
   publish(release: KnowledgeRelease, activate = true): KnowledgeReleaseRef {
@@ -376,7 +379,7 @@ export class KnowledgeService {
     const parsed = KnowledgeQuerySchema.parse(input);
     const cacheKey = JSON.stringify([parsed.releaseId ?? this.activeReleaseId() ?? '', parsed, options.scope ?? this.trustedScope()]);
     const cached = this.queryCache.get(cacheKey); if (cached) { this.cacheHits++; return structuredClone(cached); } this.cacheMisses++;
-    const finishCached = (result: Omit<KnowledgeQueryResult, 'unknown'> & { unknown?: boolean }) => { const out = finish(result); this.queryCache.set(cacheKey, structuredClone(out)); return out; };
+    const finishCached = (result: Omit<KnowledgeQueryResult, 'unknown'> & { unknown?: boolean }) => { const out = finish(result); this.queryCache.set(cacheKey, structuredClone(out)); while (this.queryCache.size > this.maxCacheEntries) this.queryCache.delete(this.queryCache.keys().next().value!); return out; };
     const namespace = parsed.namespace ?? 'rule';
     const suppliedScope = options.scope !== undefined ? options.scope : parsed.scope !== undefined ? parsed.scope : this.trustedScope();
     const scopeResolution = suppliedScope === undefined ? undefined : resolveKnowledgeScope(suppliedScope);
