@@ -2,6 +2,7 @@ import type { ProfileConfig } from '../config/profile.js';
 import { AdapterRegistry } from '../compat/registry.js';
 import { registerTargetLifecycleCandidate } from '../compat/target-lifecycle.js';
 import { SystemClock, type BodyContext } from '../contracts/index.js';
+import { resolveStableScope } from '../contracts/context.js';
 import type { ClientBridgeCapabilities } from './capabilities.js';
 import { ProtocolBodyProjection } from './protocol/body-projection.js';
 import type { RelayCandidateEvent } from './relay/entry.js';
@@ -68,9 +69,18 @@ class CandidateObservation {
   }
 
   status() {
-    let state = this.connection?.retired ? 'gap' : this.projection ? 'awaiting-anchor' : 'awaiting-play';
-    try { if (this.projection?.peek().freshness === 'current') state = 'candidate-anchor'; } catch { /* no anchor */ }
-    return { source: 'synthetic' as const, state, controlEligible: false };
+    const connection = this.connection;
+    let freshness: 'current' | 'stale' | 'unknown' = 'unknown';
+    try { freshness = this.projection?.peek().freshness ?? 'unknown'; } catch { /* no anchor */ }
+    const state = connection?.retired ? 'gap' : freshness === 'current' ? 'candidate-anchor' : this.projection ? 'awaiting-anchor' : 'awaiting-play';
+    // Publish evidence metadata only. Candidate bytes do not establish stable
+    // identity or a trustworthy pose, and cannot fill the top-level body fields.
+    return {
+      source: 'synthetic' as const, state, controlEligible: false,
+      scope: resolveStableScope(this.context),
+      ...(connection ? { generation: { sessionEpoch: connection.sessionEpoch, observerEpoch: connection.observerEpoch, phaseGeneration: connection.generation } } : {}),
+      ...(freshness !== 'unknown' ? { anchorEvidence: { source: 'synthetic' as const, freshness } } : {}),
+    };
   }
 }
 

@@ -293,14 +293,29 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
     await transfer(client, server, finish);
     await transfer(server, client, finish);
     await transfer(client, server, finish);
-    await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-anchor');
+    const awaiting = await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-anchor');
+    const awaitingCandidate = awaiting.bridgeStatus.observer.candidate;
+    expect(awaitingCandidate).toMatchObject({ scope: { status: 'unresolved' }, generation: { phaseGeneration: 1 } });
+    expect(awaitingCandidate).not.toHaveProperty('anchorEvidence');
     const correction = Buffer.from('3e4942bfe00000000000004050000000000000bff8000000000000' + '00'.repeat(24) + '42b400000000000000000000', 'hex');
     const confirm = Buffer.from('220042bfe00000000000004050000000000000bff800000000000042b4000000000000', 'hex');
     await transfer(server, client, correction);
     await transfer(client, server, confirm);
     const candidate = await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'candidate-anchor');
-    expect(candidate).toMatchObject({ state: 'read-only', observation: { source: 'unknown', gap: true }, gameInput: { allowed: false } });
+    const unknownField = { source: 'unknown', freshness: 'unknown', available: false };
+    const unknownFields = { pose: unknownField, inventory: unknownField, cells: unknownField, ui: unknownField };
+    expect(candidate).toMatchObject({ state: 'read-only', observation: { source: 'unknown', gap: true, fields: unknownFields }, gameInput: { allowed: false } });
+    expect(candidate.bridgeStatus.observer.candidate).toMatchObject({
+      source: 'synthetic', state: 'candidate-anchor', controlEligible: false,
+      scope: { status: 'unresolved' },
+      generation: { sessionEpoch: expect.any(String), observerEpoch: expect.any(String), phaseGeneration: 1 },
+      anchorEvidence: { source: 'synthetic', freshness: 'current' },
+    });
+    expect(candidate.bridgeStatus.observer.candidate.generation).toEqual(awaitingCandidate.generation);
+    expect(candidate.bridgeStatus.observer.candidate.anchorEvidence).toEqual({ source: 'synthetic', freshness: 'current' });
     expect(candidate.body).toBeUndefined();
+    expect(candidate.position).toBeUndefined();
+    expect(candidate.inventory).toBeUndefined();
     const arm = await fetch(url + '/api/v1/commands', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
       body: JSON.stringify({ requestId: 'unverified-arm', command: 'arm', payload: {} }) });
     expect(await arm.json()).toMatchObject({ state: 'rejected', result: { allowed: false, reasons: expect.arrayContaining(['verified-26.3-body-unavailable']) } });
@@ -309,7 +324,11 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
     await transfer(server, client, Buffer.concat([Buffer.from([text.length + 5, 0x7c, 8, 0, text.length]), text, Buffer.from([0])]));
     expect(JSON.stringify(await stateWhere(status => status.state === 'read-only'))).not.toContain(text.toString());
     client.destroy(); server.destroy();
-    await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-play');
+    const disconnected = await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-play');
+    expect(disconnected.bridgeStatus.observer.candidate).toMatchObject({ scope: { status: 'unresolved' }, source: 'synthetic', controlEligible: false });
+    expect(disconnected.bridgeStatus.observer.candidate).not.toHaveProperty('generation');
+    expect(disconnected.bridgeStatus.observer.candidate).not.toHaveProperty('anchorEvidence');
+    expect(disconnected).toMatchObject({ observation: { fields: unknownFields }, gameInput: { allowed: false } });
     expect(serving.stderr()).not.toContain(text.toString());
   } finally {
     sockets.forEach(socket => socket.destroy());

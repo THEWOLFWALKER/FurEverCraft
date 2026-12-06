@@ -182,7 +182,13 @@ export class ControlService {
     }
     if (!snapshot) {
       // A failed observation is unknown, not an empty world. Never turn a read error into cells={}.
-      return { ...base, body, state: this.stopping ? 'closing' : this.paused ? 'paused' : this.runtime.runtimeProfile === 'client-offline' ? 'read-only' : this.runtime.session.state, observation: { source: 'unknown', freshness: 'unknown', gap: true, ...(observationError ? { error: redact(observationError) } : {}) }, position: undefined, inventory: undefined, ui: undefined };
+      const offline = this.runtime.runtimeProfile === 'client-offline';
+      const unknown = { source: 'unknown', freshness: 'unknown', available: false } as const;
+      return { ...base, body, state: this.stopping ? 'closing' : this.paused ? 'paused' : offline ? 'read-only' : this.runtime.session.state, observation: {
+        source: 'unknown', freshness: 'unknown', gap: true,
+        ...(offline ? { fields: { pose: unknown, inventory: unknown, cells: unknown, ui: unknown } } : {}),
+        ...(observationError ? { error: redact(observationError) } : {}),
+      }, position: undefined, inventory: undefined, ui: undefined };
     }
     // Expose the observed cells so the top-down view reads real state instead of an absent field.
     return {
