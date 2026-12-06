@@ -38,6 +38,35 @@ async function browserStatus(page: Page) {
   });
 }
 
+test('paired browser distinguishes unresolved scope from authentication failure', async ({ page }) => {
+  const server = await startServer({ unresolvedScope: true });
+  try {
+    await page.goto(server.url);
+    await pairBrowser(page, server.pairingCode);
+    const status = await browserStatus(page);
+    expect(status.http).toBe(200);
+    expect(status.body).not.toHaveProperty('executions');
+    expect(status.body.context).not.toHaveProperty('accountId');
+    await page.getByRole('button', { name: 'Conversation' }).click();
+    await page.getByLabel('Goal id').fill('goal-browser');
+    await page.getByLabel('Goal text').fill('Observe and place a block near the starting point');
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/commands' && r.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Set goal' }).click();
+    const write = await response;
+    expect(write.request().postDataJSON()).toMatchObject({ command: 'goal.set', payload: {
+      goalId: 'goal-browser', text: 'Observe and place a block near the starting point',
+    } });
+    expect(write.status()).toBe(400);
+    expect(await write.json()).toMatchObject({ command: 'goal.set', state: 'rejected', code: 'goal-scope-unresolved' });
+    await expect(page.getByRole('alert')).toContainText('Command failed');
+    await expect(panel(page, 'Goals').locator('.row', { hasText: 'goal-browser' })).toHaveCount(0);
+  } finally {
+    await server.stop();
+  }
+  expect(isProcessAlive(server.pid)).toBe(false);
+  expect(temporaryStateExists(server.dir)).toBe(false);
+});
+
 test('browser pairing, goal, agent execution, effects, cancel, pause/resume and SSE reconnect', async ({ page }) => {
   const server = await startServer();
   const streamRequests: string[] = [];
@@ -50,6 +79,7 @@ test('browser pairing, goal, agent execution, effects, cancel, pause/resume and 
 
     // Local pairing is enforced by the serving process, not bypassed by the test.
     await pairBrowser(page, server.pairingCode);
+    expect(await browserStatus(page)).toMatchObject({ http: 200, body: { context: { accountId: 'fixture-e2e-account' }, executions: 0 } });
     await expect.poll(() => streamRequests.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(1);
 
     const goalText = 'Observe and place a block near the starting point';

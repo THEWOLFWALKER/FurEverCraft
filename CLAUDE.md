@@ -6,4 +6,4 @@
 
 权威顺序、硬边界、秘密脱敏、测试纪律与状态词（`done-offline` / `done-limited` / `blocked-external` / `not-done`）一律以 [AGENTS.md](AGENTS.md) 为准；不在此处重复。
 
-本轮浏览器不安装、不启动，其 E2E 与 360/768/1024 视觉验收记录为 `not-run`，不得伪装通过或删除测试。不重新开启五轮 review，不用旧 ZIP 覆盖当前源码。本地增量提交并更新 `PROGRESS.md`，不擅自 push。
+当前本地 headless 浏览器验收按 [AGENTS.md 的回环授权与限制](AGENTS.md#硬边界本批必须遵守)执行；历史 `not-run` 记录保留。不重新开启五轮 review，不用旧 ZIP 覆盖当前源码。本地增量提交并更新 `PROGRESS.md`，不擅自 push。

@@ -59,7 +59,12 @@ class E2EProvider {
 // The first placement is applied by the body but its receipt is ambiguous, so the execution is
 // suspended and its effect stays ambiguous. That gives the UI a real non-terminal execution to
 // cancel, without upgrading ambiguity to success.
-const bridge = new FakeClientBridge(12, { faults: { place: { fault: 'ambiguous', count: 1 } } });
+// Scope is explicit only in the resolved synthetic fixture; the negative fixture keeps the
+// previous anonymous body to exercise fail-closed scoped reads and writes without a fallback.
+const bridge = new FakeClientBridge(12, {
+  ...(argv.includes('--unresolved-scope') ? {} : { context: { accountId: 'fixture-e2e-account' } }),
+  faults: { place: { fault: 'ambiguous', count: 1 } },
+});
 const provider = new E2EProvider();
 
 let runtime;

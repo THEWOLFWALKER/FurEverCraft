@@ -99,7 +99,7 @@ export type RunningServer = {
   stop(): Promise<void>;
 };
 
-export async function startServer(options: { pairingCode?: string; cliBearer?: string } = {}): Promise<RunningServer> {
+export async function startServer(options: { pairingCode?: string; cliBearer?: string; unresolvedScope?: boolean } = {}): Promise<RunningServer> {
   const dir = mkdtempSync(join(tmpdir(), 'furevercraft-e2e-'));
   temporaryDirs.add(dir);
   const db = join(dir, 'state.sqlite');
@@ -110,6 +110,7 @@ export async function startServer(options: { pairingCode?: string; cliBearer?: s
     harnessPath,
     '--db', db,
     '--web-root', join(repoRoot, 'dist/web'),
+    ...(options.unresolvedScope ? ['--unresolved-scope'] : []),
   ], {
     cwd: repoRoot,
     stdio: ['ignore', 'pipe', 'pipe'],

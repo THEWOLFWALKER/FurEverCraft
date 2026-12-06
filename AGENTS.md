@@ -23,7 +23,7 @@
 - 不连接真实 Minecraft 服务器、不加入世界；不启动真实游戏服务端；不下载游戏 JAR/资产。
 - 不运行真实 SendInput 或桌面截图；不调用线上付费模型 API。
 - 允许：本机 npm 构建与依赖安装；127.0.0.1 无游戏引擎 TCP/HTTP 夹具；注入 transport/sink；依赖构建与既指定固定源码的核实。
-- 浏览器 headless E2E 本身允许，但**本批次不安装、不启动浏览器**，其 E2E 与 360/768/1024 视觉验收记录为 `not-run`，绝不允许伪装通过，也不得删除对应测试。
+- 当前用户已授权使用已装的本地 headless 浏览器，针对 127.0.0.1 合成夹具执行单 worker E2E 与 360/768/1024 页面验收。自动断言和实际视觉检查分开记录；只可查看测试网页，不截取真实桌面、不访问外网、不安装系统浏览器，与其他重负载串行，退出只清理本次测试资源。历史轮次的 `not-run` 不回填、不伪装通过、不删除对应测试。
 - 保持**原版 Java 客户端为唯一身体**，生产链路是**原始字节 TCP relay + 只读 passive observer sidecar**；不引入 Mod、Java Agent/注入、内存读取、服务端组件或第二个 bot/玩家。除显式配置的首次 handshake 地址映射外，转发字节保持不变。
 - 外部能力 gate（`allowMinecraftUpstream`、`allowModelNetwork`、`allowOsInput`、`allowScreenCapture`）独立且默认关闭；loopback 测试授权不得回退成真实目标或 Fake 生产后端。
 
