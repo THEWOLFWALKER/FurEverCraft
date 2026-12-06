@@ -219,6 +219,31 @@ it('backs up WAL contents and rolls back interrupted v8 before reopening the sam
 });
 
 describe('SQLiteStore W04 persistence', () => {
+  it('fails closed on a database schema newer than this binary', () => {
+    const file = tempDb();
+    const db = new Database(file);
+    try { db.exec("CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL); INSERT INTO schema_migrations VALUES (999, 'future');"); }
+    finally { db.close(); }
+    expect(() => new SQLiteStore(file)).toThrow('database-schema-too-new:999>8');
+    const probe = new Database(file, { readonly: true });
+    try { expect(probe.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toEqual({ version: 999 }); }
+    finally { probe.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+  });
+
+  it('keeps file-backed scope reads isolated across independently opened stores', () => {
+    const file = tempDb();
+    const scopeA = { serverProfileId: 'server-a', accountId: 'account-a', worldGenerationId: 'world-a', dimensionId: 'overworld' };
+    const scopeB = { serverProfileId: 'server-b', accountId: 'account-b', worldGenerationId: 'world-b', dimensionId: 'overworld' };
+    const first = new SQLiteStore(file);
+    first.saveExecution({ executionId: 'cross-a', proposalId: 'cross-pa', proposalHash: 'ha', goalId: 'ga', skillId: 'x', skillVersion: '1', status: 'running', context: scopeA });
+    first.saveExecution({ executionId: 'cross-b', proposalId: 'cross-pb', proposalHash: 'hb', goalId: 'gb', skillId: 'x', skillVersion: '1', status: 'running', context: scopeB });
+    first.close();
+    const second = new SQLiteStore(file);
+    try {
+      const key = (second.getExecution('cross-a') as any).scopeKey;
+      expect(second.listExecutionsPageForScope({ scopeKey: key, scope: scopeA } as any).items.map(item => item.executionId)).toEqual(['cross-a']);
+    } finally { second.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+  });
   it('filters foreign and unresolved execution rows from a scoped executable read', () => {
     const store = new SQLiteStore(':memory:');
     const scopeA = { serverProfileId: 'server-a', accountId: 'account-a', worldGenerationId: 'world-a', dimensionId: 'overworld' };

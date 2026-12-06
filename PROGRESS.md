@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · SQLite schema/migration 5–8 与跨进程 scope/CAS/恢复审计（基线 `744f882`）：future schema 版本 fail-closed 且不改文件；v4/v7→v8 有 WAL-inclusive backup、逐版本事务、失败回滚/重开；v5 不猜 unresolved scope，v8 隔离缺失/冲突 scope；独立 file-backed stores 的 scope read 不串数据。Node22 单 worker 43/43、typecheck/diff-check 通过；无产品修复，未证明 Windows/游戏或任意外部 SQLite writer。[Schema/CAS 证据](docs/superpowers/evidence/schema-migrations-cas-744f882.md)
+
 - **not-done** · Workspace 原型→正式 ToolRegistry/agent execution 边界审计（基线 `c7e7a56`）：正式 ToolRouter/provider loop 是闭合 `argsByTool` + switch 合同，当前没有 `workspace.read/search` schema、稳定 root/account scope、admission 或生产接线；真实 Router 调用返回 `unknown-tool` 且原型 audit 为空，证明不能绕过 Router。未直接接线或发明权限合同，原型仍仅限 explicit-root 离线测试。Node22 单 worker 75/75、typecheck/diff-check 通过。[Workspace 边界证据](docs/superpowers/evidence/workspace-toolregistry-boundary-c7e7a56.md)
 
 - **done-limited** · 最终离线/Web 收口（基线 `177e48d`）：复核剩余可离线项后未发现可证伪的 P0/P1 UI/HTTP 状态缺陷，未做泛化视觉或无效修复。Node22.23.4 单 worker：应用 typecheck/build、Web typecheck/Vite build 通过；全量 `test:offline` **102 文件、931 passed、14 skipped、945 total**；`git diff --check` 通过。覆盖正式 HTTP/SSE、Web execution presentation、restart/resync、slow-reader、scope/status、provider gate、action/recovery 与本地 fixture 集成。14 skips 为平台/Windows 条件，未升级为产品证据；浏览器视觉、真实 Java/26.3 observer、Windows helper、外部 provider、跨进程 model continuation 仍受限/外部。[最终离线/Web 证据](docs/superpowers/evidence/final-offline-web-closeout-177e48d.md)
