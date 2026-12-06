@@ -4,7 +4,7 @@ Audit status: `done-limited` for the offline repository evidence set; this is no
 
 ## Audit basis
 
-- Audited source commit: `5f2a9b4` (current final-audit baseline; cloud client gate recorded).
+- Historical Stage 7 assessment follows Stage 6 (`0a810ad`). Later checkpoints below are scoped amendments, not a new 61-item audit.
 - Contract source: `docs/design/v0.3-implementation-handoff.md`, S01–S09 exit criteria and FEC-01…FEC-61 table.
 - Current status source: `PROGRESS.md`.
 - Evidence reviewed: `docs/superpowers/evidence/stage3-persistence-scope.md`, `stage3-interlock.md`, `stage4-sse.md`, `stage5-model-recovery.md`, `stage6-world-evidence.md`.
@@ -21,7 +21,7 @@ Audit status: `done-limited` for the offline repository evidence set; this is no
 | S05 motor/skills | `done-limited` | Independent simulated body vertical chain and cancellation/staleness tests pass; no real client body or Minecraft physics. |
 | S06 model/request identity | `done-limited` | ProviderSession, ledger, receipt replay/conflict, cancellation pairing and old revision matrix pass; ledger is process-local and no external provider was exercised. |
 | S07 scope/knowledge | `done-limited` | Scope isolation, time basis, trusted observation places, registry/importer tests pass; real identity/runtime and external data coverage remain limited. |
-| S08 diagnostics/SSE | `done-limited` | Scoped bounded reads, readonly trace, SSE ordering/budget/replay probes pass; Stage 4 evidence explicitly leaves deterministic HTTP slow-writer/resync observation uncovered. |
+| S08 diagnostics/SSE | `done-limited` | Scoped bounded reads, readonly trace, SSE ordering/budget/replay probes pass; later Stage 4 tests cover slow-reader replay and socket closure on loopback, not browser or WAN behaviour. |
 | S09 closeout | `not-done` | This audit is the requested review, not a claim that all external CI and every acceptance environment has run. Windows CI and real client checks remain limited. |
 
 ## FEC-01…FEC-61 disposition
@@ -46,7 +46,7 @@ These labels mean the behavior was verified only within the cited offline/fixtur
 
 - File-backed `SQLiteStore` close/reopen with independent `EventHub` instances proves boot identity change, durable payload replay, volatile absence, ring low-water/gap, and scope filtering.
 - The initial missing-import probe is explicitly recorded as invalid, not as a product red test.
-- Remaining gap: no deterministic slow writable socket/resync observer is available through the current Fastify API; no production SSE change was made. Status remains `not-done` for the stage-level requirement.
+- Superseding evidence: [Stage 4](stage4-sse.md) records real loopback TCP backpressure, resume from the last independently read event ID, and socket closure. This contract is `done-offline`, not a browser/network load claim.
 
 ### Stage 5 model recovery
 
@@ -63,11 +63,11 @@ These labels mean the behavior was verified only within the cited offline/fixtur
 ## Final limitations and no-claim list
 
 - No real Minecraft server/client, Java 26.3 live codec, Windows PowerShell/C# dry-run, SendInput, browser visual E2E, external model API, or Windows CI was run.
-- Stage 4 slow-writer/resync and Stage 5 cross-process model-turn persistence remain explicit uncovered contracts; they are not inferred from passing projections or fixture round trips.
+- Stage 5 cross-process model-turn persistence and real client behaviour remain uncovered; they are not inferred from passing projections or fixture round trips.
 - Existing baseline failures, when documented in prior evidence, are not silently reclassified here.
-- This audit records the later unresolved-scope count-honesty fix: `ControlService.status().executions` is undefined when stable scope is unresolved, so Web presentation shows unknown (`—`) rather than zero. Focused regression and typecheck passed. No real Minecraft server/client, browser, or external provider was used.
+- This audit records the later unresolved-scope count-honesty fix: `ControlService.status().executions` is undefined when stable scope is unresolved, in the runtime regression added in `7884816`. This does not prove Web metrics render unknown: they also consume separate list responses. Focused regression and typecheck passed. No real Minecraft server/client, browser, or external provider was used.
 
-## Evidence file SHA256 at audit time
+## Historical SHA256 at original audit time (not current file checksums)
 
 - `stage3-persistence-scope.md`: `218c91e1e2624707d242da98297f7d3940e0a6692acdbaba2c70d80b112a4e6b`
 - `stage3-interlock.md`: `7c8cfff35d7932e2bed96aed9321e135e72080480c5263f174ad7e595a8b460d`

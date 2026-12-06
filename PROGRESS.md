@@ -1,9 +1,12 @@
 # 当前进度与验证（唯一当前状态文件）
 
-## 2026-12-06：当前提交验证
+## 2026-12-06：恢复点（文档核对基线 `581485c`）
 
-- **done-offline** · ControlService 在 unresolved stable scope 下不再伪造 `executions: 0`；正式 client-offline status 回归确认 `executions` 为 undefined，Web 现有 displayCount 显示 `—`。focused assembly-review + web-presentation 18/18，Node 22 typecheck 通过。
-- **done-limited** · 在最终提交 `5f2a9b4` 的 Node 22.23.4 环境重建 `better-sqlite3` ABI 后，重新完成 `npm run typecheck`、`npm run build`、`npm run test:web`（Web TypeScript + Vite 静态构建）以及全量单 worker 离线套件：96 个文件通过，882 passed，14 skipped，896 total；另有关键正式入口/采石/重开/SSE 回归 36/36 通过。未启动浏览器，因此 Web 视觉 E2E 仍 `not-run`。此前 ABI 127/137 不匹配导致的复核失败已修复为本地依赖环境问题，不是产品测试结论。工作树和 `origin/main` 已核对一致。
+- **done-offline** · 新增[离线用户测试手册](docs/user-testing/offline.md)，并用[阶段 4 记录](docs/superpowers/evidence/stage4-sse.md)纠正历史审计的慢读空缺。Node 22.23.4 / ABI 127 实际 SQLite open/query/close 得到 `{ ok: 1 }`，应用 build 与 CLI/assembly 定向回归 24/24 通过；不是本提交全量回归，也未启动浏览器或游戏。
+- **not-done** · 下一项：未解析 scope 时 Web 执行数卡读取列表长度与 loaded，而非 status 标量。先验证正式 HTTP 与实际 Web 数据转换，再改实现。
+
+- **done-offline** · ControlService 在 unresolved stable scope 下不再伪造 `executions: 0`；正式 client-offline status 回归确认 `executions` 为 undefined（`7884816`）。这不证明 Web 指标卡显示 `—`。focused assembly-review + web-presentation 18/18，Node 22 typecheck 通过。
+- **done-limited** · 在较早的验证基线 `5f2a9b4` 的 Node 22.23.4 环境重建 `better-sqlite3` ABI 后，重新完成 `npm run typecheck`、`npm run build`、`npm run test:web`（Web TypeScript + Vite 静态构建）以及全量单 worker 离线套件：96 个文件通过，882 passed，14 skipped，896 total；另有关键正式入口/采石/重开/SSE 回归 36/36 通过。未启动浏览器，因此 Web 视觉 E2E 仍 `not-run`。此前 ABI 127/137 不匹配导致的复核失败已修复为本地依赖环境问题，不是产品测试结论。工作树和 `origin/main` 已核对一致。
 - **not-done** · 仍有明确离线/外部边界：候选超时 stale-age 尚无有效红测；workspace 目录 `readdir` 隔离、TOCTOU/openat 与生产 ToolRegistry 接线；跨进程 model-turn continuation、活动目标重启自主续跑、跨进程原子记点 CAS；真实 Java 客户端/26.3 observer、Windows helper、外部 provider 和浏览器验收。当前云环境只读探测显示 Java 未安装、DISPLAY/WAYLAND_DISPLAY 未设置、nvidia-smi 不可用；未启动或安装游戏/客户端，仍停在实机门槛前。
 
 ## 2026-12-06：受限 26.3 知识库子集

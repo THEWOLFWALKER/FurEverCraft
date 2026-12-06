@@ -14,7 +14,9 @@
 
 ---
 
-## 0. 当前审查基线与工作树判断
+## 0. 规划时的审查基线与工作树判断（历史快照）
+
+执行时以[当前进度](../../../PROGRESS.md)为准。下文 D 节的 status 标量修复后来提交为 `7884816`，并未证明 Web 卡片端到端显示未知。P1 的慢写者任务先对照[已完成的本地 TCP 验收](../evidence/stage4-sse.md)，不重复建设相同探针。构建成功也不等于 SQLite native binding 加载成功；独立 open/query/close 命令见[用户手册](../../user-testing/offline.md)。
 
 - HEAD 为 `5f2a9b4`，分支 `work/v03-takeover`，与 `origin/main` 指向同一提交；工作树有未提交修改：`PROGRESS.md`、`docs/superpowers/evidence/final-audit.md`、`src/control/service.ts`、`tests/unit/assembly-review-regressions.test.ts`，以及未跟踪的审查/计划文件。
 - 当前 P0 count-honesty 改动是正确方向：unresolved stable scope 时 `ControlService.status().executions` 从伪造 `0` 改为 `undefined`，Web 用 `—` 表示未知；测试明确验证 client-offline read-only 状态。它仍是未提交改动，不能把工作树证据写成已发布能力；需在后续独立提交前跑 focused、typecheck、build、web test，并核对旧 dist 不被误用。
@@ -31,20 +33,20 @@
 
 | 入口 | 命令 | 用户可观察结果 | 诚实边界 |
 |---|---|---|---|
-| 依赖与编译 | `npm ci && npm run typecheck && npm run build` | 退出码 0；better-sqlite3 ABI 可加载 | 仅本机构建，不等于生产环境/CI/Windows |
+| 依赖与编译 | `npm ci && npm run typecheck && npm run build` | 退出码 0；SQLite ABI 须另做实际 open/query/close | 仅本机构建，不等于生产环境/CI/Windows |
 | 回环玩家 | `npm run serve -- --loopback-player --no-pairing`；另一终端 `npm run cli -- attach --url http://127.0.0.1:3000`，输入 `message walk 0 3`、`executions` | simulated 3D 夹具移动、执行记录可读 | fake helper、固定地形、脚本模型；不证明真实物理/输入/模型理解 |
 | 回环采集 | 同上输入 `message gather stone` | 夹具石块、模拟库存和 effect/ execution 可观察 | 不证明真实库存拾取、工具耐久、可达性或长期规划 |
-| 回环断连恢复 | 启动时加 `--fixture-disconnect-on-walk 2`，断开后输入 `recover` | 旧执行不冒充成功，新连接重新观察并规划 | 不证明崩溃接管、跨进程 model continuation 或真实重连 |
+| 回环断连恢复 | 启动时加 `--fixture-disconnect-on-walk 2`，先输入 `goal set walk-test walk 0 3`，断开后输入 `recover` | 旧执行不冒充成功，新连接重新观察并规划 | 不证明崩溃接管、跨进程 model continuation 或真实重连 |
 | 通用 simulated | `npm run serve -- --profile simulated --config configs/serve-offline.example.json`；`attach` | 匿名只读/聊天/停止；未解析 scope 拒绝新目标 | `goal-scope-unresolved` 是正确 fail-closed，不是缺陷性“无数据” |
-| client-offline 诊断 | `npm run serve -- --profile client-offline --config configs/client-offline.example.json`；`npm run cli -- doctor --profile client-offline`；`attach` | 127.0.0.1 配对控制台；候选 observer 只读诊断，`arm` 被拒绝 | 没有经核实 Java 身体、26.3 生产 codec、输入校准；不得用 candidate 当生产身体 |
+| client-offline 诊断 | `npm run serve -- --profile client-offline --config configs/client-offline.example.json`；`npm run cli -- doctor --profile client-offline`；`attach` | 127.0.0.1 配对控制台；示例配置 candidate disabled，控制面只读，`arm` 被拒绝 | 没有经核实 Java 身体、26.3 生产 codec、输入校准；不得用 candidate 当生产身体 |
 | bridge fixture | `npm run bridge:protocol`、`npm run bridge:fixture`；`npm run cli -- bridge --mode inspect --config ...` | 本地 TCP 字节回环/配置检查 | fixture/synthetic only；不是 live relay |
 | 26.3 PLAY 回放 | `npm run cli -- bridge --mode play-replay --input configs/java-26.3-play-replay.fixture.json` | 输出 `synthetic`、解码计数、候选锚点 | 已拆帧候选样本；未知碰撞保持 unknown；不证明生产 26.3 codec |
 | 离线测试 | `npm run test:offline -- --maxWorkers=1 --minWorkers=1` | 当前基线记录为 96 文件、882 passed、14 skipped、896 total（以实际重跑为准） | 跳过 Windows/外部项；测试数不等于产品能力 |
 | 集成/耐久/诊断 | `npm run test:v:offline` | integration、soak、diagnostics 离线通过或逐项记录 | 不能替代浏览器/真实客户端/外部 provider |
 | Web 静态 | `npm run test:web` | Web TypeScript + Vite build 退出 0 | 浏览器 E2E 本轮 `not-run` |
 | Web E2E | `npm run test:web:e2e` | 只有在获准安装/启动浏览器的后续环境运行 | 本轮禁止运行、禁止伪造通过 |
-| 知识校验/发布 | `npm run cli -- knowledge:import --root ... --manifest docs/research/26.3-evidence-manifest.json [--publish]` | 固定样本哈希/覆盖校验，发布需数据库所有权 | 30 文件/3344 facts 是 partial subset，不是完整 26.3 |
-| trace | `npm run trace:export` / `npm run trace:replay` | 只读、有界导出/回放 | 不得装入无界 JSON 或跨 scope 数据 |
+| 知识校验/发布 | [固定 30 文件的校验命令](../../knowledge/README.md)；若发布，另需 `--publish --db <已有专用测试库>` 及所有权 | 固定样本哈希/覆盖校验，发布需数据库所有权 | 30 文件/3344 facts 是 partial subset，不是完整 26.3 |
+| trace | `npm run trace:export -- --db <专用测试库> --out <新文件>` / `npm run trace:replay -- --file <同一文件>` | 只读、有界导出/回放 | 操作者全库导出（需现存文件库，回放需 --file）；有界和只读均不代表账号隔离或可公开分享 |
 
 用户测试手册必须把上述入口分成“推荐体验（loopback-player）”“只读诊断（client-offline）”“研究/回放（bridge/play-replay）”，并为每一步列预期状态、失败时安全表现、清理命令和禁止推论。
 
