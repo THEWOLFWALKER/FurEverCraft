@@ -3,6 +3,7 @@ import type { ModelContextProvider } from './model-context.js';
 import { matchesBridgeScope } from '../bridge/capabilities.js';
 import { z } from 'zod';
 import { nextId, type BodyContext } from '../contracts/index.js';
+import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import type { ModelMessage, ModelProvider, ToolCall } from '../providers/scripted/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
@@ -15,7 +16,7 @@ import { skillImplementations, type BeginSkillEffect, type SkillResult } from '.
 import { findSkill, findSkills, skillManifests } from '../skills/registry.js';
 import type { EventHub } from '../diagnostics/events.js';
 import { redactError } from '../diagnostics/redaction.js';
-import { MemoryService, createPlaceResolver, type MemoryScope, type PlaceObservation } from '../autonomous/memory.js';
+import { MemoryService, createPlaceResolver, normalizeMemoryScope, scopeKey, type MemoryScope, type PlaceObservation } from '../autonomous/memory.js';
 import { KnowledgeService, knowledgeToolDefinitions } from '../autonomous/knowledge.js';
 import { getAttachedBodyAdapter, bodyStateFromObservation, matchesBodyObservation, type BodyPort, type BodySource } from '../motor/contracts.js';
 import type { MotorFactory } from '../motor/controller.js';
@@ -290,6 +291,20 @@ export class ToolRouter {
         }
         case 'remember_place': {
           if (!this.memory) return { callId: call.id, name: call.name, ok: false, error: 'memory-unavailable' };
+          const { goalId, goalRevision } = admissionContext;
+          const conflict = () => ({ callId: call.id, name: call.name, ok: false, error: 'goal-revision-conflict' });
+          const readCurrentGoal = () => {
+            const identity = resolveStableScope(this.bridge.context);
+            const goal = goalId !== undefined && identity.status === 'resolved'
+              ? this.store?.getGoalScoped(goalId, canonicalScopeKey(identity.scope))
+              : undefined;
+            return goal?.context_status === 'resolved' ? goal : undefined;
+          };
+          if (goalId === undefined && goalRevision !== undefined) return conflict();
+          const goal = goalId !== undefined ? readCurrentGoal() : undefined;
+          if (goalId !== undefined && (!goal || (goalRevision !== undefined && goal.revision !== goalRevision))) return conflict();
+          // Goal-id-only requests bind to the revision visible before the observation.
+          const expectedRevision = goal?.revision;
           const placeId = String(args.placeId);
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
@@ -297,18 +312,25 @@ export class ToolRouter {
             // to a witnessed pose (including z), not to model-supplied coordinates. The witness is
             // the observation's own revision/pose (a real identifier), never the model's claim.
             // A body that cannot observe fails closed instead of downgrading the place to unverified.
-            const scope = this.memoryScope;
+            const scope = normalizeMemoryScope(this.memoryScope);
             let observation;
             try { observation = await this.observeBody(body, admissionContext.signal); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
             if (observation.freshness !== 'current' || observation.gap) {
               return { callId: call.id, name: call.name, ok: false, error: 'observation-unavailable' };
             }
+            // observeBody has fenced the witness to the current bridge epoch.
+            // Bind the write to the witness's scope, not to a caller's override.
+            const witnessScope = memoryScopeOf(observation.context);
+            if (scopeKey(witnessScope) !== scopeKey(scope)) {
+              return { callId: call.id, name: call.name, ok: false, error: 'observation-scope-mismatch' };
+            }
+            if (goalId !== undefined && readCurrentGoal()?.revision !== expectedRevision) return conflict();
             result = this.memory.rememberPlaceFromObservation({
               placeId, context: scope,
               observation: {
                 source: placeObservationSource(observation.source), pose: { ...observation.pose },
-                evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope,
+                evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope: witnessScope,
               },
               payload: args.payload, provenance: { source: 'body-observation' },
             }, admissionContext.markMutation);

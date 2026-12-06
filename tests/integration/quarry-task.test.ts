@@ -34,7 +34,7 @@ class NoPickupAdapter extends SimulatedBodyAdapter {
   }
 }
 
-it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disconnected-after-gather'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
+it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'revised-during-remember', 'disconnected-after-gather'] as const)('handles %s evidence through one scoped HTTP quarry task', { timeout: 15_000 }, async mode => {
   const context: BodyContext = { serverProfileId: 'simulated', worldGenerationId: 'quarry-fixture', accountId: 'offline-quarry', bodyEpoch: '1', connectionEpoch: '1', dimension: 'overworld' };
   const clock = new ManualClock();
   const world = new SparseVoxelWorld(context, { id: 'quarry-fixture', registryVersion: 'fixture', source: 'fixture', approximate: false });
@@ -59,7 +59,22 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
   }
   const atGatherGate = gate();
   const releaseOldDecision = gate();
+  const reviseDuringRemember = mode === 'revised-during-remember';
+  const revising = mode === 'revised-after-gather' || reviseDuringRemember;
+  let gateRememberObservation = false;
   let oldRememberReturned = false;
+  if (reviseDuringRemember) {
+    const observe = adapter.observe.bind(adapter);
+    adapter.observe = async options => {
+      const result = await observe(options);
+      if (gateRememberObservation) {
+        gateRememberObservation = false;
+        atGatherGate.resolve();
+        await releaseOldDecision.promise;
+      }
+      return result;
+    };
+  }
   const revisedText = 'Quarry complete; hold position and do not record the old anchor.';
   const motionBefore = adapter.counters.accepted;
   const observed: Record<string, ReturnType<typeof poseBlock>> = {};
@@ -99,6 +114,10 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
             runtime.sessionSupervisor.invalidate();
             oldRememberReturned = true;
           }
+          if (reviseDuringRemember) {
+            gateRememberObservation = true;
+            oldRememberReturned = true;
+          }
           return call('quarry-remember', 'remember_place', { placeId, payload: {} });
         }
         case 'quarry-remember': return feedback.result?.verificationStatus === 'verified' && feedback.result.payload ? call('quarry-away', 'start_skill', { skill: 'navigate_to', ...away }) : finish('anchor unverified');
@@ -130,7 +149,7 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
     let settle!: () => void;
     const woke = new Promise<void>(resolve => { settle = resolve; });
     const unsubscribe = runtime.session.events.subscribe(event => {
-      if (mode === 'revised-after-gather') {
+      if (revising) {
         if (oldRememberReturned && ['scheduler.woke', 'scheduler.stale-wake', 'scheduler.wake-failed'].includes(event.kind)) settle();
         return;
       }
@@ -148,8 +167,9 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
       const limit = new Promise<never>((_, reject) => {
         deadline = setTimeout(() => reject(new Error('goal did not settle the expected quarry checkpoint')), 5000);
       });
-      if (mode === 'revised-after-gather') {
+      if (revising) {
         await Promise.race([atGatherGate.promise, limit]);
+        expect(runtime.store.findPlaceByScope(placeId, runtime.memoryScope)).toBeUndefined();
         expect(adapter.inventory).toBe(1);
         effectsBeforeEdit = runtime.store.listEffects();
         expect(effectsBeforeEdit).toEqual([expect.objectContaining({ status: 'confirmed' })]);
@@ -185,8 +205,9 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
       expect(adapter.inventory).toBe(1);
       expect(adapter.counters.accepted).toBe(motionBefore);
       expect(poseBlock(body.currentPose)).toEqual(observed['quarry-gather']);
-    } else if (mode === 'revised-after-gather') {
+    } else if (revising) {
       expect(oldRememberReturned).toBe(true);
+      expect(runtime.store.findPlaceByScope(placeId, runtime.memoryScope)).toBeUndefined();
       expect(feedbacks.map(item => item.id)).toEqual(['quarry-gather']);
       expect(executions).toEqual([expect.objectContaining({ goalId, skillId: 'gather_blocks', status: 'succeeded' })]);
       expect(runtime.store.listEffects()).toEqual(effectsBeforeEdit);
@@ -223,7 +244,7 @@ it.each(['pickup', 'no-pickup', 'blocked-anchor', 'revised-after-gather', 'disco
       else if (disconnected) {
         expect(place).toBeUndefined();
         expect(persisted.listEffects()).toEqual(effectsBeforeDisconnect);
-      } else if (mode === 'revised-after-gather') {
+      } else if (revising) {
         expect(place).toBeUndefined();
         expect(persisted.getGoal(goalId)).toMatchObject({ revision: revisedRevision, status: 'paused', spec: { text: revisedText } });
         expect(persisted.listEffects()).toEqual(effectsBeforeEdit);
