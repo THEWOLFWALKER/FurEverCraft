@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Workspace 工具安全原型（基线 `82324e4`）：确认 `WorkspaceToolRegistry` 尚未接入正式 ToolRegistry/agent 执行链；只收紧离线原型的 root realpath、路径穿越/符号链接、目录 entry readdir/stat/read 错误隔离和文件/字节/深度预算，未知或权限样错误按条目 fail-closed 且不丢同目录合法兄弟。未声称生产接线或 `openat` 原子保证。Node22 单 worker workspace+assembly+truth 46/46，typecheck 通过。[Workspace 安全证据](docs/superpowers/evidence/workspace-tools-safety.md)
+
 - **done-limited** · 数据库 owner 身份防御（基线 `a1a1e10`）：Runtime、mutable utility/demo 与 SQLite 打开统一 native canonical path；既有目录/文件 alias 得到同一 sidecar，无法判定、非 regular、悬空 alias、硬链接多链接和 `:memory:` 按合同 fail-closed；readonly doctor/trace 不取 owner，缺失库不创建，既有父目录创建与 clean/interlock 拒绝保留。Linux Node22 定向 10 文件 122/122、typecheck/build 通过；未实测 Windows，未演示第二写者改运行库。该路径身份是协作式点时检查，不能抵御并发 rename/unlink、mount/硬链接别名或直接 SQLite 客户端。[数据库 owner 证据](docs/superpowers/evidence/database-owner-identity.md)
 
 ## 2026-12-06：恢复点（文档核对基线 `41c7729`）
