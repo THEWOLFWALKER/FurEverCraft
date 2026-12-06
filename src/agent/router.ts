@@ -264,7 +264,7 @@ export class ToolRouter {
           break;
         }
         // A missing backing service must report failure, not a successful undefined.
-        case 'get_execution': if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' }; result = this.store.getExecution(String(args.executionId)); if (!result || !matchesBridgeScope((result as { context?: unknown }).context, this.bridge)) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' }; break;
+        case 'get_execution': if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' }; result = this.store.getActionableExecution(String(args.executionId), this.bridge.context); if (!result) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' }; break;
         case 'read_events': if (!this.events) return { callId: call.id, name: call.name, ok: false, error: 'events-unavailable' }; result = this.events.read(String(args.cursor ?? '0'), Number(args.limit ?? 100), args.filter as string | undefined, event => matchesBridgeScope(event.context, this.bridge)); break;
         case 'revise_goal': {
           if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' };
@@ -357,11 +357,11 @@ export class ToolRouter {
         }
         case 'cancel_execution': {
           if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' };
-          const target = this.store.getExecution(String(args.executionId));
-          if (!target || !matchesBridgeScope(target.context, this.bridge)) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' };
+          const target = this.store.getActionableExecution(String(args.executionId), this.bridge.context);
+          if (!target) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' };
           if (this.executor && !['succeeded', 'failed', 'canceled'].includes(target.status)) admissionContext.markMutation?.();
-          this.executor?.cancel(String(args.executionId));
-          result = { canceled: args.executionId, status: this.store.getExecution(String(args.executionId))?.status };
+          const canceled = this.executor?.cancel(String(args.executionId));
+          result = { canceled: args.executionId, status: canceled?.status ?? target.status };
           break;
         }
       }

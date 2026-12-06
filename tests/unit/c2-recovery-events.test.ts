@@ -9,6 +9,7 @@ import { SQLiteStore } from '../../src/persistence/store.js';
 
 const context = {
   serverProfileId: 'fixture',
+  accountId: 'account-c2',
   worldGenerationId: 'world-c2',
   connectionEpoch: '1',
   bodyEpoch: '1',
@@ -28,6 +29,7 @@ function seedPlaceEffect(file: string, status: string = 'may-have-dispatched') {
     skillId: 'place_one',
     skillVersion: '1.0.0',
     status: 'running',
+    context,
   });
   store.addEffect({
     effectId: 'effect-c2',
@@ -113,12 +115,13 @@ describe('C2 receipt and effect recovery contracts', () => {
   it('does not reconcile pending effects of another world or account (FEC-233)', () => {
     const file = tempDb();
     const store = new SQLiteStore(file);
-    store.saveExecution({ executionId: 'execution-other', proposalId: 'proposal-other', proposalHash: 'hash-other', goalId: 'goal-other', skillId: 'place_one', skillVersion: '1.0.0', status: 'running' });
-    store.saveExecution({ executionId: 'execution-c2', proposalId: 'proposal-c2', proposalHash: 'hash-c2', goalId: 'goal-c2', skillId: 'place_one', skillVersion: '1.0.0', status: 'running' });
     const otherWorld = { ...context, worldGenerationId: 'world-other' };
-    const otherAccount = { ...context, serverProfileId: 'other-account' };
-    store.addEffect({ effectId: 'effect-other-world', executionId: 'execution-other', context: otherWorld, status: 'may-have-dispatched', intent: { kind: 'place', x: 1, y: 0 } });
-    store.addEffect({ effectId: 'effect-other-account', executionId: 'execution-other', context: otherAccount, status: 'verifying', intent: { kind: 'place', x: 1, y: 0 } });
+    const otherAccount = { ...context, accountId: 'other-account' };
+    for (const [id, scope] of [['other-world', otherWorld], ['other-account', otherAccount], ['c2', context]] as const) {
+      store.saveExecution({ executionId: `execution-${id}`, proposalId: `proposal-${id}`, proposalHash: `hash-${id}`, goalId: `goal-${id}`, skillId: 'place_one', skillVersion: '1.0.0', status: 'running', context: scope });
+    }
+    store.addEffect({ effectId: 'effect-other-world', executionId: 'execution-other-world', context: otherWorld, status: 'may-have-dispatched', intent: { kind: 'place', x: 1, y: 0 } });
+    store.addEffect({ effectId: 'effect-other-account', executionId: 'execution-other-account', context: otherAccount, status: 'verifying', intent: { kind: 'place', x: 1, y: 0 } });
     store.addEffect({ effectId: 'effect-c2', executionId: 'execution-c2', context, status: 'may-have-dispatched', intent: { kind: 'place', x: 1, y: 0 } });
     const bridge = new FakeClientBridge(12, { context });
     bridge.block(1, 0);

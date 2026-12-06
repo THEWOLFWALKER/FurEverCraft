@@ -26,19 +26,19 @@ export type ActionReceipt = {
 export type SQLiteStoreOptions = {
   /** Diagnostic readers open query_only and never create, migrate or alter schema (FEC-58). */
   readonly?: boolean;
-  backupBeforeMigrate?: boolean;
 };
 
 /** Highest schema this build writes. A database above it must refuse write startup. */
-export const SUPPORTED_SCHEMA_VERSION = 7;
+export const SUPPORTED_SCHEMA_VERSION = 8;
 
 /**
  * Schema versions this build applies, in order. Version 5 adds durable scope identity,
  * 6 adds effect revisions/attribution/transitions, 7 adds receipt replay identity and the
- * shutdown interlock. The list is exported so a diagnostic or migration test can prove the
+ * shutdown interlock. Version 8 withdraws unsupported execution/effect scope backfills.
+ * The list is exported so a diagnostic or migration test can prove the
  * requested version set matches what `migrate()` actually applies.
  */
-export const SCHEMA_MIGRATIONS = [5, 6, 7] as const;
+export const SCHEMA_MIGRATIONS = [5, 6, 7, 8] as const;
 
 /** Version at which the durable effect attribution columns and transitions table exist (FEC-35/FEC-24). */
 export const EFFECT_ATTRIBUTION_SCHEMA_VERSION = 6;
@@ -97,7 +97,7 @@ const scopePredicate = (scope: Partial<Record<(typeof MEMORY_SCOPE_KEYS)[number]
  * a scalar row whose key column was written by an older build still matches. A caller with
  * no resolvable identity must not call these with a guess.
  */
-export type StableScopeRead = { scopeKey: string; scope: StableScope; legacyEffectScope?: Partial<StableScope> };
+export type StableScopeRead = { scopeKey: string; scope: StableScope };
 
 const boundedLimit = (value: number | undefined, fallback = 100, maximum = 500) => {
   if (value === undefined) return Math.min(fallback, maximum);
@@ -129,18 +129,16 @@ export class SQLiteStore {
     this.db = new Database(file);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');
-    const applied = this.schemaVersion();
-    if (applied > SUPPORTED_SCHEMA_VERSION) {
-      this.db.close();
-      throw new Error(`database-schema-too-new:${applied}>${SUPPORTED_SCHEMA_VERSION}`);
-    }
-    if (applied > 0 && applied < SUPPORTED_SCHEMA_VERSION && file !== ':memory:' && options.backupBeforeMigrate !== false) {
-      // SQLite backup API (VACUUM INTO) produces a consistent snapshot including WAL pages;
-      // a single-file copy would miss them. A failed backup aborts migration before writes.
-      const target = `${file}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-      this.db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
-    }
-    this.migrate();
+    try {
+      const applied = this.schemaVersion();
+      if (applied > SUPPORTED_SCHEMA_VERSION) throw new Error(`database-schema-too-new:${applied}>${SUPPORTED_SCHEMA_VERSION}`);
+      if (applied > 0 && applied < SUPPORTED_SCHEMA_VERSION && file !== ':memory:') {
+        // VACUUM INTO includes committed WAL pages. A failed backup aborts migration before writes.
+        const target = `${file}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+        this.db.prepare('VACUUM INTO ?').run(target);
+      }
+      this.migrate();
+    } catch (error) { this.db.close(); throw error; }
   }
 
   private schemaVersion(): number {
@@ -224,6 +222,7 @@ export class SQLiteStore {
       if (version === 5) this.applyVersion(5, () => this.migrateV5());
       else if (version === 6) this.applyVersion(6, () => this.migrateV6());
       else if (version === 7) this.applyVersion(7, () => this.migrateV7());
+      else if (version === 8) this.applyVersion(8, () => this.migrateV8());
     }
   }
 
@@ -299,6 +298,21 @@ export class SQLiteStore {
       child_identity_json TEXT, helper_identity_json TEXT, reason TEXT)`);
   }
 
+  /** Revoke the v5 backfill's authority where any linked effect lacks or contradicts identity. */
+  private migrateV8() {
+    const groups = this.db.prepare(`SELECT DISTINCT e.execution_id
+      FROM effects f JOIN executions e ON e.execution_id=f.execution_id
+      WHERE e.context_status!='resolved' OR f.context_status!='resolved'
+        OR e.scope_key IS NULL OR f.scope_key IS NULL OR f.scope_key!=e.scope_key
+      ORDER BY e.execution_id`).all() as { execution_id: string }[];
+    const execution = this.db.prepare("UPDATE executions SET scope_key=NULL, context_status='unresolved' WHERE execution_id=?");
+    const effects = this.db.prepare("UPDATE effects SET scope_key=NULL, context_status='unresolved' WHERE execution_id=?");
+    for (const { execution_id: id } of groups) {
+      execution.run(id);
+      effects.run(id);
+    }
+  }
+
   /** Additive columns keep existing databases readable; no data is rewritten or dropped. */
   private ensureMemoryColumns(table: 'places' | 'episodes', definitions: string[]) {
     const existing = new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map(column => column.name));
@@ -349,23 +363,9 @@ export class SQLiteStore {
     return row ? { ...row, context: parse(row.body_context), spec: parse(row.spec_json) } : undefined;
   }
 
-  /**
-   * Resolve the durable stable scope an execution belongs to (v0.2 semantics): the explicit
-   * `e.context` when supplied, otherwise the originating goal's body context, otherwise the
-   * context of an effect already written for this execution. An execution with no derivable
-   * scope stays explicitly unscoped and is hidden from every scoped control read rather than
-   * being guessed into the current world.
-   */
+  /** New executions use their own recorded identity, never a goal's or a child's. */
   private executionContext(e: any): { context: unknown; scopeKey: string | null; contextStatus: string } {
-    let context: unknown = e.context;
-    if (context === undefined && typeof e.goalId === 'string') {
-      const goal = this.getGoal(e.goalId);
-      if (goal && goal.context !== undefined) context = goal.context;
-    }
-    if (context === undefined && typeof e.executionId === 'string') {
-      const effect = this.db.prepare('SELECT context FROM effects WHERE execution_id=? ORDER BY effect_id LIMIT 1').get(e.executionId) as { context?: string } | undefined;
-      if (effect?.context) context = parse(effect.context);
-    }
+    const context: unknown = e.context;
     const scope = resolveStableScope((context && typeof context === 'object' ? context : undefined) as Record<string, unknown> | undefined);
     return {
       context: context ?? null,
@@ -396,8 +396,34 @@ export class SQLiteStore {
     return e;
   }
 
+  /** The scoped execution and every associated effect must agree before acting. */
+  private actionableExecution = `context_status='resolved' AND scope_key IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM effects f WHERE f.execution_id=executions.execution_id
+      AND (f.context_status!='resolved' OR f.scope_key IS NULL OR f.scope_key!=executions.scope_key))`;
+
+  getActionableExecution(id: string, context: unknown) {
+    const scope = resolveStableScope(context as Parameters<typeof resolveStableScope>[0]);
+    if (scope.status !== 'resolved') return undefined;
+    const scopeKey = canonicalScopeKey(scope.scope);
+    const row = this.db.prepare(`SELECT execution_id FROM executions
+      WHERE (execution_id=? OR proposal_id=?) AND scope_key=? AND ${this.actionableExecution}
+      ORDER BY (execution_id=?) DESC LIMIT 1`).get(id, id, scopeKey, id) as { execution_id: string } | undefined;
+    return row ? this.getExecutionById(row.execution_id) : undefined;
+  }
+
+  getExecutionById(id: string) {
+    return this.decodeExecution(this.db.prepare('SELECT * FROM executions WHERE execution_id=?').get(id));
+  }
+
+  getExecutionByProposal(proposalId: string) {
+    return this.decodeExecution(this.db.prepare('SELECT * FROM executions WHERE proposal_id=?').get(proposalId));
+  }
+
   getExecution(id: string) {
-    const row = this.db.prepare('SELECT * FROM executions WHERE execution_id=? OR proposal_id=?').get(id, id) as any;
+    return this.getExecutionById(id) ?? this.getExecutionByProposal(id);
+  }
+
+  private decodeExecution(row: any) {
     return row ? {
       executionId: row.execution_id,
       proposalId: row.proposal_id,
@@ -422,11 +448,11 @@ export class SQLiteStore {
   }
 
   updateExecutionStatus(id: string, status: string, reason?: string, outcome?: string) {
-    const existing = this.getExecution(id);
+    const existing = this.getExecutionById(id);
     if (existing && executionTerminal.has(existing.status) && existing.status !== status) return existing;
     this.db.prepare(`UPDATE executions SET status=?, reason=COALESCE(?,reason), outcome=COALESCE(?,outcome)
-      WHERE execution_id=? OR proposal_id=?`).run(status, reason ?? null, outcome ?? null, id, id);
-    return this.getExecution(id);
+      WHERE execution_id=?`).run(status, reason ?? null, outcome ?? null, id);
+    return this.getExecutionById(id);
   }
 
   private insertEffectTransition(effectId: string, revision: number, fromStatus: string | undefined, toStatus: string, actor: string, evidenceRef?: string) {
@@ -523,6 +549,21 @@ export class SQLiteStore {
 
   pendingEffects() {
     return (this.db.prepare("SELECT * FROM effects WHERE status NOT IN ('confirmed','partial','not-dispatched') ORDER BY effect_id").all() as any[])
+      .map(row => this.effectRow(row));
+  }
+
+  getEffectForRecovery(effectId: string, context: Parameters<typeof resolveStableScope>[0]) {
+    const resolved = resolveStableScope(context);
+    if (resolved.status !== 'resolved') return undefined;
+    const scope = this.effectScopePredicate(canonicalScopeKey(resolved.scope));
+    const row = this.db.prepare(`SELECT * FROM effects WHERE effect_id=? AND ${scope.sql}`).get(effectId, ...scope.values);
+    return this.effectRow(row);
+  }
+
+  pendingEffectsForScope(read: StableScopeRead) {
+    const scope = this.effectScopePredicate(read.scopeKey);
+    return (this.db.prepare(`SELECT * FROM effects WHERE ${scope.sql}
+      AND status NOT IN ('confirmed','partial','not-dispatched') ORDER BY effect_id`).all(...scope.values) as any[])
       .map(row => this.effectRow(row));
   }
 
@@ -631,14 +672,24 @@ export class SQLiteStore {
 
   /** Production read: only rows whose durable scope matches. Unresolved history is diagnostics-only. */
   listExecutionsScoped(scopeKey: string) {
-    return (this.db.prepare('SELECT execution_id FROM executions WHERE scope_key=? ORDER BY execution_id').all(scopeKey) as { execution_id: string }[])
+    return (this.db.prepare(`SELECT execution_id FROM executions WHERE scope_key=? AND ${this.actionableExecution} ORDER BY execution_id`).all(scopeKey) as { execution_id: string }[])
       .map(row => this.getExecution(row.execution_id)).filter((row): row is NonNullable<typeof row> => Boolean(row));
+  }
+
+  cancelExecutionsForScope(read: StableScopeRead, executionIds: string[], reason = 'operator-stop') {
+    const canceled: string[] = [];
+    const update = this.db.prepare(`UPDATE executions SET status='canceled', reason=? WHERE execution_id=? AND scope_key=? AND ${this.actionableExecution} AND status NOT IN ('succeeded','failed','canceled')`);
+    for (const id of executionIds) {
+      const result = update.run(reason, id, read.scopeKey);
+      if (result.changes > 0) canceled.push(id);
+    }
+    return canceled;
   }
 
   countExecutions(scopeKey?: string) {
     const row = scopeKey === undefined
       ? this.db.prepare('SELECT COUNT(*) AS count FROM executions').get()
-      : this.db.prepare('SELECT COUNT(*) AS count FROM executions WHERE scope_key=?').get(scopeKey);
+      : this.db.prepare(`SELECT COUNT(*) AS count FROM executions WHERE scope_key=? AND ${this.actionableExecution}`).get(scopeKey);
     return Number((row as { count: number }).count);
   }
 
@@ -650,23 +701,23 @@ export class SQLiteStore {
   listExecutionsPageForScope(read: StableScopeRead, options: { limit?: number; cursor?: string } = {}) {
     const limit = boundedLimit(options.limit);
     const start = boundedCursor(options.cursor);
-    const rows = (this.db.prepare('SELECT execution_id FROM executions WHERE scope_key=? ORDER BY execution_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)')
+    const rows = (this.db.prepare(`SELECT execution_id FROM executions WHERE scope_key=? AND ${this.actionableExecution} ORDER BY execution_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)`)
       .all(read.scopeKey, limit + 1, start) as Array<{ execution_id: string }>)
       .map(row => this.getExecution(row.execution_id)).filter((row): row is NonNullable<typeof row> => Boolean(row));
     return { items: rows.slice(0, limit), truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: String(start + limit) } : {}) };
   }
 
-  private effectScopePredicate(scopeKey: string, legacyScope?: Partial<StableScope>) {
-    if (legacyScope === undefined) return { sql: 'scope_key=?', values: [scopeKey] as unknown[] };
-    const legacy = this.columnScopeWhere(legacyScope, 'context');
-    return { sql: `(scope_key=? OR (scope_key IS NULL AND json_valid(context) AND ${legacy.sql}))`, values: [scopeKey, ...legacy.values] };
+  private effectScopePredicate(scopeKey: string) {
+    return { sql: `context_status='resolved' AND scope_key=? AND EXISTS (
+      SELECT 1 FROM executions WHERE executions.execution_id=effects.execution_id
+        AND executions.scope_key=effects.scope_key AND ${this.actionableExecution})`, values: [scopeKey] as unknown[] };
   }
 
-  /** Bounded scoped lookup, including legacy simulation only with a matching stored context. */
+  /** Bounded scoped lookup; unscoped historical access is diagnostic-only. */
   listEffectsPageForScope(read: StableScopeRead, options: { executionId?: string; limit?: number; cursor?: string } = {}) {
     const limit = boundedLimit(options.limit);
     const start = boundedCursor(options.cursor);
-    const scope = this.effectScopePredicate(read.scopeKey, read.legacyEffectScope);
+    const scope = this.effectScopePredicate(read.scopeKey);
     const clauses = [scope.sql];
     const values = [...scope.values];
     if (options.executionId !== undefined) { clauses.push('execution_id=?'); values.push(options.executionId); }
@@ -695,14 +746,14 @@ export class SQLiteStore {
    * Bounded SQL page; `limit + 1` detects truncation without counting the table (FEC-56).
    * A production caller passes scopeKey so another world's effects never load at all.
    */
-  listEffectsPage(executionId: string | undefined, options: { scopeKey?: string; legacyScope?: Partial<StableScope>; limit?: number; cursor?: string; maxLimit?: number } = {}) {
+  listEffectsPage(executionId: string | undefined, options: { scopeKey?: string; limit?: number; cursor?: string; maxLimit?: number } = {}) {
     const limit = Math.min(Math.max(Math.trunc(options.limit ?? 20), 1), options.maxLimit ?? 100);
     const after = options.cursor ?? '';
     const clauses: string[] = ['effect_id>?'];
     const values: unknown[] = [after];
     if (executionId !== undefined) { clauses.push('execution_id=?'); values.push(executionId); }
     if (options.scopeKey !== undefined) {
-      const scope = this.effectScopePredicate(options.scopeKey, options.legacyScope);
+      const scope = this.effectScopePredicate(options.scopeKey);
       clauses.push(scope.sql);
       values.push(...scope.values);
     }
@@ -713,11 +764,11 @@ export class SQLiteStore {
     return { items, truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: items[items.length - 1]?.effectId } : {}) };
   }
 
-  countEffects(scopeKey?: string, legacyScope?: Partial<StableScope>, executionId?: string) {
+  countEffects(scopeKey?: string, executionId?: string) {
     const clauses: string[] = [];
     const values: unknown[] = [];
     if (scopeKey !== undefined) {
-      const scope = this.effectScopePredicate(scopeKey, legacyScope);
+      const scope = this.effectScopePredicate(scopeKey);
       clauses.push(scope.sql);
       values.push(...scope.values);
     }

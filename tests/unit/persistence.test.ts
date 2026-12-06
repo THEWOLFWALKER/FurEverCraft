@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
+import { EffectCoordinator } from '../../src/execution/effect-coordinator.js';
+import { Executor } from '../../src/execution/runtime.js';
+import { createRuntime } from '../../src/execution/factory.js';
+import { canonicalScopeKey, resolveStableScope } from '../../src/contracts/context.js';
 import { SQLiteStore } from '../../src/persistence/store.js';
 
 const context = { serverProfileId: 'fixture', worldGenerationId: 'world-a', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' };
@@ -11,6 +16,207 @@ const tempDb = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'furevercra
 function execution() {
   return { executionId: 'execution-1', proposalId: 'proposal-1', proposalHash: 'hash-1', goalId: 'goal-1', skillId: 'place_one', skillVersion: '1.0.0', status: 'queued' };
 }
+
+const legacyA = { ...context, accountId: 'account-a' };
+const legacyB = { ...context, accountId: 'account-b' };
+const keyFor = (value: typeof legacyA) => {
+  const scope = resolveStableScope(value);
+  if (scope.status !== 'resolved') throw new Error('invalid-fixture-scope');
+  return canonicalScopeKey(scope.scope);
+};
+function seedLegacy(file: string, version: 4 | 7) {
+  const db = new Database(file);
+  try {
+    db.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+      CREATE TABLE goals(goal_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL, body_context TEXT NOT NULL, spec_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE executions(execution_id TEXT PRIMARY KEY, proposal_id TEXT UNIQUE NOT NULL, proposal_hash TEXT NOT NULL, goal_id TEXT NOT NULL, skill_id TEXT NOT NULL, skill_version TEXT NOT NULL, status TEXT NOT NULL, reason TEXT, outcome TEXT, checkpoint_json TEXT);
+      CREATE TABLE effects(effect_id TEXT PRIMARY KEY, execution_id TEXT NOT NULL REFERENCES executions(execution_id), context TEXT NOT NULL, status TEXT NOT NULL, intent_json TEXT NOT NULL, evidence_json TEXT);`);
+    for (let i = 1; i <= 4; i++) db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(i, 'fixture');
+    for (const [id, scope, status] of [['a', legacyA, 'active'], ['b', legacyB, 'active'], ['unresolved', context, 'active']] as const) {
+      db.prepare('INSERT INTO goals VALUES (?,1,?,?,?,\'fixture\',\'fixture\')').run(id, status, JSON.stringify(scope), JSON.stringify({ text: id }));
+    }
+    for (const id of ['same', 'none', 'foreign', 'missing', 'mixed']) db.prepare(`INSERT INTO executions(execution_id,proposal_id,proposal_hash,goal_id,skill_id,skill_version,status) VALUES (?,?,?,'a','place_one','1','running')`).run(id, `prop-${id}`, `hash-${id}`);
+    for (const [id, parent, scope] of [['same', 'same', legacyA], ['foreign', 'foreign', legacyB], ['missing', 'missing', context], ['mixed-good', 'mixed', legacyA], ['mixed-bad', 'mixed', legacyB]] as const) {
+      db.prepare(`INSERT INTO effects VALUES (?,?,?,'may-have-dispatched','{"kind":"place","x":1,"y":1}','{"historical":true}')`).run(id, parent, JSON.stringify(scope));
+    }
+    if (version === 7) {
+      // Recreate the already-deployed v5/v6 backfill and version ledger, independent of the code under test.
+      db.exec(`ALTER TABLE goals ADD COLUMN scope_key TEXT; ALTER TABLE goals ADD COLUMN context_status TEXT NOT NULL DEFAULT 'unresolved';
+        ALTER TABLE executions ADD COLUMN context_json TEXT; ALTER TABLE executions ADD COLUMN scope_key TEXT; ALTER TABLE executions ADD COLUMN context_status TEXT NOT NULL DEFAULT 'unresolved'; ALTER TABLE executions ADD COLUMN bundle_digest TEXT; ALTER TABLE executions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE effects ADD COLUMN scope_key TEXT; ALTER TABLE effects ADD COLUMN context_status TEXT NOT NULL DEFAULT 'unresolved'; ALTER TABLE effects ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE effects ADD COLUMN parent_effect_id TEXT; ALTER TABLE effects ADD COLUMN logical_action_id TEXT; ALTER TABLE effects ADD COLUMN action_ordinal INTEGER;
+        ALTER TABLE effects ADD COLUMN target_satisfied INTEGER; ALTER TABLE effects ADD COLUMN attribution TEXT; ALTER TABLE effects ADD COLUMN evidence_level TEXT NOT NULL DEFAULT 'legacy-unreviewed';
+        CREATE TABLE effect_transitions(effect_id TEXT NOT NULL, revision INTEGER NOT NULL, from_status TEXT, to_status TEXT NOT NULL, actor TEXT NOT NULL, evidence_ref TEXT, created_at TEXT NOT NULL, PRIMARY KEY(effect_id, revision));
+        CREATE TABLE runtime_control_interlock(id INTEGER PRIMARY KEY,status TEXT NOT NULL,updated_at TEXT NOT NULL,child_identity_json TEXT,helper_identity_json TEXT,reason TEXT);
+        UPDATE effects SET logical_action_id='legacy:'||effect_id, action_ordinal=0;`);
+      for (const [id, scope] of [['a', legacyA], ['b', legacyB]] as const) db.prepare("UPDATE goals SET scope_key=?,context_status='resolved' WHERE goal_id=?").run(keyFor(scope), id);
+      const scope = resolveStableScope(legacyA);
+      if (scope.status !== 'resolved') throw new Error('invalid-fixture-scope');
+      db.prepare("UPDATE executions SET scope_key=?,context_status='resolved',context_json=?").run(keyFor(legacyA), JSON.stringify(scope.scope));
+      for (const [id, effectScope] of [['same', legacyA], ['foreign', legacyB], ['mixed-good', legacyA], ['mixed-bad', legacyB]] as const) db.prepare("UPDATE effects SET scope_key=?,context_status='resolved' WHERE effect_id=?").run(keyFor(effectScope), id);
+      for (let i = 5; i <= 7; i++) db.prepare('INSERT INTO schema_migrations VALUES (?, ?)').run(i, 'fixture');
+      db.exec(`CREATE TABLE action_receipts(receipt_id TEXT PRIMARY KEY,scope TEXT NOT NULL,command_id TEXT NOT NULL,status TEXT NOT NULL,result_json TEXT,context_json TEXT,payload_hash TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,request_json_hash TEXT,full_result_json TEXT,result_code TEXT,context_status TEXT NOT NULL DEFAULT 'unresolved', UNIQUE(scope,command_id));`);
+    }
+  } finally { db.close(); }
+}
+
+it.each([4, 7] as const)('isolates conflicting and incomplete history from genuine v%i files, including recovery and control', async version => {
+  const file = tempDb();
+  seedLegacy(file, version);
+  const versions = (db: Database.Database) => (db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get() as { version: number }).version;
+  const raw = (db: Database.Database) => db.prepare('SELECT effect_id,context,status,evidence_json FROM effects ORDER BY effect_id').all();
+  const readonly = new SQLiteStore(file, { readonly: true });
+  const baseline = raw(readonly.db);
+  try { expect(versions(readonly.db)).toBe(version); } finally { readonly.close(); }
+  const candidate = new SQLiteStore(file);
+  try {
+    const scope = resolveStableScope(legacyA);
+    if (scope.status !== 'resolved') throw new Error('invalid-fixture-scope');
+    expect(candidate.listExecutionsPageForScope({ scope: scope.scope, scopeKey: keyFor(legacyA) }).items.map(e => e.executionId)).toEqual(['none', 'same']);
+    expect(raw(candidate.db)).toEqual(baseline);
+  } finally { candidate.close(); }
+  const sink: string[] = [];
+  try {
+    for (const scope of [legacyA, legacyB]) {
+      const bridge = new FakeClientBridge(16, { context: scope });
+      const dispatch = bridge.dispatchChat.bind(bridge);
+      bridge.dispatchChat = text => { sink.push(text); return dispatch(text); };
+      const place = bridge.place.bind(bridge);
+      bridge.place = (x, y) => { sink.push(`place:${x},${y}`); return place(x, y); };
+      const model: string[] = [];
+      const runtime = createRuntime({ db: file, bridge, modelProvider: 'openai', transport: { async post(_url, payload) {
+        model.push(JSON.stringify(payload));
+        return { choices: [{ message: { content: 'offline fixture' }, finish_reason: 'stop' }] };
+      } } });
+      try {
+        const receipt = await runtime.control.command({ requestId: 'recover', command: 'recover', payload: {} });
+        expect(receipt.state).toBe('terminal');
+        expect(receipt.result).toMatchObject({ reconciled: scope === legacyA ? [{ effectId: 'same', status: 'ambiguous' }] : [] });
+        const recovery = new EffectCoordinator(runtime.store, { actor: 'recovery' });
+        for (const id of ['foreign', 'missing', 'mixed-good', 'mixed-bad']) {
+          expect(recovery.recover(id, { source: 'fixture' }, { context: scope })).toMatchObject({ status: 'not-found' });
+        }
+        const quarantined = runtime.store.db.prepare("SELECT effect_id,revision FROM effects WHERE effect_id!='same' ORDER BY effect_id").all();
+        expect(quarantined).toEqual(['foreign', 'missing', 'mixed-bad', 'mixed-good'].map(effect_id => ({ effect_id, revision: 0 })));
+        expect(raw(runtime.store.db).filter((row: any) => row.effect_id !== 'same')).toEqual(baseline.filter((row: any) => row.effect_id !== 'same'));
+        expect(runtime.store.getEffect('same')).toMatchObject({ status: 'ambiguous', revision: 1 });
+        expect(runtime.control.executions().map(e => e.executionId)).toEqual(scope === legacyA ? ['none', 'same'] : []);
+        expect(await runtime.control.command({ requestId: 'cancel', command: 'cancel', payload: { executionId: 'foreign' } })).toMatchObject({ state: 'unknown', code: 'execution-not-found' });
+        expect(await runtime.router.invoke({ id: 'cancel', name: 'cancel_execution', arguments: '{"executionId":"mixed"}' })).toMatchObject({ ok: false, error: 'execution-not-found' });
+        expect(runtime.control.effects().map(e => e.effectId)).toEqual(scope === legacyA ? ['same'] : []);
+        // A complete body selects its own active goal; an account-less attachment cannot wake either goal.
+        bridge.context.accountId = undefined;
+        await runtime.scheduler.flush();
+        expect(model).toHaveLength(0);
+        bridge.context.accountId = scope.accountId;
+        runtime.scheduler.wake('scope-positive');
+        await runtime.scheduler.flush();
+        expect(model).toHaveLength(1);
+        expect(model[0]).not.toContain('mixed-good');
+        expect(sink).toEqual([]);
+      } finally { await runtime.close(); }
+    }
+    const anonymous = createRuntime({ db: file });
+    try {
+      expect(anonymous.control.executions()).toEqual([]);
+      expect(anonymous.control.effects()).toEqual([]);
+      expect(await anonymous.control.command({ requestId: 'recover', command: 'recover', payload: {} })).toMatchObject({ state: 'terminal', result: { reconciled: [], suspendedExecutions: [] } });
+      expect(anonymous.store.db.prepare('SELECT effect_id,revision FROM effects ORDER BY effect_id').all()).toEqual(
+        ['foreign', 'missing', 'mixed-bad', 'mixed-good', 'same'].map(effect_id => ({ effect_id, revision: effect_id === 'same' ? 1 : 0 })),
+      );
+    } finally { await anonymous.close(); }
+  } finally { fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+});
+
+it('does not authorize an out-of-scope execution whose ID collides with an in-scope proposal', () => {
+  const store = new SQLiteStore(':memory:');
+  try {
+    const create = (executionId: string, proposalId: string, context: typeof legacyA | typeof legacyB) =>
+      store.saveExecution({ executionId, proposalId, context, goalId: 'g', proposalHash: 'hash', skillId: 'place_one', skillVersion: '1', status: 'running' });
+    create('colliding', 'foreign-proposal', legacyB);
+    create('safe', 'colliding', legacyA);
+    const executor = new Executor(new FakeClientBridge(16, { context: legacyA }), store);
+    executor.cancel('colliding');
+    expect(store.db.prepare('SELECT execution_id,status FROM executions ORDER BY execution_id').all()).toEqual([
+      { execution_id: 'colliding', status: 'running' }, { execution_id: 'safe', status: 'canceled' },
+    ]);
+  } finally { store.close(); }
+});
+
+it('replays an existing unscoped simulated receipt without a second sink write and separates a named account', async () => {
+  const file = tempDb();
+  const writes: string[] = [];
+  const body = (accountId?: string) => {
+    const bridge = new FakeClientBridge(16, { context: accountId ? { accountId } : {} });
+    const dispatch = bridge.dispatchChat.bind(bridge);
+    bridge.dispatchChat = text => { writes.push(text); return dispatch(text); };
+    return bridge;
+  };
+  const request = { requestId: 'historical-chat', command: 'chat' as const, payload: { text: 'original' } };
+  try {
+    const first = createRuntime({ db: file, bridge: body() });
+    try { expect(await first.control.command(request)).toMatchObject({ state: 'terminal' }); }
+    finally { await first.close(); }
+    // The writer above is only a receipt fixture. Mark its schema v7 to exercise that same receipt across v8.
+    const db = new Database(file);
+    try { db.prepare('DELETE FROM schema_migrations WHERE version=8').run(); }
+    finally { db.close(); }
+    const reopened = createRuntime({ db: file, bridge: body() });
+    try {
+      expect(await reopened.control.command(request)).toMatchObject({ state: 'terminal' });
+      expect(await reopened.control.command({ ...request, payload: { text: 'changed' } })).toMatchObject({ state: 'conflict', code: 'command-payload-conflict' });
+      expect(writes).toEqual(['original']);
+      expect(await reopened.control.command({ requestId: 'anonymous-goal', command: 'goal.set', payload: { goalId: 'anonymous', text: 'no scope' } })).toMatchObject({ state: 'rejected', code: 'goal-scope-unresolved' });
+      expect(reopened.store.getGoal('anonymous')).toBeUndefined();
+    } finally { await reopened.close(); }
+    const other = createRuntime({ db: file, bridge: body('explicit-other') });
+    try {
+      expect(await other.control.command({ ...request, payload: { text: 'other-account' } })).toMatchObject({ state: 'terminal' });
+      expect(writes).toEqual(['original', 'other-account']);
+    } finally { await other.close(); }
+  } finally { fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+});
+
+it('backs up WAL contents and rolls back interrupted v8 before reopening the same file', () => {
+  const file = tempDb();
+  seedLegacy(file, 7);
+  const writer = new Database(file);
+  try {
+    writer.pragma('journal_mode = WAL');
+    writer.pragma('wal_autocheckpoint = 0');
+    writer.exec(`UPDATE effects SET evidence_json='{"walOnly":true}' WHERE effect_id='foreign';
+      CREATE TRIGGER interrupt_v8 BEFORE UPDATE OF scope_key ON effects
+      WHEN NEW.scope_key IS NULL AND OLD.effect_id='foreign'
+      BEGIN SELECT RAISE(ABORT, 'fixture-interrupted-v8'); END;`);
+    expect(fs.statSync(`${file}-wal`).size).toBeGreaterThan(32);
+    expect(() => new SQLiteStore(file)).toThrow('fixture-interrupted-v8');
+    const dir = path.dirname(file);
+    const backup = fs.readdirSync(dir).filter(name => name.startsWith('state.sqlite.backup-'));
+    expect(backup).toHaveLength(1);
+    const snapshots = (db: Database.Database) => ({
+      versions: db.prepare('SELECT * FROM schema_migrations ORDER BY version').all(),
+      executions: db.prepare('SELECT * FROM executions ORDER BY execution_id').all(),
+      effects: db.prepare('SELECT * FROM effects ORDER BY effect_id').all(),
+    });
+    const backedUp = new SQLiteStore(path.join(dir, backup[0]!), { readonly: true });
+    const failed = new SQLiteStore(file, { readonly: true });
+    try {
+      expect(snapshots(failed.db)).toEqual(snapshots(backedUp.db));
+      expect(failed.db.prepare("SELECT scope_key FROM executions WHERE execution_id='foreign'").get()).toEqual({ scope_key: keyFor(legacyA) });
+      expect(backedUp.db.prepare("SELECT evidence_json FROM effects WHERE effect_id='foreign'").get()).toEqual({ evidence_json: '{"walOnly":true}' });
+      expect(failed.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toEqual({ version: 7 });
+    } finally { failed.close(); backedUp.close(); }
+    writer.exec('DROP TRIGGER interrupt_v8');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reopened = new SQLiteStore(file);
+      try {
+        expect(reopened.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations WHERE version=8').get()).toEqual({ count: 1 });
+        expect(reopened.db.prepare("SELECT status,scope_key,context_status,evidence_json FROM effects WHERE effect_id='foreign'").get())
+          .toEqual({ status: 'may-have-dispatched', scope_key: null, context_status: 'unresolved', evidence_json: '{"walOnly":true}' });
+      } finally { reopened.close(); }
+    }
+  } finally { writer.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true }); }
+});
 
 describe('SQLiteStore W04 persistence', () => {
   it('filters foreign and unresolved execution rows from a scoped executable read', () => {
@@ -36,17 +242,17 @@ describe('SQLiteStore W04 persistence', () => {
     const ro = new SQLiteStore(file, { readonly: true });
     expect(ro.readonlyMode).toBe(true);
     expect(fs.statSync(file).mtimeMs).toBe(before.mtimeMs);
-    expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 7 });
+    expect(ro.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 8 });
     ro.db.close(); fs.rmSync(path.dirname(file), { recursive: true, force: true });
     expect(hashBefore.length).toBeGreaterThan(0);
   });
 
   it('reopening a v4 in-memory store leaves schema migration set stable', () => {
     const first = new SQLiteStore(':memory:');
-    expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 7 });
+    expect(first.db.prepare('SELECT MAX(version) AS version FROM schema_migrations').get()).toMatchObject({ version: 8 });
     first.db.close();
     const second = new SQLiteStore(':memory:');
-    expect(second.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get()).toMatchObject({ count: 7 });
+    expect(second.db.prepare('SELECT COUNT(*) AS count FROM schema_migrations').get()).toMatchObject({ count: 8 });
     second.db.close();
   });
   it('persists proposals, action receipts and pending effects across restart', () => {

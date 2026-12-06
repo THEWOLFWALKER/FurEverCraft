@@ -1,4 +1,4 @@
-import { matchesBridgeScope } from '../bridge/capabilities.js';
+import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import { EffectCoordinator } from './effect-coordinator.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
@@ -84,19 +84,14 @@ export class SessionRuntime {
       // Only effects belonging to the body we are attached to may be reconciled. Records of
       // other worlds/accounts are left untouched for their own session to resolve.
       const stable = { ...this.bridge.context };
-      const foreign: Array<{ effectId: string; status: string }> = [];
-      const foreignExecutions = new Set<string>();
-      const ownedExecutions = new Set<string>();
+      const resolved = resolveStableScope(stable);
+      const scopeKey = resolved.status === 'resolved' ? canonicalScopeKey(resolved.scope) : undefined;
+      const pending = resolved.status === 'resolved' && scopeKey
+        ? this.store.pendingEffectsForScope({ scopeKey, scope: resolved.scope }) : [];
       const coordinator = new EffectCoordinator(this.store, { actor: 'recovery' });
-      for (const effect of this.store.pendingEffects()) {
-        const effectId = effect.effect_id ?? effect.effectId;
+      for (const effect of pending) {
+        const effectId = effect.effectId;
         const effectContext = effect.context as BodyContext;
-        if (!sameWorldScope(effectContext, stable)) {
-          foreign.push({ effectId, status: String(effect.status) });
-          if (typeof effect.execution_id === 'string') foreignExecutions.add(effect.execution_id);
-          continue;
-        }
-        if (typeof effect.execution_id === 'string') ownedExecutions.add(effect.execution_id);
         if (this.isExecutionActive(effect.executionId)) continue;
         // A reconnect changes connection/body epoch but not the world. Those effects are
         // re-checked against the new session's evidence; they are never re-attributed blindly.
@@ -129,7 +124,7 @@ export class SessionRuntime {
           evidence = { source: 'recovery-observation', error: observed.error, message: observed.error, intent: effect.intent, dispatched: effect.status, crossEpoch };
         }
         const recoveryEvidence = { ...evidence, targetSatisfied, attribution: 'unattributed' };
-        const result = coordinator.recover(effectId, recoveryEvidence, { expectedRevision: effect.revision });
+        const result = coordinator.recover(effectId, recoveryEvidence, { context: stable, expectedRevision: effect.revision });
         if (result.status !== 'applied') throw new Error('effect-recovery-' + result.status);
         reconciled.push({ effectId, status: result.effect.status });
       }
@@ -139,13 +134,10 @@ export class SessionRuntime {
       // suspended/ambiguous (never succeeded) so the operator or a new explicit run can act.
       const inFlight = new Set(['queued', 'running', 'stopping', 'verifying']);
       const suspendedExecutions: string[] = [];
-      for (const execution of this.store.listExecutions()) {
+      const executions = scopeKey ? this.store.listExecutionsScoped(scopeKey) : [];
+      for (const execution of executions) {
         const executionId = execution.executionId;
-        if (!inFlight.has(String(execution.status))) continue;
-        if (foreignExecutions.has(executionId) || this.isExecutionActive(executionId)) continue;
-        // Legacy rows may derive scope from a known local effect. An unscoped row with no
-        // effect cannot be assigned to this session merely because it is still in flight.
-        if (execution.context ? !matchesBridgeScope(execution.context, this.bridge) : !ownedExecutions.has(executionId)) continue;
+        if (!inFlight.has(String(execution.status)) || this.isExecutionActive(executionId)) continue;
         const updated = this.store.updateExecutionStatus(executionId, 'suspended', 'recovered-after-restart', 'ambiguous');
         if (updated && updated.status === 'suspended') suspendedExecutions.push(executionId);
       }
@@ -154,7 +146,7 @@ export class SessionRuntime {
       const attempts = this._attempts;
       // A completed recovery clears the consecutive-failure budget.
       this._attempts = 0;
-      this.events.publish('runtime.recovered', { executions: this.store.listExecutions().length, effects: reconciled.length, foreignEffects: foreign.length, suspendedExecutions, ownerId: this.ownerId, recoveryAttempts: attempts }, true);
+      this.events.publish('runtime.recovered', { executions: executions.length, effects: reconciled.length, suspendedExecutions, ownerId: this.ownerId, recoveryAttempts: attempts }, true);
       return { recovered: true, context: this.bridge.context, reconciled, suspendedExecutions, attempts, budget: this.maxRecoveryAttempts };
     } catch (error) {
       this.started = false;

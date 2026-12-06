@@ -51,7 +51,7 @@ describe('P14/P15 shared control state for the web UI', () => {
   });
 
   it('makes every operator write observable through the same store the web reads', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'web-control-fixture' } }), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await runtime.control.command({ requestId: 'g1', command: 'goal.set', payload: { goalId: 'web-goal', text: 'watch the area' } });
       expect(runtime.control.goals()).toMatchObject([{ goal_id: 'web-goal', revision: 1, status: 'active' }]);

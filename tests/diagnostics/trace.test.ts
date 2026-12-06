@@ -22,7 +22,7 @@ const record = (seq: string, kind = 'fixture.event'): TraceRecord => ({ ...event
 
 describe('P21 offline trace and replay', () => {
   it('exports redacted runtime events and replays diagnostics without side effects', async () => {
-    const runtime = createRuntime();
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'trace-fixture' } }) });
     try {
       const recorder = new TraceRecorder();
       const first = await runtime.control.command({ requestId: 'trace-goal', command: 'goal.set', payload: { goalId: 'g', text: 'inspect' } });
@@ -111,11 +111,11 @@ describe('P21 offline trace and replay', () => {
   });
 
   it('explains why a runtime stopped from a durable fault trace', () => {
-    const runtime = createRuntime({ maxRecoveryAttempts: 1 });
+    const runtime = createRuntime({ maxRecoveryAttempts: 1, bridge: new FakeClientBridge(12, { context: { accountId: 'trace-fixture' } }) });
     try {
       // Inject a store failure during recovery. The session consumes its only attempt,
       // records the failure durably and stays suspended instead of pretending success.
-      Object.defineProperty(runtime.store, 'pendingEffects', { value: () => { throw new Error('store-unavailable'); } });
+      Object.defineProperty(runtime.store, 'pendingEffectsForScope', { value: () => { throw new Error('store-unavailable'); } });
       expect(() => runtime.session.start()).toThrow('store-unavailable');
       expect(runtime.session.state).toBe('suspended');
       const document = exportTraceFromStore(runtime.store);

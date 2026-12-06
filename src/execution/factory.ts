@@ -142,6 +142,7 @@ export type RuntimeAssembly = {
   ownership?: RuntimeOwnershipLock;
   startBridgeService?(): Promise<void>;
   observationAvailable(): boolean;
+  cancelOwnedExecutions(): void;
   whenActionsSettle(): Promise<void>;
   start(): Promise<void>;
   recover(): Promise<import('./session.js').RecoveryResult>;
@@ -387,7 +388,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       if (control.pausedValue || control.stoppingValue || !observationAvailable()) return;
       // Use the actual active goal (and its revision) so user goals can progress; without one
       // there is nothing to drive and the wake is a no-op.
-      const active = store.listGoalsScoped(runtimeScopeKey(), 'active')[0];
+      const active = goalManager.activeForScope(bridge.context)[0];
       if (!active) return;
       await loop.run([{ role: 'user', content: `Scheduler wake: ${reason}. Continue the active goal or report the next blocked step.` }], undefined, AbortSignal.any([signal, control.abortSignal]), { goalId: active.goal_id, goalRevision: active.revision, store, owner: session.ownerId });
     }, 25);
@@ -461,6 +462,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       ...(bridgeService ? { bridgeService, startBridgeService } : {}),
       dependencies, ownerId: session.ownerId, inputsEnabled, ownership, observationAvailable,
+      cancelOwnedExecutions() { executor.cancelAll('operator-interrupt'); },
       async whenActionsSettle() { await Promise.all([executor.whenIdle(), loop.whenIdle()]); },
       start(): Promise<void> {
         if (closing) return Promise.reject(new Error('runtime-closed'));

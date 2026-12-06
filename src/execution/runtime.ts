@@ -1,4 +1,3 @@
-import { matchesBridgeScope } from '../bridge/capabilities.js';
 import { nextId, type BodyContext, type Clock, type Execution, SystemClock } from '../contracts/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
@@ -16,6 +15,7 @@ export const leaseContextEpoch = bodyContextKey;
 export type ExecutionStage = 'prepare' | 'dispatch' | 'verify' | 'complete';
 export type Progress = { stage: ExecutionStage; completed: number; total?: number; message?: string; at: number };
 export type ExecutorOptions = { clock?: Clock; leaseTtl?: number; watchdogTtl?: number; inputsEnabled?: () => boolean };
+type ActiveExecution = { lease: Lease; watchdog?: string; canceled: boolean; controller: AbortController; token: symbol };
 const executionTerminal = new Set(['succeeded', 'failed', 'canceled']);
 
 export class InputArbiter {
@@ -97,9 +97,9 @@ export class Executor {
   async start(goalId: string, skillId: string, args: Record<string, unknown>, fn: (lease: Lease, report: (p: Omit<Progress, 'at'>) => void, signal: AbortSignal) => unknown | Promise<unknown>, goalRevision?: number): Promise<Execution> {
     const proposalId = String(args.proposalId ?? nextId('proposal'));
     const proposalHash = canonicalProposalHash({ skillId, args, ...(goalRevision === undefined ? {} : { goalRevision }) });
-    const existing = this.store.getExecution?.(proposalId);
+    const existing = this.store.getExecutionByProposal(proposalId);
     if (existing) {
-      if (!matchesBridgeScope(existing.context, this.bridge)) throw new Error('proposal-id-scope-conflict');
+      if (this.store.getActionableExecution(existing.executionId, this.bridge.context)?.executionId !== existing.executionId) throw new Error('proposal-id-scope-conflict');
       if (existing.goalId !== goalId) throw new Error('proposal-id-goal-conflict');
       if (existing.proposalHash !== proposalHash) throw new Error('proposal-id-conflict');
       return existing as Execution;
@@ -188,9 +188,10 @@ export class Executor {
     return execution;
   }
 
-  cancel(executionId: string) {
-    const execution = this.store.getExecution(executionId);
+  cancel(id: string) {
+    const execution = this.store.getActionableExecution(id, this.bridge.context);
     if (!execution || ['succeeded', 'failed', 'canceled'].includes(execution.status)) return execution;
+    const { executionId } = execution;
     const active = this.active.get(executionId);
     if (!active) { this.store.updateExecutionStatus?.(executionId, 'canceled', 'cancel-requested-no-active-owner'); return this.store.getExecution(executionId); }
     active.canceled = true;
@@ -200,22 +201,28 @@ export class Executor {
   }
   /** Cancel every execution this executor is currently driving (control-loss shutdown path). */
   cancelAll(reason = 'canceled') {
-    for (const executionId of [...this.active.keys()]) {
-      const execution = this.store.getExecution(executionId);
-      if (!execution || ['succeeded', 'failed', 'canceled'].includes(execution.status)) continue;
-      const active = this.active.get(executionId);
-      if (active) { active.canceled = true; active.controller.abort(); }
-      this.store.updateExecutionStatus?.(executionId, 'stopping', reason);
+    const snapshot = [...this.active.entries()];
+    const pending: Array<{ executionId: string; active: ActiveExecution }> = [];
+    // Physical ownership is revoked first. A broken durable write must never prevent the next
+    // owner from receiving abort/release.
+    for (const [executionId, active] of snapshot) {
+      try { active.canceled = true; active.controller.abort(); pending.push({ executionId, active }); } catch { /* continue physical aborts */ }
+    }
+    // Durable status is advisory and best effort after every controller has been signaled.
+    for (const { executionId } of pending) {
+      try { this.store.updateExecutionStatus?.(executionId, 'stopping', reason); } catch { /* retain uncertain durable state */ }
     }
   }
   /** True while this process still owns and drives the execution. Recovery must not suspend it. */
   isActive(executionId: string): boolean { return this.active.has(executionId); }
   progress(executionId: string) { return this.progressByExecution.get(executionId); }
   watchdog(executionId: string) { const execution = this.store.getExecution(executionId); if (execution && executionTerminal.has(execution.status)) return; const active = this.active.get(executionId); if (active) { active.canceled = true; active.controller.abort(); this.arbiter.release(active.lease.leaseId, executionId); this.active.delete(executionId); this.store.updateExecutionStatus?.(executionId, 'failed', 'watchdog-timeout', 'unknown'); } }
-  /** Reconcile an effect result without ever promoting an unknown outcome to success. */
+  /** Reconcile a scoped execution without treating an unknown outcome as success. */
   reconcile(executionId: string, outcome: 'confirmed' | 'partial' | 'ambiguous') {
+    const execution = this.store.getActionableExecution(executionId, this.bridge.context);
+    if (!execution) return undefined;
     const status = outcome === 'confirmed' ? 'succeeded' : outcome === 'partial' ? 'suspended' : 'failed';
-    this.store.updateExecutionStatus?.(executionId, status, undefined, outcome);
+    this.store.updateExecutionStatus?.(execution.executionId, status, undefined, outcome);
     return outcome;
   }
   private assertLive(executionId: string) { const active = this.active.get(executionId); if (!active || active.canceled) throw new Error('execution-canceled'); this.arbiter.validate(active.lease.leaseId, executionId); }

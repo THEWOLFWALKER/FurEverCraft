@@ -77,6 +77,7 @@ npm run cli -- attach --url http://127.0.0.1:3000
 - `bridge:fixture` 与 `bridge:protocol` 都是**离线 fixture/检查路径，不是 live**。`bridge:fixture` 用 `configs/bridge-fixture.example.json` 启动本地字节回环，`bridge:protocol` 用 `configs/simulated.json` 运行本地字节回环。查看配置使用 `bridge --mode inspect`。
 - `bridge --mode play-replay` 从 JSON 回放已拆帧的 26.3 候选 PLAY 样本。每项提供 `direction`、该方向连续递增的字符串 `sequence`，以及含包 ID 的 `payloadHex`。输出 `synthetic`、各类解码计数和可用的三维锚点。该模式的网络与输入门禁关闭，无法解析的碰撞几何保留未知。
 - `serve --loopback-player` 使用本地 TCP 双端夹具、观察 worker、固定三维地形、脚本模型和假 helper。默认数据库为 `:memory:`。启动后用控制台发送 `message walk 0 3`，或用 `goal set walk-test walk 0 3` 保存目标。坐标是夹具中的 x/z，范围为 0–5。可通过 `chat hello` 验证普通聊天，或通过 `message gather stone` 采集夹具里的石块。首次连接使用夹具凭据模拟注册，重连模拟登录。
+- 通用 `serve --profile simulated`（未连接有明确账号的身体）可用于匿名离线观察、聊天与停止；它会以 `goal-scope-unresolved` 拒绝新建目标，也不会读取或恢复账号未解析的历史执行。要体验保存目标和自动推进，请使用上面的 `--loopback-player`。匿名配置下已持久化的命令回执仍按原作用域幂等重放，不重新派发。
 - 加上 `--fixture-disconnect-on-walk 2` 可在第二次走路派发后切断回环连接。等待状态显示 disconnected 后执行 `recover`，已保存目标会在新连接上重新规划，旧执行可以在 `executions` 中查看。程序限制此夹具在 `127.0.0.1` 的 simulated 模式启动。
 - 若同时指定 `--fixture-auto-reconnect`，回环夹具会按有限的退避预算重连，无需手动发送 `recover`。
 - 已装配的会话适配器把连接与首份可信观测限制在 15 秒内，结束阶段有 2 秒期限。失去当前观测时，旧输入不得继续；卡住的适配器在真正结束前不与新会话重叠。模型请求共享队列及重试预算，供应商挂起时保留并发占位直到请求结束，已派发的游戏动作继续按回执对账。

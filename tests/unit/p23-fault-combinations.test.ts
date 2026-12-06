@@ -100,7 +100,7 @@ describe('P23 slow observer', () => {
   it('refuses to upgrade an ambiguous effect when the recovery observation has a gap', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'furevercraft-p23-gap-'));
     const db = join(dir, 'gap.sqlite');
-    const bridge = new FakeClientBridge(12, { faults: { place: { fault: 'drop', count: 1 } } });
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'gap-fixture' }, faults: { place: { fault: 'drop', count: 1 } } });
     try {
       const first = createRuntime({ db, bridge, clock: new ManualClock() });
       try {
@@ -117,7 +117,7 @@ describe('P23 slow observer', () => {
       class GapBridge extends FakeClientBridge {
         override snapshot(gap = false) { void gap; return super.snapshot(true); }
       }
-      const reopened = createRuntime({ db, bridge: new GapBridge(12), clock: new ManualClock() });
+      const reopened = createRuntime({ db, bridge: new GapBridge(12, { context: bridge.context }), clock: new ManualClock() });
       try {
         const recovery = reopened.session.start();
         expect(recovery.recovered).toBe(true);
@@ -184,11 +184,11 @@ describe('P23 SQLite write failure', () => {
   it('leaves an unknown effect unknown when recovery cannot persist its re-observation', () => {
     const dir = mkdtempSync(join(tmpdir(), 'furevercraft-p23-recovery-'));
     const db = join(dir, 'recovery.sqlite');
-    const bridge = new FakeClientBridge();
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'fault-fixture' } });
     const store = new SQLiteStore(db);
     try {
       store.saveExecution({
-        executionId: 'exec-recovery-fail', proposalId: 'proposal-recovery-fail', proposalHash: 'hash',
+        context: bridge.context, executionId: 'exec-recovery-fail', proposalId: 'proposal-recovery-fail', proposalHash: 'hash',
         goalId: 'g-recovery', skillId: 'place_one', skillVersion: '1.0.0', status: 'suspended',
       });
       store.addEffect({

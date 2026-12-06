@@ -68,7 +68,7 @@ describe('assembly review regressions', () => {
   });
 
   it('executes one scheduled write without its own effect events causing another decision', async () => {
-    const bridge = new FakeClientBridge();
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'scheduled-fixture' } });
     const dispatch = vi.spyOn(bridge, 'dispatchChat');
     const provider = {
       async complete(messages: readonly { role: string }[]) {
@@ -136,7 +136,7 @@ describe('assembly review regressions', () => {
   });
 
   it('fences an in-flight model response at the revision selected by the control command', async () => {
-    const bridge = new FakeClientBridge();
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'goal-revision-fixture' } });
     const dispatch = vi.spyOn(bridge, 'dispatchChat');
     const store = new SQLiteStore(':memory:');
     const runtime = createRuntime({ bridge, store, modelProvider: 'openai', transport: { async post() {
@@ -171,7 +171,7 @@ describe('assembly review regressions', () => {
   });
 
   it('keeps the committed command result when the audit event fails', async () => {
-    const runtime = createRuntime();
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'audit-fixture' } }) });
     try {
       await runtime.start();
       runtime.store.db.exec("CREATE TRIGGER fixture_audit_failure BEFORE INSERT ON critical_events WHEN NEW.kind = 'control.goal.set' BEGIN SELECT RAISE(ABORT, 'fixture audit failed'); END;");
@@ -202,7 +202,7 @@ describe('assembly review regressions', () => {
   });
 
   it('rejects proposal reuse across goals and replays confirmed effects from SQLite', async () => {
-    const runtime = createRuntime();
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'proposal-fixture' } }) });
     try {
       await runtime.start();
       const executor = new Executor(runtime.bridge, runtime.store, new InputArbiter());

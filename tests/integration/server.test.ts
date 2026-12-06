@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { createControlServer } from '../../src/server/index.js';
 
@@ -63,7 +64,7 @@ describe('control server offline integration', () => {
   });
 
   it('validates commands and preserves idempotency and payload conflicts', async () => {
-    const runtime = createRuntime();
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'server-fixture' } }) });
     try {
       const server = createControlServer(runtime);
       const { baseUrl, close } = await listen(server);

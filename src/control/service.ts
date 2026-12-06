@@ -246,10 +246,10 @@ export class ControlService {
     const read = this.stableScopeRead();
     if (!read) return { items: [], truncated: false, total: 0, limit: options.limit, cursor: options.cursor, nextCursor: undefined };
     const page = this.runtime.store.listEffectsPage(options.executionId, {
-      ...options, scopeKey: read.scopeKey, legacyScope: read.legacyEffectScope, maxLimit: 100,
+      ...options, scopeKey: read.scopeKey, maxLimit: 100,
     });
     return { ...page, limit: options.limit, cursor: options.cursor,
-      total: this.runtime.store.countEffects(read.scopeKey, read.legacyEffectScope, options.executionId) };
+      total: this.runtime.store.countEffects(read.scopeKey, options.executionId) };
   }
   /**
    * Scoped memory page (G7), not an unscoped table dump. Pagination metadata is preserved so a
@@ -293,33 +293,16 @@ export class ControlService {
   diagnostics(options?: DoctorOptions): DoctorReport { return collectDoctorReport(this.runtime, options); }
   doctor(options?: DoctorOptions): DoctorReport { return this.diagnostics(options); }
 
-  /**
-   * The attached stable identity, resolved through the runtime's single internal scope
-   * (`runtime.runtimeScopeKey`). That value is derived once at assembly from the same
-   * `resolveStableScope` rule a durable write uses (tolerating a body that does not expose
-   * account identity), so a read and the write it must find can never disagree. A body that
-   * changes account/world/dimension still moves the scope with it.
-   */
+  /** Resolve the current identity for scoped action reads; never substitute an account. */
   private stableScopeRead(): import('../persistence/store.js').StableScopeRead | undefined {
     const resolved = resolveStableScope(this.runtime.bridge.context);
     const scopeKey = this.runtime.runtimeScopeKey();
-    if (resolved.status === 'resolved') return { scopeKey, scope: resolved.scope };
-    if (!this.runtime.runtimeProfile.startsWith('simulated')) return undefined;
-    const { serverProfileId, accountId, worldGenerationId, dimension } = this.runtime.bridge.context;
-    const legacyEffectScope = this.runtime.runtimeProfile.startsWith('simulated') && !accountId && serverProfileId && worldGenerationId && dimension
-      ? { serverProfileId, worldGenerationId, dimensionId: dimension } : undefined;
-    return { scopeKey, scope: this.runtimeStableScopeFallback(), legacyEffectScope };
+    return resolved.status === 'resolved' ? { scopeKey, scope: resolved.scope } : undefined;
   }
-
-  /** The same profile-scoped sentinel the factory uses when the body omits account identity. */
-  private runtimeStableScopeFallback(): import('../contracts/context.js').StableScope {
-    const context = this.runtime.bridge.context;
-    return {
-      serverProfileId: context.serverProfileId ?? 'simulated',
-      accountId: context.accountId ?? 'local',
-      worldGenerationId: context.worldGenerationId ?? 'local',
-      dimensionId: context.dimension ?? 'overworld',
-    };
+  /** Fence destructive control cleanup to the attached body identity, not just account scope. */
+  private controlFence(): string {
+    const c = this.runtime.bridge.context;
+    return JSON.stringify([c.serverProfileId, c.accountId, c.worldGenerationId, c.dimension, c.connectionEpoch, c.bodyEpoch]);
   }
 
   /** Goal reads outside the attached stable scope are invisible; a goal id is not a global handle. */
@@ -472,11 +455,7 @@ export class ControlService {
         const existing = this.runtime.store.getGoal(p.goalId);
         if (existing && !this.runtime.store.getGoalScoped(p.goalId, read.scopeKey)) throw new Error(`goal-scope-mismatch:${p.goalId}`);
         const revision = existing ? existing.revision + 1 : 1; if (request.expectedRevision !== undefined && (existing?.revision ?? 0) !== request.expectedRevision) throw new Error(`goal-revision-conflict:${existing?.revision ?? 0}`);
-        // Write the goal's body context as the runtime's *resolved* scope, so the scope_key a
-        // later read computes from `runtimeScopeKey()` is the one written here. Passing the raw
-        // bridge.context would leave an account-less fixture runtime unresolved on write while
-        // the read resolves, and the goal would be invisible to its own writer.
-        this.runtime.store.saveGoal({ goalId: p.goalId, revision, status: p.status ?? 'active', text: p.text, context: read.scope ?? this.runtime.bridge.context });
+        this.runtime.store.saveGoal({ goalId: p.goalId, revision, status: p.status ?? 'active', text: p.text, context: read.scope });
         return { requestId: request.requestId, command: request.command, state: 'terminal', result: this.scopedGoal(p.goalId), payloadHash: '' };
       }
       case 'goal.revise': {
@@ -554,19 +533,27 @@ export class ControlService {
       }
       case 'stop': {
         if (this.stopping) { const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody(); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' }; }
+        const fence = this.controlFence();
         this.abortActive(); this.stopping = true; this.paused = true; this.runtime.scheduler.close(); this.runtime.lifecycle.humanControl('stop');
+        const body = await this.releaseBody();
+        if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
         // Capture what was in flight: the aborted message receipt settles before the stop event is published.
         await this.settled(this.activeExcept(claimKey));
-        const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody();
+        if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
+        const canceled = await this.cancelActiveExecutions();
         this.runtime.session.events.publish('runtime.stopping', { reason: 'stop', canceled, body }, true); return { requestId: request.requestId, command: request.command, state: 'accepted', result: { stopping: true, canceled, body }, payloadHash: '' };
       }
-      case 'cancel': { const p = CancelPayloadSchema.parse(payload); const execution = this.executions().find(item => item.execution_id === p.executionId); if (!execution) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'execution-not-found', payloadHash: '' }; const invoke = await this.runtime.router.invoke({ id: request.requestId, name: 'cancel_execution', arguments: JSON.stringify(p) }); const after = this.runtime.store.getExecution(p.executionId); return { requestId: request.requestId, command: request.command, state: terminal.has(after?.status ?? '') ? 'terminal' : invoke.ok ? 'accepted' : 'unknown', code: invoke.ok ? undefined : invoke.error, result: after, payloadHash: '' }; }
+      case 'cancel': { const p = CancelPayloadSchema.parse(payload); const execution = this.runtime.store.getActionableExecution(p.executionId, this.runtime.bridge.context); if (execution?.executionId !== p.executionId) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'execution-not-found', payloadHash: '' }; const invoke = await this.runtime.router.invoke({ id: request.requestId, name: 'cancel_execution', arguments: JSON.stringify(p) }); const after = this.runtime.store.getExecutionById(execution.executionId); return { requestId: request.requestId, command: request.command, state: terminal.has(after?.status ?? '') ? 'terminal' : invoke.ok ? 'accepted' : 'unknown', code: invoke.ok ? undefined : invoke.error, result: after, payloadHash: '' }; }
       case 'save': { const checkpoint = { checkpointId: `runtime-${this.runtime.clock.now()}`, executionId: 'runtime', revision: (this.runtime.store.getLatestCheckpoint('runtime')?.revision ?? 0) + 1, payload: this.status() }; this.runtime.store.saveCheckpoint(checkpoint); return { requestId: request.requestId, command: request.command, state: 'terminal', result: checkpoint, payloadHash: '' }; }
       case 'quit': {
         if (this.quitting) return { requestId: request.requestId, command: request.command, state: 'accepted', code: 'shutdown-in-progress', payloadHash: '' };
+        const fence = this.controlFence();
         this.abortActive(); this.quitting = true; this.stopping = true; this.paused = true; this.runtime.scheduler.close(); this.runtime.lifecycle.humanControl('quit');
+        const body = await this.releaseBody();
+        if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
         await this.settled(this.activeExcept(claimKey));
-        const canceled = await this.cancelActiveExecutions(); const body = await this.releaseBody();
+        if (this.controlFence() !== fence) return { requestId: request.requestId, command: request.command, state: 'unknown', code: 'body-context-changed', result: { stopping: true, body }, payloadHash: '' };
+        const canceled = await this.cancelActiveExecutions();
         try { this.runtime.session.events.publish('runtime.shutdown-requested', { canceled, body }, true); } catch { /* cleanup must still run */ }
         this.committedClaimKey = claimKey;
         const payloadHash = canonicalPayloadHash({ command: request.command, payload: request.payload, expectedRevision: request.expectedRevision });
@@ -609,16 +596,13 @@ export class ControlService {
    * row running is unconfirmed, not a cancellation, and a foreign row stays untouched.
    */
   private async cancelActiveExecutions(): Promise<string[]> {
-    const canceled: string[] = [];
-    for (const execution of this.executions()) {
-      if (terminal.has(execution.status)) continue;
-      try {
-        await this.runtime.router.invoke({ id: `stop-${execution.executionId}`, name: 'cancel_execution', arguments: JSON.stringify({ executionId: execution.executionId }) });
-        // Re-read the durable row: only an observed terminal canceled state is reported.
-        if (this.runtime.store.getExecution(execution.executionId)?.status === 'canceled') canceled.push(execution.executionId);
-      } catch { /* best-effort: continue stopping the remaining executions */ }
-    }
-    return canceled;
+    try { this.runtime.cancelOwnedExecutions(); } catch { /* physical owner abort remains best effort */ }
+    const read = this.stableScopeRead();
+    if (!read) return [];
+    const ids = this.runtime.store.listExecutionsPageForScope(read, { limit: 500 }).items
+      .filter(execution => !terminal.has(execution.status)).map(execution => execution.executionId);
+    // Durable cancellation is one synchronous, bounded key snapshot; no router aliases or awaits.
+    return this.runtime.store.cancelExecutionsForScope(read, ids, 'operator-stop');
   }
 }
 

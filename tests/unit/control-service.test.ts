@@ -7,7 +7,7 @@ import { SQLiteStore } from '../../src/persistence/store.js';
 import { commandScopeFor, canonicalPayloadHash } from '../../src/control/service.js';
 import { FakeClientBridge, type FakeBridgeOptions } from '../../src/bridge/fake/index.js';
 import type { ModelMessage, ModelProvider, ModelResponse, ToolCall } from '../../src/providers/scripted/index.js';
-import { nextId } from '../../src/contracts/index.js';
+import { ManualClock, nextId } from '../../src/contracts/index.js';
 import { ScriptedModelProvider } from '../../src/providers/scripted/index.js';
 
 /** Gate a promise from outside so a test can hold an AgentLoop in flight. */
@@ -52,9 +52,11 @@ const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 /** The default FakeClientBridge context: world/dimension are available, account identity is not. */
 const controlScope = commandScopeFor({ serverProfileId: 'simulated', worldGenerationId: 'world-1', dimension: 'overworld', connectionEpoch: '1', bodyEpoch: '1' });
 
+const scopedBridge = () => new FakeClientBridge(12, { context: { serverProfileId: 'simulated', accountId: 'control-fixture', worldGenerationId: 'world-1', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' } });
+
 describe('U01 ControlService', () => {
   it('hashes payloads canonically and deduplicates durable requests', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       expect(canonicalPayloadHash({ b: 2, a: 1 })).toBe(canonicalPayloadHash({ a: 1, b: 2 }));
       const first = await runtime.control.command({ requestId: 'r1', command: 'goal.set', payload: { goalId: 'g1', text: 'explore' } });
@@ -69,7 +71,7 @@ describe('U01 ControlService', () => {
   });
 
   it('never reports a command accepted when its durable receipt cannot be written', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     const store = runtime.store as unknown as { addActionReceipt: (...args: unknown[]) => unknown };
     const original = store.addActionReceipt.bind(runtime.store);
     let fail = true;
@@ -82,13 +84,13 @@ describe('U01 ControlService', () => {
       expect(result).toMatchObject({ state: 'unknown', code: 'receipt-unavailable' });
       // No durable receipt means no execution: the goal write must not have happened.
       expect(runtime.store.getGoal('g-receipt')).toBeUndefined();
-      const receipt = runtime.store.getActionReceipt(controlScope, 'receipt-unavailable');
+      const receipt = runtime.store.getActionReceipt(commandScopeFor(runtime.bridge.context), 'receipt-unavailable');
       expect(receipt).toBeUndefined();
     } finally { runtime.close(); }
   });
 
   it('reports unknown when the completion receipt write fails after execution', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     const store = runtime.store as unknown as { updateActionReceipt: (...args: unknown[]) => unknown };
     const original = store.updateActionReceipt.bind(runtime.store);
     let fail = true;
@@ -101,12 +103,12 @@ describe('U01 ControlService', () => {
       expect(result).toMatchObject({ state: 'unknown', code: 'receipt-write-failed' });
       // The command may have taken effect; the response must not claim a durable terminal.
       expect(runtime.store.getGoal('g-commit')?.revision).toBe(1);
-      expect(runtime.store.getActionReceipt(controlScope, 'receipt-commit-fail')?.status).toBe('pending');
+      expect(runtime.store.getActionReceipt(commandScopeFor(runtime.bridge.context), 'receipt-commit-fail')?.status).toBe('pending');
     } finally { runtime.close(); }
   });
 
   it('returns CAS conflict and does not claim accepted chat is succeeded', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await runtime.control.command({ requestId: 'r1', command: 'goal.set', payload: { goalId: 'g1', text: 'one' } });
       const cas = await runtime.control.command({ requestId: 'r2', command: 'goal.revise', payload: { goalId: 'g1', expectedRevision: 0, change: 'two' } });
@@ -118,7 +120,7 @@ describe('U01 ControlService', () => {
   });
 
   it('persists a checkpoint on save and reports it on reload', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       const saved = await runtime.control.command({ requestId: 's1', command: 'save', payload: {} });
       expect(saved.state).toBe('terminal');
@@ -129,7 +131,7 @@ describe('U01 ControlService', () => {
   });
 
   it('replays a conflict as conflict, never as terminal success', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await runtime.control.command({ requestId: 'g', command: 'goal.set', payload: { goalId: 'g1', text: 'one' } });
       const conflict = await runtime.control.command({ requestId: 'c', command: 'goal.revise', payload: { goalId: 'g1', expectedRevision: 0, change: 'two' } });
@@ -141,7 +143,7 @@ describe('U01 ControlService', () => {
   });
 
   it('stop cancels non-terminal executions instead of only flagging', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       runtime.store.saveExecution({ executionId: 'exec-running', proposalId: 'prop-running', proposalHash: 'h', goalId: 'g1', skillId: 'navigate_to', skillVersion: '1.0.0', status: 'running', context: runtime.bridge.context });
       const stopped = await runtime.control.command({ requestId: 'stop', command: 'stop', payload: {} });
@@ -257,7 +259,7 @@ describe('FEC-041/042/015/016 pause, stop and resume abort in-flight work', () =
   });
 
   it('resume is rejected after stop or quit and never clears the stopped state', async () => {
-    const stopped = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const stopped = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await stopped.control.command({ requestId: 's', command: 'stop', payload: {} });
       const resume = await stopped.control.command({ requestId: 'r', command: 'resume', payload: {} });
@@ -270,7 +272,7 @@ describe('FEC-041/042/015/016 pause, stop and resume abort in-flight work', () =
       expect(stopped.control.status()).toMatchObject({ stopping: true, paused: true });
     } finally { stopped.close(); }
 
-    const quitting = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const quitting = createRuntime({ bridge: scopedBridge(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await quitting.control.command({ requestId: 'p', command: 'pause', payload: {} });
       await quitting.control.command({ requestId: 'resume-pre', command: 'resume', payload: {} });
@@ -298,7 +300,7 @@ describe('FEC-043/044 quit runs the runtime cleanup path', () => {
     const db = join(dir, 'runtime.sqlite');
     let bridgeShutdowns = 0;
     class ShuttingBridge extends FakeClientBridge { async shutdown() { bridgeShutdowns += 1; } }
-    const bridge = new ShuttingBridge();
+    const bridge = new ShuttingBridge(12, { context: { serverProfileId: 'simulated', accountId: 'quit-fixture', worldGenerationId: 'world-1', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' } });
     const runtime = createRuntime({ db, bridge });
     const inspector = new SQLiteStore(db);
     let inspectorClosed = false;
@@ -311,7 +313,7 @@ describe('FEC-043/044 quit runs the runtime cleanup path', () => {
       // The store is closed: a direct query fails instead of silently succeeding.
       expect(() => runtime.store.getGoal('any')).toThrow();
       // The quit receipt and event are durable before the store closes.
-      expect(inspector.getActionReceipt(controlScope, 'quit-1')?.status).toBe('completed');
+      expect(inspector.getActionReceipt(commandScopeFor(bridge.context), 'quit-1')?.status).toBe('completed');
       const durableKinds = inspector.getCriticalEvents('0', 100).map(event => event.kind);
       expect(durableKinds).toEqual(expect.arrayContaining(['runtime.shutdown-requested', 'control.quit']));
       expect(runtime.control.status()).toMatchObject({ stopping: true, paused: true, closed: true });
@@ -326,7 +328,91 @@ describe('FEC-043/044 quit runs the runtime cleanup path', () => {
   });
 });
 
+it('cancels a later-page execution by exact ID and refuses a foreign ID matching a local proposal', async () => {
+  const bridge = new FakeClientBridge(12, { context: { serverProfileId: 'simulated', accountId: 'cancel-page-fixture', worldGenerationId: 'world-1', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' } });
+  const runtime = createRuntime({ bridge });
+  try {
+    const seed = (executionId: string, proposalId: string, accountId = bridge.context.accountId) => runtime.store.saveExecution({
+      executionId, proposalId, proposalHash: proposalId, status: 'running', goalId: 'cancel-page', skillId: 'wait_for_condition', skillVersion: '1',
+      context: { ...bridge.context, accountId },
+    });
+    for (let i = 0; i < 100; i++) seed(`a-${String(i).padStart(3, '0')}`, `proposal-${i}`);
+    seed('z-later', 'later-proposal');
+    seed('foreign', 'foreign-proposal', 'different-account');
+    seed('z-local-alias', 'foreign');
+    expect(runtime.control.executions().some(row => row.executionId === 'z-later')).toBe(false);
+    expect(await runtime.control.command({ requestId: 'foreign-cancel', command: 'cancel', payload: { executionId: 'foreign' } })).toMatchObject({ state: 'unknown', code: 'execution-not-found' });
+    expect(await runtime.control.command({ requestId: 'later-cancel', command: 'cancel', payload: { executionId: 'z-later' } })).toMatchObject({ state: 'terminal', result: { executionId: 'z-later', status: 'canceled' } });
+    expect(await runtime.router.invoke({ id: 'alias-cancel', name: 'cancel_execution', arguments: '{"executionId":"foreign"}' })).toMatchObject({ ok: true, result: { status: 'canceled' } });
+    expect(runtime.store.db.prepare("SELECT execution_id,status FROM executions WHERE execution_id IN ('foreign','z-later','z-local-alias') ORDER BY execution_id").all()).toEqual([
+      { execution_id: 'foreign', status: 'running' }, { execution_id: 'z-later', status: 'canceled' }, { execution_id: 'z-local-alias', status: 'canceled' },
+    ]);
+  } finally { await runtime.close(); }
+});
+
+describe('bulk operator cancellation scope fences', () => {
+  const row = (runtime: ReturnType<typeof createRuntime>, executionId: string, proposalId = executionId, accountId = runtime.bridge.context.accountId) => { const saved = runtime.store.saveExecution({
+    executionId, proposalId, proposalHash: proposalId, status: 'running', goalId: 'bulk', skillId: 'wait_for_condition', skillVersion: '1', context: { ...runtime.bridge.context, accountId, serverProfileId: runtime.bridge.context.serverProfileId ?? 'simulated', worldGenerationId: runtime.bridge.context.worldGenerationId ?? 'world-1', dimension: runtime.bridge.context.dimension ?? 'overworld' },
+  }); return saved; };
+
+  it('dispatches release before bulk work, drains every page and rechecks actionability at the write', async () => {
+    const observed: Array<{ running: number }> = [];
+    const bridge = Object.assign(scopedBridge(), { releaseOwnedInputs: () => {
+      observed.push(runtime.store.db.prepare("SELECT COUNT(*) AS running FROM executions WHERE status='running'").get() as { running: number });
+      return { released: true };
+    } });
+    const runtime = createRuntime({ bridge });
+    try {
+      for (let i = 0; i < 151; i++) row(runtime, `bulk-${String(i).padStart(3, '0')}`);
+      runtime.store.db.exec(`CREATE TRIGGER change_actionability AFTER UPDATE OF status ON executions WHEN NEW.execution_id='bulk-000' AND NEW.status='canceled' BEGIN
+        INSERT INTO effects(effect_id,execution_id,status,intent_json,context,scope_key,context_status)
+        VALUES ('late-conflict','bulk-001','ambiguous','{}','{}',NULL,'unresolved'); END;`);
+      const stopped = await runtime.control.command({ requestId: 'all', command: 'stop' });
+      expect(observed).toEqual([{ running: 151 }]);
+      expect((stopped.result as { canceled?: string[] }).canceled).toHaveLength(150);
+      expect(runtime.store.db.prepare("SELECT execution_id FROM executions WHERE status='running'").all()).toEqual([{ execution_id: 'bulk-001' }]);
+    } finally { await runtime.close(); }
+  });
+
+  it.each(['stop', 'quit'] as const)('fences %s when body release changes account and epoch', async command => {
+    const release = deferred<{ released: boolean }>();
+    const called = deferred();
+    let shutdowns = 0;
+    const bridge = Object.assign(scopedBridge(), {
+      releaseOwnedInputs: () => { called.resolve(); return release.promise; },
+      shutdown: () => { shutdowns++; },
+    });
+    const runtime = createRuntime({ bridge });
+    try {
+      row(runtime, 'first'); row(runtime, 'second'); row(runtime, 'foreign', 'foreign-proposal', 'other');
+      const result = runtime.control.command({ requestId: command, command });
+      await called.promise;
+      bridge.context.accountId = 'other'; bridge.context.bodyEpoch = 'next';
+      release.resolve({ released: true });
+      const resolved = await result; expect(resolved).toMatchObject({ state: 'unknown', code: 'body-context-changed' });
+      expect(runtime.store.db.prepare("SELECT status FROM executions WHERE execution_id='foreign'").get()).toEqual({ status: 'running' });
+      expect(shutdowns).toBe(0);
+    } finally { release.resolve({ released: true }); await runtime.close(); }
+  });
+});
+
 describe('FEC-038 pause cancels active executions', () => {
+  it('stops a directly owned run even when its account-less durable history is not actionable', async () => {
+    let releases = 0;
+    const bridge = Object.assign(new FakeClientBridge(), { releaseOwnedInputs: () => { releases++; return { released: true }; } });
+    const runtime = createRuntime({ bridge, clock: new ManualClock() });
+    try {
+      const run = runtime.router.invoke({ id: 'direct-wait', name: 'start_skill', arguments: '{"skill":"wait_for_condition","ms":60000,"proposalId":"direct-wait"}' });
+      const row = runtime.store.getExecution('direct-wait');
+      expect(row).toMatchObject({ status: 'running', contextStatus: 'unresolved' });
+      expect(await runtime.router.invoke({ id: 'history', name: 'get_execution', arguments: JSON.stringify({ executionId: row!.executionId }) })).toMatchObject({ ok: false, error: 'execution-not-found' });
+      const stopped = await runtime.control.command({ requestId: 'stop-direct', command: 'stop', payload: {} });
+      expect(stopped).toMatchObject({ state: 'accepted', result: { body: { released: true } } });
+      expect(releases).toBe(1);
+      expect(await run).toMatchObject({ ok: false });
+      expect(runtime.store.getExecution('direct-wait')).toMatchObject({ status: 'canceled', contextStatus: 'unresolved' });
+    } finally { await runtime.close(); }
+  });
   it('pause cancels an execution the AgentLoop started from a tool call', async () => {
     // The loop really starts the skill through the router; pause must end it, not let it finish.
     const call: ToolCall = { id: 'call-nav', name: 'start_skill', arguments: JSON.stringify({ skill: 'wait_for_condition', ms: 0, proposalId: 'loop-wait' }) };

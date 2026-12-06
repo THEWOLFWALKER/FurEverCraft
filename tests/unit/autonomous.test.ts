@@ -18,7 +18,7 @@ describe('A01-A05 autonomous modules', () => {
     expect(wake).toHaveBeenCalledOnce(); expect(wake.mock.calls[0][0]).toContain('goal'); scheduler.close(); store.close();
   });
   it('cannot dispatch an old scheduled model response after human control changes its generation', async () => {
-    const bridge = new FakeClientBridge();
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'generation-fixture' } });
     const send = vi.spyOn(bridge, 'dispatchChat');
     let invoked!: () => void;
     const started = new Promise<void>(resolve => { invoked = resolve; });

@@ -8,7 +8,7 @@ import { ManualClock } from '../../src/contracts/index.js';
 
 describe('V01-V04 runtime integration fixtures', () => {
   it('drives goal, chat, execution, pause/resume, and event evidence through one runtime', async () => {
-    const runtime = createRuntime({ bridge: new FakeClientBridge(), clock: new ManualClock() });
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'v01-fixture' } }), clock: new ManualClock() });
     try {
       expect((await runtime.control.command({ requestId: 'goal', command: 'goal.set', payload: { goalId: 'g', text: 'send a greeting' } })).state).toBe('terminal');
       expect((await runtime.control.command({ requestId: 'chat', command: 'chat', payload: { text: 'hello fixture' } })).state).toBe('terminal');
@@ -27,7 +27,7 @@ describe('V01-V04 runtime integration fixtures', () => {
   it('recovers an ambiguous bridge outcome with explicit evidence', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'furevercraft-v-'));
     const db = join(dir, 'runtime.sqlite');
-    const bridge = new FakeClientBridge(12, { faults: { place: { fault: 'ambiguous', count: 1 } } });
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'v04-fixture' }, faults: { place: { fault: 'ambiguous', count: 1 } } });
     try {
       const first = createRuntime({ db, bridge });
       try {

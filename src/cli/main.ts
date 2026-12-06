@@ -166,8 +166,8 @@ function runScenario(scenario: ScenarioName, db: string) {
     // Only delete a scenario database after proving this process owns it; an owner that lost
     // the lock race must never have its files removed out from under it.
     for (const suffix of ['', '-wal', '-shm']) { try { rmSync(`${db}${suffix}`, { force: true }); } catch { /* best effort */ } }
-    store = new SQLiteStore(db); const bridge = new FakeClientBridge(); const runtime = new SessionRuntime(bridge, store); runtime.start();
-    if (scenario === 'autonomous') { const first = navigate(bridge, {x:2,y:0}); store.saveGoal({goalId:'goal_autonomous',revision:1,status:'active',text:'autonomous navigation'}); const next = navigate(bridge,{x:3,y:0}); const completed = first.status === 'succeeded' && next.status === 'succeeded'; if (completed) store.saveGoal({goalId:'goal_autonomous',revision:2,status:'completed',text:'autonomous navigation'}); return {scenario,outcome:completed?'completed':'failed',expectedPhases:['observe','navigate','milestone','next-task'],executionIds:[first.executionId,next.executionId],goal:store.getGoal('goal_autonomous')?.status,position:bridge.position}; }
+    store = new SQLiteStore(db); const bridge = new FakeClientBridge(12, { context: { accountId: 'demo' } }); const runtime = new SessionRuntime(bridge, store); runtime.start();
+    if (scenario === 'autonomous') { const first = navigate(bridge, {x:2,y:0}); store.saveGoal({goalId:'goal_autonomous',revision:1,status:'active',text:'autonomous navigation',context:bridge.context}); const next = navigate(bridge,{x:3,y:0}); const completed = first.status === 'succeeded' && next.status === 'succeeded'; if (completed) store.saveGoal({goalId:'goal_autonomous',revision:2,status:'completed',text:'autonomous navigation',context:bridge.context}); return {scenario,outcome:completed?'completed':'failed',expectedPhases:['observe','navigate','milestone','next-task'],executionIds:[first.executionId,next.executionId],goal:store.getGoal('goal_autonomous')?.status,position:bridge.position}; }
     if (scenario === 'obstruction') { bridge.block(1,0); bridge.setUnknown(1,1); const result=navigate(bridge,{x:3,y:1},2); return {scenario,outcome:result.status,dynamicObstacle:true,unknownCell:true,replanned:result.path.length>0,budget:2,pathLength:result.path.length}; }
     // Navigation is synchronous here, so the first run has already finished when the revised
     // target starts. Report its real result; never label it superseded without observing that.
@@ -187,11 +187,11 @@ function runScenario(scenario: ScenarioName, db: string) {
     if (scenario === 'crash-recovery') {
       // A real execution row must exist before the effect FK; the crash window leaves the
       // effect pending and a rebuilt runtime must reconcile it from evidence.
-      store.saveExecution({ executionId: 'execution_demo', proposalId: 'proposal_demo', proposalHash: 'demo', goalId: 'goal_demo', skillId: 'place_one', skillVersion: '1.0.0', status: 'running' });
+      store.saveExecution({ executionId: 'execution_demo', proposalId: 'proposal_demo', proposalHash: 'demo', goalId: 'goal_demo', skillId: 'place_one', skillVersion: '1.0.0', status: 'running', context: bridge.context });
       bridge.position = { x: 1, y: 0 };
       store.addEffect({ effectId: 'effect_demo', executionId: 'execution_demo', context: bridge.context, status: 'may-have-dispatched', intent: { kind: 'place', x: 2, y: 0 } });
       const before = store.pendingEffects().length; store.close(); store = undefined;
-      const reopened = new SQLiteStore(db); const restored = new SessionRuntime(new FakeClientBridge(), reopened).recover();
+      const reopened = new SQLiteStore(db); const restored = new SessionRuntime(new FakeClientBridge(12, { context: bridge.context }), reopened).recover();
       const after = reopened.pendingEffects().length; reopened.close();
       // Derive the outcome from the recovery result; a reconciliation may settle to
       // ambiguous (never promote an unknown effect to confirmed).

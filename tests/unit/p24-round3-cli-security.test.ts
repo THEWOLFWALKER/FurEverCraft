@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { RuntimeOwnershipLock } from '../../src/execution/ownership.js';
 import { SQLiteStore } from '../../src/persistence/store.js';
@@ -191,7 +192,7 @@ describe('Round 3 — CLI utility commands respect the single owner', () => {
 
   it('keeps the HTTP-attached ControlService path usable while the Runtime owns the lock', async () => {
     const db = tempDb();
-    const runtime = createRuntime({ db });
+    const runtime = createRuntime({ db, bridge: new FakeClientBridge(12, { context: { accountId: 'http-control-fixture' } }) });
     const server = createControlServer(runtime, { pollMs: 10, heartbeatMs: 60_000 });
     const input = new PassThrough();
     const output = new PassThrough();

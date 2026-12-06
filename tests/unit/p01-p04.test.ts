@@ -349,14 +349,14 @@ describe('P03 execution and effect boundary', () => {
 describe('P04 session recovery budget', () => {
   it('retries a recoverable failure and resets the budget on success', () => {
     const store = new SQLiteStore(':memory:');
-    const original = store.pendingEffects.bind(store);
+    const original = store.pendingEffectsForScope.bind(store);
     let failOnce = true;
-    (store as unknown as { pendingEffects: () => unknown }).pendingEffects = () => {
+    store.pendingEffectsForScope = read => {
       if (failOnce) { failOnce = false; throw new Error('store-offline'); }
-      return original();
+      return original(read);
     };
     try {
-      const session = new SessionRuntime(new FakeClientBridge(), store, { maxRecoveryAttempts: 2 });
+      const session = new SessionRuntime(new FakeClientBridge(12, { context: { accountId: 'recovery-fixture' } }), store, { maxRecoveryAttempts: 2 });
       expect(() => session.start()).toThrow('store-offline');
       expect(session.state).toBe('recoverable-failure');
       expect(session.recoveryAttempts).toBe(1);
@@ -369,9 +369,9 @@ describe('P04 session recovery budget', () => {
 
   it('suspends after exhausting the consecutive recovery budget', () => {
     const store = new SQLiteStore(':memory:');
-    (store as unknown as { pendingEffects: () => unknown }).pendingEffects = () => { throw new Error('store-offline'); };
+    store.pendingEffectsForScope = read => { throw new Error('store-offline'); };
     try {
-      const session = new SessionRuntime(new FakeClientBridge(), store, { maxRecoveryAttempts: 2 });
+      const session = new SessionRuntime(new FakeClientBridge(12, { context: { accountId: 'recovery-fixture' } }), store, { maxRecoveryAttempts: 2 });
       expect(() => session.start()).toThrow('store-offline');
       expect(session.state).toBe('recoverable-failure');
       expect(() => session.start()).toThrow('store-offline');

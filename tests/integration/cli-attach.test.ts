@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PassThrough } from 'node:stream';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { createControlServer } from '../../src/server/index.js';
 import { runAttach } from '../../src/cli/main.js';
@@ -136,7 +137,7 @@ describe('P14 attach CLI over the real ControlService', { timeout: 30_000 }, () 
   });
 
   it('drives every command through readline against one Runtime and distinguishes quit from shutdown', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: new FakeClientBridge(12, { context: { accountId: 'cli-attach-fixture' } }), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     const server = createControlServer(runtime, { pairing: true, pairingCode: 'cli-pair', cliBearer: 'cli-secret', pollMs: 10, heartbeatMs: 60_000 });
     try {
       const { baseUrl } = await listen(server);

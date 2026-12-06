@@ -130,8 +130,8 @@ export class EffectCoordinator {
    * been dispatched) regardless of what the world now shows. Only the provided
    * `recoveredStatus` matters, and it can never be `confirmed` from this path.
    */
-  recover(effectId: string, evidence: unknown, options: { expectedRevision?: number } = {}): EffectWriteResult {
-    const current = this.store.getEffect(effectId);
+  recover(effectId: string, evidence: unknown, options: { context: Parameters<SQLiteStore['getEffectForRecovery']>[1]; expectedRevision?: number }): EffectWriteResult {
+    const current = this.store.getEffectForRecovery(effectId, options.context);
     if (!current) return { status: 'not-found', reason: 'effect-not-found' };
     // Recovery never proves this process performed the action: a merely prepared intent
     // stays ambiguous, and a past-barrier effect also stays ambiguous (no causal proof).

@@ -253,7 +253,7 @@ describe('P23 real child-process faults', () => {
     const runtime = createRuntime({
       db: join(dir, 'runtime.sqlite'),
       clock: new SystemClock(),
-      bridge: new FakeClientBridge(),
+      bridge: new FakeClientBridge(12, { context: { accountId: 'scheduler-fixture' } }),
       provider: new ScriptedModelProvider([{ text: 'smoke ok', stopReason: 'end_turn' }]),
     });
     const started = Date.now();

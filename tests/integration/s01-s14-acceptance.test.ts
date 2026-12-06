@@ -11,11 +11,12 @@ import { SparseVoxelWorld } from '../../src/motor/geometry.js';
 import { createLoopbackBytePair } from '../../src/bridge/protocol/session.js';
 import { BoundedObserver } from '../../src/bridge/observer/bounded.js';
 
+const bridgeForScope = () => new FakeClientBridge(12, { context: { accountId: 'acceptance-fixture' } });
 const context = { serverProfileId: 'simulated', worldGenerationId: 'world-1', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' } as const;
 
 describe('V01 S01-S14 acceptance-mapped offline scenarios', () => {
   it('S01 human steering: goal revision conflict prevents stale model output', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: bridgeForScope(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]) });
     try {
       await runtime.control.command({ requestId: 's01-g1', command: 'goal.set', payload: { goalId: 'g', text: 'first' } });
       const stale = await runtime.control.command({ requestId: 's01-m1', command: 'message', payload: { text: 'act on old goal', goalId: 'g', goalRevision: 0 } });
@@ -37,7 +38,7 @@ describe('V01 S01-S14 acceptance-mapped offline scenarios', () => {
   });
 
   it('S06 ambiguous is never upgraded by the router', async () => {
-    const bridge = new FakeClientBridge(12, { faults: { place: { fault: 'ambiguous', count: 1 } } });
+    const bridge = new FakeClientBridge(12, { context: bridgeForScope().context, faults: { place: { fault: 'ambiguous', count: 1 } } });
     const runtime = createRuntime({ bridge });
     try {
       const result = await runtime.router.invoke({ id: 's06', name: 'start_skill', arguments: JSON.stringify({ skill: 'place_one', x: 1, y: 0, proposalId: 's06-p' }) });
@@ -48,7 +49,7 @@ describe('V01 S01-S14 acceptance-mapped offline scenarios', () => {
 
   it('S07 dispatch crash window leaves a pending effect that is not replayed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'furevercraft-s07-')); const db = join(dir, 's07.sqlite');
-    const bridge = new FakeClientBridge(12, { faults: { place: { fault: 'ambiguous', count: 1 } } });
+    const bridge = new FakeClientBridge(12, { context: bridgeForScope().context, faults: { place: { fault: 'ambiguous', count: 1 } } });
     try {
       const first = createRuntime({ db, bridge });
       await first.router.invoke({ id: 's07', name: 'start_skill', arguments: JSON.stringify({ skill: 'place_one', x: 1, y: 0, proposalId: 's07-p' }) });
@@ -93,10 +94,10 @@ describe('V01 S01-S14 acceptance-mapped offline scenarios', () => {
   it('S14 runtime rebuild keeps the same store and receipts', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'furevercraft-s14-')); const db = join(dir, 's14.sqlite');
     try {
-      const first = createRuntime({ db, clock: new ManualClock() });
+      const first = createRuntime({ db, bridge: bridgeForScope(), clock: new ManualClock() });
       await first.control.command({ requestId: 's14-g', command: 'goal.set', payload: { goalId: 'g', text: 'persist' } });
       first.close();
-      const reopened = createRuntime({ db, clock: new ManualClock() });
+      const reopened = createRuntime({ db, bridge: bridgeForScope(), clock: new ManualClock() });
       try {
         const replay = await reopened.control.command({ requestId: 's14-g', command: 'goal.set', payload: { goalId: 'g', text: 'persist' } });
         expect(replay.state).toBe('terminal');
@@ -108,7 +109,7 @@ describe('V01 S01-S14 acceptance-mapped offline scenarios', () => {
 
 describe('U04 concurrent CLI/Web operations', () => {
   it('executes a concurrent identical requestId exactly once', async () => {
-    const runtime = createRuntime({ provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }, { text: 'ok', stopReason: 'end_turn' }]) });
+    const runtime = createRuntime({ bridge: bridgeForScope(), provider: new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }, { text: 'ok', stopReason: 'end_turn' }]) });
     try {
       const request = { requestId: 'dup-1', command: 'goal.set' as const, payload: { goalId: 'dup', text: 'only once' } };
       const [a, b] = await Promise.all([runtime.control.command(request), runtime.control.command(request)]);
@@ -120,7 +121,7 @@ describe('U04 concurrent CLI/Web operations', () => {
   });
 
   it('rejects a stale CAS revision instead of last-write-wins', async () => {
-    const runtime = createRuntime();
+    const runtime = createRuntime({ bridge: bridgeForScope() });
     try {
       await runtime.control.command({ requestId: 'cas-1', command: 'goal.set', payload: { goalId: 'cas', text: 'one' } });
       const first = await runtime.control.command({ requestId: 'cas-2', command: 'goal.revise', payload: { goalId: 'cas', expectedRevision: 1, change: 'two' } });

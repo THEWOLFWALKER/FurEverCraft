@@ -1,5 +1,10 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-12-06：v8 作用域隔离与批量控制收口
+
+- **done-limited** · Node 22.23.4 / ABI 127 下的最终冻结已通过独立复审：源码与 diff 指纹分别为 `6b77ae3d43b6ef2bf785e050c7b331c4d037397d3ae2d0127b59af80308f2740`、`1599de8a065df96aec473ca09aa029d6819719ccc1c84baf79d916558fe97cf1`；typecheck/build 退出 0；两个离线演示分别完成 autonomous（模拟位置 x=3）与 crash-recovery（ambiguous pending 1→1）；全量离线矩阵 92 文件、849 通过、14 平台跳过（863 总计），退出 0。[冻结证据](/tmp/fec-plan0.voJfnMtC/stage3-legacy-freeze3.log)
+- 该状态仅覆盖离线/模拟身体、loopback、注入 sink 与 SQLite 迁移/恢复合同；不代表真实 Minecraft、网络服务、原生 OS 输入、真实 provider、跨进程模型对话续接或 14 个平台跳过项已验证。v8 的批量 stop/quit 先释放 owner、作用域/身体世代 fence、固定主键集合精确取消；foreign/missing/mixed effect 保留诊断但不进入正常 action gate。
+
 ## 2026-12-06：阶段 5 模型中断与动作恢复
 
 - **done-limited** · 独立复审通过。正常停机后重开同一 SQLite 库，显式恢复和同 ID 回放不重派已确认的聊天动作；子进程非正常退出则保留围栏并拒绝接管。地点与作用域索引原子提交；内置运动区分派发前拒绝和已派发后丢失应答，不透明扩展端口保守报告可能派发。Node 22 类型检查、应用构建与 11 文件 123/123 定向回归记录见[阶段证据](docs/superpowers/evidence/stage5-model-recovery.md)。不代表全仓验收、实机输入或跨进程自动续模型对话。

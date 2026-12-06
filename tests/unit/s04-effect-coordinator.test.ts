@@ -4,8 +4,8 @@ import {
   EffectCoordinator, isSuccessfulOutcome, statusForOutcome, recoveredEffectIsSuccess,
 } from '../../src/execution/effect-coordinator.js';
 
-const context = { serverProfileId: 'fixture', worldGenerationId: 'world-a', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' };
-const execution = { executionId: 'execution-1', proposalId: 'proposal-1', proposalHash: 'hash-1', goalId: 'goal-1', skillId: 'dig_one', skillVersion: '1.0.0', status: 'running' };
+const context = { serverProfileId: 'fixture', accountId: 'account-s04', worldGenerationId: 'world-a', connectionEpoch: '1', bodyEpoch: '1', dimension: 'overworld' };
+const execution = { context, executionId: 'execution-1', proposalId: 'proposal-1', proposalHash: 'hash-1', goalId: 'goal-1', skillId: 'dig_one', skillVersion: '1.0.0', status: 'running' };
 
 function setup() {
   const store = new SQLiteStore(':memory:');
@@ -56,7 +56,7 @@ describe('S04 EffectCoordinator', () => {
   it('reports a settlement on a missing effect as not-found instead of success', () => {
     const { coordinator } = setup();
     expect(coordinator.settle('nope', 'confirmed', {})).toMatchObject({ status: 'not-found' });
-    expect(coordinator.recover('nope', {})).toMatchObject({ status: 'not-found' });
+    expect(coordinator.recover('nope', {}, { context })).toMatchObject({ status: 'not-found' });
   });
 
   it('never reports an unknown/ambiguous settlement as a successful outcome', () => {
@@ -77,7 +77,7 @@ describe('S04 EffectCoordinator', () => {
     prepare('e1');
     // The world changed (another actor), but this process cannot prove it dispatched the dig.
     // Recovery reconciles it: a merely prepared intent must stay ambiguous, never confirmed.
-    const recovered = new EffectCoordinator(store, { actor: 'recovery' }).recover('e1', { source: 'recovery-observation', targetSatisfied: true });
+    const recovered = new EffectCoordinator(store, { actor: 'recovery' }).recover('e1', { source: 'recovery-observation', targetSatisfied: true }, { context });
     expect(recovered.status).toBe('applied');
     expect(store.getEffect('e1')?.status).toBe('ambiguous');
     // And a settlement of that recovered effect with a non-confirmed outcome cannot upgrade it.
@@ -104,7 +104,7 @@ describe('S04 EffectCoordinator', () => {
     prepare('e1');
     // A recovery rewrites the prepared effect to ambiguous (revision 1) while a dispatch is in flight.
     const recovery = new EffectCoordinator(store, { actor: 'recovery' });
-    expect(recovery.recover('e1', { source: 'recovery-observation' }).status).toBe('applied');
+    expect(recovery.recover('e1', { source: 'recovery-observation' }, { context }).status).toBe('applied');
     const afterRecovery = store.getEffect('e1')!;
     expect(afterRecovery.status).toBe('ambiguous');
     // The in-flight dispatcher still holds the pre-recovery revision and tries to cross the barrier

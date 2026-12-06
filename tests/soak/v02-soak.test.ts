@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { ManualClock } from '../../src/contracts/index.js';
 import { ScriptedModelProvider } from '../../src/providers/scripted/index.js';
@@ -12,7 +13,7 @@ describe('V02 virtual-time soak', () => {
     const db = join(dir, 'soak.sqlite');
     const clock = new ManualClock();
     const provider = () => new ScriptedModelProvider([{ text: 'ok', stopReason: 'end_turn' }]);
-    let runtime = createRuntime({ db, clock, provider: provider() });
+    let runtime = createRuntime({ db, bridge: new FakeClientBridge(12, { context: { accountId: 'rebuild-soak-fixture' } }), clock, provider: provider() });
     try {
       let transitions = 0;
       let reconnects = 0;
@@ -30,7 +31,7 @@ describe('V02 virtual-time soak', () => {
         if (minute % 12 === 11) {
           // Rebuild the runtime on the same store: the external world and receipts must survive.
           runtime.close(); rebuilds += 1;
-          runtime = createRuntime({ db, clock, provider: provider() });
+          runtime = createRuntime({ db, bridge: new FakeClientBridge(12, { context: { accountId: 'rebuild-soak-fixture' } }), clock, provider: provider() });
           runtime.session.start();
           expect(runtime.control.status().context.serverProfileId).toBe('simulated');
         }

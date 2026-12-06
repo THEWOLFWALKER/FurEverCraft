@@ -8,7 +8,7 @@ import { navigateTo, observeUi, placeOne, sendChat, waitForCondition, lookAt, di
 describe('W05/W06 execution lifecycle and skills', () => {
   it('deduplicates proposals and reports lifecycle progress', async () => {
     const store = new SQLiteStore(':memory:');
-    const executor = new Executor(new FakeClientBridge(), store);
+    const executor = new Executor(new FakeClientBridge(12, { context: { accountId: 'proposal-fixture' } }), store);
     const first = await executor.start('g', 'observe_ui', { proposalId: 'p1' }, (_lease, report) => { report({ stage: 'dispatch', completed: 1, total: 1 }); return { outcome: 'confirmed' }; });
     const duplicate = await executor.start('g', 'observe_ui', { proposalId: 'p1' }, () => { throw new Error('must not run'); });
     expect(first.status).toBe('succeeded');

@@ -146,11 +146,12 @@ describe('Round 2 — crash-restart execution settlement', () => {
     const { dir, db } = tempDb();
     try {
       const seed = new SQLiteStore(db);
-      seed.saveExecution({ executionId: 'exec-crash', proposalId: 'prop-crash', proposalHash: 'h', goalId: 'g', skillId: 'place_one', skillVersion: '1.0.0', status: 'running' });
-      seed.addEffect({ effectId: 'effect-crash', executionId: 'exec-crash', context: new FakeClientBridge().context, status: 'may-have-dispatched', intent: { kind: 'place', x: 1, y: 0 } });
+      const bridge = new FakeClientBridge(12, { context: { accountId: 'crash-fixture' } });
+      seed.saveExecution({ context: bridge.context, executionId: 'exec-crash', proposalId: 'prop-crash', proposalHash: 'h', goalId: 'g', skillId: 'place_one', skillVersion: '1.0.0', status: 'running' });
+      seed.addEffect({ effectId: 'effect-crash', executionId: 'exec-crash', context: bridge.context, status: 'may-have-dispatched', intent: { kind: 'place', x: 1, y: 0 } });
       seed.close();
 
-      const runtime = createRuntime({ db, clock: new ManualClock() });
+      const runtime = createRuntime({ db, bridge, clock: new ManualClock() });
       try {
         const recovery = runtime.session.start();
         expect(recovery.reconciled).toEqual([{ effectId: 'effect-crash', status: 'ambiguous' }]);
@@ -168,6 +169,7 @@ describe('Round 2 — crash-restart execution settlement', () => {
     const store = new SQLiteStore(':memory:');
     try {
       const bridge = new FakeClientBridge();
+      bridge.context.accountId = 'active-fixture';
       store.saveExecution({ executionId: 'exec-active', proposalId: 'prop-active', proposalHash: 'h1', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'running', context: bridge.context });
       store.saveExecution({ executionId: 'exec-stale', proposalId: 'prop-stale', proposalHash: 'h2', goalId: 'g', skillId: 'wait_for_condition', skillVersion: '1.0.0', status: 'verifying', context: bridge.context });
       new SessionRuntime(bridge, store, { isExecutionActive: id => id === 'exec-active' }).start();
