@@ -11,6 +11,7 @@
 - **done-limited** · 新增隔离的 workspace read/search prototype：root realpath containment、单文件字节额度、取消检查、基础 audit；symlink 逃逸已用真实临时文件红灯后修复并由 5/5 focused tests、Node 22 typecheck 验证。network/shell/workspace-write 默认关闭；尚未接入 Router/Executor/ActionGateway，未实现写入、总预算、deadline、完整失败审计，因此生产 ToolRegistry 仍 `not-done`。
 - **done-limited** · workspace prototype 增加可配置 maxScanFiles/maxScanBytes/maxDepth，并为 search 的取消/预算失败写入 reason audit；Node 22 focused 6/6、typecheck 通过。Astra 复审确认仍是同步 I/O、单文件超限文件不计总预算、单 entry 错误未隔离、read 失败审计不完整，且未解决 symlink TOCTOU/openat/FD 校验；因此只作为受限资源边界证据，生产工具仍 `not-done`。
 - **done-limited** · KnowledgeService 对 query 结果加入 keyed in-memory cache，publish/activate 会清除缓存，返回值仍 structuredClone；knowledge-p19 10/10、Node 22 typecheck 通过。仅减少同进程重复 filter/sort/conflict/coverage 计算；SQLite release payload 仍会反序列化，尚未做持久索引或跨进程缓存。
+- **done-limited** · Astra 发现并促成修复跨 SQLite service 激活后的 stale cache：cache key 现在包含当前 active release ID，非法 release 会先 validate 再清缓存；11/11 knowledge-p19 与 typecheck 通过。仍无跨进程 generation/TTL 或有界 cache 容量，queryStats 仅诊断用途。
 - [审查证据](docs/superpowers/evidence/astra-product-wiring-01dec52.md)与开发审查确认：`WorldState` 定义存在但没有正式实例接线；`model-context` 只能读取 attached BodyAdapter 或 bridge snapshot，不消费 CandidateObservation 的 synthetic projection。允许的离线验收仍是 fail-closed：缺 real body/fake body 均拒绝、gap/stale 不提升为 pose、CLI/Web/doctor 显示只读诊断；真实 observer→WorldState→observed-server adapter→model/CLI 链待外部前提。
 
 ## 2026-12-06：v8 作用域隔离与批量控制收口

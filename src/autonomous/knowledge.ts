@@ -331,8 +331,8 @@ export class KnowledgeService {
   }
 
   publish(release: KnowledgeRelease, activate = true): KnowledgeReleaseRef {
-    this.queryCache.clear();
     validateKnowledgeRelease(release);
+    this.queryCache.clear();
     if (this.store) {
       const stored = this.store.publishKnowledgeRelease({ releaseId: release.releaseId, version: release.version, payload: release, createdAt: release.createdAt }, activate);
       return { releaseId: stored.releaseId, version: stored.version, createdAt: stored.createdAt };
@@ -374,7 +374,7 @@ export class KnowledgeService {
 
   query(input: KnowledgeQuery = {}, options: { scope?: unknown } = {}): KnowledgeQueryResult {
     const parsed = KnowledgeQuerySchema.parse(input);
-    const cacheKey = JSON.stringify([parsed, options.scope ?? this.trustedScope()]);
+    const cacheKey = JSON.stringify([parsed.releaseId ?? this.activeReleaseId() ?? '', parsed, options.scope ?? this.trustedScope()]);
     const cached = this.queryCache.get(cacheKey); if (cached) { this.cacheHits++; return structuredClone(cached); } this.cacheMisses++;
     const finishCached = (result: Omit<KnowledgeQueryResult, 'unknown'> & { unknown?: boolean }) => { const out = finish(result); this.queryCache.set(cacheKey, structuredClone(out)); return out; };
     const namespace = parsed.namespace ?? 'rule';
