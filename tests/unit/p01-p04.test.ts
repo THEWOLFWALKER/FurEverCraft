@@ -97,14 +97,14 @@ describe('P04 RuntimeOwnershipLock', () => {
 
   it('contends with a real second process and recovers after it is killed', async () => {
     const { dir, db } = allocation();
-    // Compile the real lock implementation to a standalone ESM module so the competing owner is
-    // an actual separate OS process, not a second object in the test process.
-    const source = readFileSync(new URL('../../src/execution/ownership.ts', import.meta.url), 'utf8');
-    const compiled = transpileModule(source, {
+    // Compile the lock and its path helper so the competing owner is an actual OS process.
+    const compile = (source: string) => transpileModule(source, {
       compilerOptions: { module: ModuleKind.ESNext, target: ScriptTarget.ES2022 },
-      fileName: 'ownership.ts',
     }).outputText;
-    writeFileSync(join(dir, 'ownership.mjs'), compiled);
+    const pathSource = readFileSync(new URL('../../src/persistence/database-path.ts', import.meta.url), 'utf8');
+    writeFileSync(join(dir, 'database-path.mjs'), compile(pathSource));
+    const lockSource = readFileSync(new URL('../../src/execution/ownership.ts', import.meta.url), 'utf8');
+    writeFileSync(join(dir, 'ownership.mjs'), compile(lockSource).replace('../persistence/database-path.js', './database-path.mjs'));
     writeFileSync(join(dir, 'holder.mjs'), [
       "import { RuntimeOwnershipLock } from './ownership.mjs';",
       'const lock = new RuntimeOwnershipLock(process.argv[2]);',

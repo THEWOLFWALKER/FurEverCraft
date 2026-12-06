@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { canonicalDatabaseFilePath } from '../persistence/database-path.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createModelContextProvider } from '../agent/model-context.js';
 import { createTargetRegistry, TARGET_BUNDLE_ID, TARGET_GAME } from '../compat/target.js';
@@ -285,9 +285,10 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
   }
   // An injected persistent store is still one storage path and must be protected by the same
   // cross-process owner lock as a store this factory opens itself.
+  if (options.store?.readonlyMode) throw new Error('runtime-store-readonly');
   const injectedDb = options.store?.db.name;
   if (injectedDb && options.db && (injectedDb === ':memory:' || options.db === ':memory:'
-    ? injectedDb !== options.db : resolve(injectedDb) !== resolve(options.db))) throw new Error('runtime-store-path-mismatch');
+    ? injectedDb !== options.db : canonicalDatabaseFilePath(injectedDb) !== canonicalDatabaseFilePath(options.db))) throw new Error('runtime-store-path-mismatch');
   const dbPath = options.db ?? (injectedDb && injectedDb !== ':memory:' ? injectedDb : ':memory:');
   const ownsStore = options.store === undefined;
   const ownership = dbPath !== ':memory:' ? new RuntimeOwnershipLock(dbPath, options.lockOptions) : undefined;
@@ -299,7 +300,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
   const persistControlInterlock = Boolean(ownership && (bridgeService || options.clientLifecycle || shutdown || !simulatedProfile));
   let store: SQLiteStore;
   try {
-    store = options.store ?? new SQLiteStore(dbPath);
+    store = options.store ?? new SQLiteStore(ownership?.databasePath ?? dbPath);
   } catch (error) {
     ownership?.release();
     throw error;

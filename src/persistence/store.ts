@@ -1,6 +1,7 @@
 import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
+import { canonicalDatabaseFilePath, validateDatabaseFilePath } from './database-path.js';
 import { canonicalScopeKey, resolveStableScope, type StableScope } from '../contracts/context.js';
 import { redact } from '../diagnostics/redaction.js';
 
@@ -121,11 +122,15 @@ export class SQLiteStore {
       // A diagnostic reader must never create a database, widen a schema or take ownership.
       if (file === ':memory:') throw new Error('readonly-store-requires-file');
       if (!fs.existsSync(file)) throw new Error('store-not-found');
-      this.db = new Database(file, { readonly: true, fileMustExist: true });
+      this.db = new Database(canonicalDatabaseFilePath(file), { readonly: true, fileMustExist: true });
       this.db.pragma('query_only = ON');
       return;
     }
-    if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (file !== ':memory:') {
+      validateDatabaseFilePath(file);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      file = canonicalDatabaseFilePath(file);
+    }
     this.db = new Database(file);
     this.db.pragma('journal_mode = WAL');
     this.db.pragma('foreign_keys = ON');

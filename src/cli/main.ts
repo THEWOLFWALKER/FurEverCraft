@@ -13,7 +13,8 @@ import net from 'node:net';
 import { createRuntime } from '../execution/factory.js';
 import { redact } from '../diagnostics/redaction.js';
 import { acceptStreamCursor, parseStreamCursor } from '../diagnostics/stream-cursor.js';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { validateDatabaseFilePath } from '../persistence/database-path.js';
 import { dirname, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Server } from 'node:http';
@@ -72,7 +73,7 @@ function withUtilityStore<T>(db: string | undefined, readonly: boolean, fn: (sto
   const ownership = acquireUtilityOwnership(db);
   let store: SQLiteStore | undefined;
   try {
-    store = new SQLiteStore(db, { readonly });
+    store = new SQLiteStore(ownership.databasePath, { readonly });
     return fn(store);
   } finally {
     try { store?.close(); } finally { ownership.release(); }
@@ -143,12 +144,16 @@ export async function runDemo(db = process.env.MINECRAFT_AGENT_DB ?? '/tmp/minec
   const names = ['autonomous','obstruction','human-steering','chat-ui','crash-recovery','bridge-fixture'] as const;
   if (scenario && !names.includes(scenario as typeof names[number])) throw new Error(`unknown-scenario:${scenario}`);
   const selected = scenario ? [scenario as typeof names[number]] : [...names];
+  if (db === ':memory:' && selected.includes('crash-recovery')) throw new Error('demo-crash-recovery-requires-file');
   // The demo mutates SQLite, so it must be the single owner of its database path too.
-  if (db !== ':memory:') mkdirSync(dirname(db), { recursive: true });
+  if (db !== ':memory:') {
+    validateDatabaseFilePath(db);
+    mkdirSync(dirname(db), { recursive: true });
+  }
   const ownership = db === ':memory:' ? undefined : acquireUtilityOwnership(db);
   try {
     // Each scenario gets a freshly created database so repeated runs are deterministic.
-    const results = selected.map((name, index) => runScenario(name, `${db}.${index}`));
+    const results = selected.map((name, index) => runScenario(name, db === ':memory:' ? db : `${db}.${index}`));
     const document = { simulated: true, scenarios: results, summary: { count: results.length, names: results.map(r => r.scenario) } };
     console.log(JSON.stringify(redact(document)));
     return document;
@@ -159,13 +164,19 @@ export async function runDemo(db = process.env.MINECRAFT_AGENT_DB ?? '/tmp/minec
 
 type ScenarioName = 'autonomous'|'obstruction'|'human-steering'|'chat-ui'|'crash-recovery'|'bridge-fixture';
 function runScenario(scenario: ScenarioName, db: string) {
-  if (db !== ':memory:') mkdirSync(dirname(db), { recursive: true });
+  if (db !== ':memory:') {
+    validateDatabaseFilePath(db);
+    mkdirSync(dirname(db), { recursive: true });
+    // A reset must not follow a final-entry alias and delete its destination.
+    if (lstatSync(db, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('runtime-database-path-unresolved');
+  }
   const ownership = db === ':memory:' ? undefined : acquireUtilityOwnership(db);
+  db = ownership?.databasePath ?? db;
   let store: SQLiteStore | undefined;
   try {
     // Only delete a scenario database after proving this process owns it; an owner that lost
     // the lock race must never have its files removed out from under it.
-    for (const suffix of ['', '-wal', '-shm']) { try { rmSync(`${db}${suffix}`, { force: true }); } catch { /* best effort */ } }
+    if (db !== ':memory:') for (const suffix of ['', '-wal', '-shm']) { try { rmSync(`${db}${suffix}`, { force: true }); } catch { /* best effort */ } }
     store = new SQLiteStore(db); const bridge = new FakeClientBridge(12, { context: { accountId: 'demo' } }); const runtime = new SessionRuntime(bridge, store); runtime.start();
     if (scenario === 'autonomous') { const first = navigate(bridge, {x:2,y:0}); store.saveGoal({goalId:'goal_autonomous',revision:1,status:'active',text:'autonomous navigation',context:bridge.context}); const next = navigate(bridge,{x:3,y:0}); const completed = first.status === 'succeeded' && next.status === 'succeeded'; if (completed) store.saveGoal({goalId:'goal_autonomous',revision:2,status:'completed',text:'autonomous navigation',context:bridge.context}); return {scenario,outcome:completed?'completed':'failed',expectedPhases:['observe','navigate','milestone','next-task'],executionIds:[first.executionId,next.executionId],goal:store.getGoal('goal_autonomous')?.status,position:bridge.position}; }
     if (scenario === 'obstruction') { bridge.block(1,0); bridge.setUnknown(1,1); const result=navigate(bridge,{x:3,y:1},2); return {scenario,outcome:result.status,dynamicObstacle:true,unknownCell:true,replanned:result.path.length>0,budget:2,pathLength:result.path.length}; }

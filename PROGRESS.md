@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 数据库 owner 身份防御（基线 `a1a1e10`）：Runtime、mutable utility/demo 与 SQLite 打开统一 native canonical path；既有目录/文件 alias 得到同一 sidecar，无法判定、非 regular、悬空 alias、硬链接多链接和 `:memory:` 按合同 fail-closed；readonly doctor/trace 不取 owner，缺失库不创建，既有父目录创建与 clean/interlock 拒绝保留。Linux Node22 定向 10 文件 122/122、typecheck/build 通过；未实测 Windows，未演示第二写者改运行库。该路径身份是协作式点时检查，不能抵御并发 rename/unlink、mount/硬链接别名或直接 SQLite 客户端。[数据库 owner 证据](docs/superpowers/evidence/database-owner-identity.md)
+
 ## 2026-12-06：恢复点（文档核对基线 `41c7729`）
 
 - **done-limited** · 新授权下使用已安装的 headless Chromium 验证本地合成夹具：初次通过正式 E2E 单 worker 3/3，包括未解析 scope 的正确拒绝、有效 scope 的操作流与 CLI 单所有者；修复选中标签 hover 对比后单 worker 4/4。360/768/1024 实测页面未横溢，选中标签悬停文字对比由 1.14:1 提升至 5.08:1。结果仅限本地 Chromium，未测真实游戏、其他浏览器或全页面无障碍，历史 `not-run` 不回填。[本地浏览器验收](docs/superpowers/evidence/local-browser-acceptance.md) · [标签对比度回归](docs/superpowers/evidence/web-tab-contrast.md)。

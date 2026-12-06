@@ -3,6 +3,7 @@ import {
 } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
+import { canonicalDatabaseFilePath } from '../persistence/database-path.js';
 
 /**
  * Durable record written into the runtime ownership lock. `runtimeId`/`epoch` identify this
@@ -22,7 +23,6 @@ export type OwnershipLockOptions = {
   now?: () => number;
   /** Test seam; defaults to signal 0 liveness probing. */
   isProcessAlive?: (pid: number) => boolean;
-  lockPath?: string;
   /** Maximum create/retry rounds when a stale lock is reclaimed concurrently. */
   attempts?: number;
 };
@@ -50,6 +50,7 @@ const defaultAlive = (pid: number): boolean => {
  * and only then removed. Unknown or unreadable locks are never deleted.
  */
 export class RuntimeOwnershipLock {
+  readonly databasePath: string;
   readonly lockPath: string;
   readonly runtimeId = `owner_${randomUUID()}`;
   readonly epoch = `${this.runtimeId}:${process.pid}`;
@@ -60,7 +61,8 @@ export class RuntimeOwnershipLock {
   private record?: OwnershipRecord;
 
   constructor(storagePath: string, options: OwnershipLockOptions = {}) {
-    this.lockPath = options.lockPath ?? `${storagePath}.owner.lock`;
+    this.databasePath = canonicalDatabaseFilePath(storagePath);
+    this.lockPath = `${this.databasePath}.owner.lock`;
     this.hostname = options.hostname ?? os.hostname();
     this.now = options.now ?? Date.now;
     this.isProcessAlive = options.isProcessAlive ?? defaultAlive;
