@@ -863,9 +863,17 @@ export class SQLiteStore {
     return row ? { ...row, payload: parse(row.payload_json) } : undefined;
   }
 
-  savePlace(place: { placeId: string; context: unknown; status: string; lastVerifiedAt?: string; payload: unknown; provenance?: unknown; revision?: number; expectedRevision?: number; invalidatedReason?: string; timeBasis?: string; verificationStatus?: string }): void {
+  savePlace(place: { placeId: string; context: unknown; status: string; lastVerifiedAt?: string; payload: unknown; provenance?: unknown; revision?: number; expectedRevision?: number; expectedGoalId?: string; invalidatedReason?: string; timeBasis?: string; verificationStatus?: string }): void {
     // Commit the place and its scope index together before reporting a saved place.
-    return this.db.transaction(() => this.writePlaceAndScope(place)).immediate();
+    return this.db.transaction(() => {
+      if (place.expectedGoalId !== undefined) {
+        const goal = this.getGoal(place.expectedGoalId);
+        if (!goal || place.expectedRevision === undefined || goal.revision !== place.expectedRevision) {
+          throw new Error(`goal-revision-conflict:${goal?.revision ?? 'missing'}`);
+        }
+      }
+      return this.writePlaceAndScope(place);
+    }).immediate();
   }
 
   private writePlaceAndScope(place: Parameters<SQLiteStore['savePlace']>[0]) {

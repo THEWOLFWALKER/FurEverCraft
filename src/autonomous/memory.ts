@@ -242,13 +242,13 @@ export class MemoryService {
    * written and it can never be a return target until `verifyPlaceFromObservation` binds a fresh
    * observed pose (FEC-51).
    */
-  rememberPlace(place: { placeId: string; context: unknown; status?: string; payload: unknown; lastVerifiedAt?: string; provenance?: unknown; expectedRevision?: number }, onSaved?: () => void): PlaceView {
+  rememberPlace(place: { placeId: string; context: unknown; status?: string; payload: unknown; lastVerifiedAt?: string; provenance?: unknown; expectedRevision?: number; expectedGoalId?: string }, onSaved?: () => void): PlaceView {
     const scope = normalizeMemoryScope(place.context);
     const recordedAt = this.utcNowIso();
     const provenance = { ...(asRecord(place.provenance) ?? {}), recordedAt, source: asRecord(place.provenance)?.source ?? 'model' };
     this.store.savePlace({
       placeId: place.placeId, context: scope, status: place.status ?? 'known', payload: place.payload,
-      provenance, expectedRevision: place.expectedRevision,
+      provenance, expectedRevision: place.expectedRevision, expectedGoalId: place.expectedGoalId,
       // A caller-supplied lastVerifiedAt is not evidence. It is intentionally not persisted.
       timeBasis: 'unknown', verificationStatus: 'unverified',
     });
@@ -271,7 +271,7 @@ export class MemoryService {
     /** Model-supplied payload retained for provenance only; a conflicting pose is rejected. */
     payload?: unknown;
     provenance?: unknown;
-    expectedRevision?: number;
+    expectedRevision?: number; expectedGoalId?: string;
     observedAtUtc?: string;
   }, onSaved?: () => void): PlaceView {
     const scope = normalizeMemoryScope(place.context);
@@ -298,7 +298,7 @@ export class MemoryService {
     };
     this.store.savePlace({
       placeId: place.placeId, context: scope, status: 'known', payload, lastVerifiedAt: recordedAt,
-      timeBasis: 'utc', verificationStatus: 'verified', provenance, expectedRevision: place.expectedRevision,
+      timeBasis: 'utc', verificationStatus: 'verified', provenance, expectedRevision: place.expectedRevision, expectedGoalId: place.expectedGoalId,
     });
     onSaved?.();
     const stored = this.store.findPlaceByScope(place.placeId, scope);

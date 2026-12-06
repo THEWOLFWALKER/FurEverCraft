@@ -327,7 +327,7 @@ export class ToolRouter {
             }
             if (goalId !== undefined && readCurrentGoal()?.revision !== expectedRevision) return conflict();
             result = this.memory.rememberPlaceFromObservation({
-              placeId, context: scope,
+              placeId, context: scope, expectedGoalId: goalId, expectedRevision,
               observation: {
                 source: placeObservationSource(observation.source), pose: { ...observation.pose },
                 evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope: witnessScope,
@@ -338,7 +338,7 @@ export class ToolRouter {
           }
           // Without a body the place is model-authored and stays explicitly unverified (FEC-51);
           // it is recorded but never becomes a return target until observation binds it.
-          result = this.memory.rememberPlace({ placeId, context: this.memoryScope, payload: args.payload }, admissionContext.markMutation);
+          result = this.memory.rememberPlace({ placeId, context: this.memoryScope, payload: args.payload, ...(goalId === undefined ? {} : { expectedGoalId: goalId, expectedRevision }) }, admissionContext.markMutation);
           break;
         }
         case 'start_skill': {

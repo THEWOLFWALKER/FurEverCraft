@@ -1,0 +1,7 @@
+# Remember goal CAS — baseline bd36e95
+
+A real two-connection SQLite regression used `SQLiteStore` twice against the same file. Connection 2 advanced goal `g` from revision 1 to 2 after the first connection had captured revision 1. Before the fix, the first connection's remember write succeeded with stale expected revision; this left a place/scope write despite the goal having advanced. The red test asserted the stale operation must fail and leave no place.
+
+The minimal fix adds an optional goal anchor to the bound remember persistence call. `savePlace` now performs goal id + expected revision validation inside the same immediate transaction that writes the place and scope index. The router passes the admitted goal id/revision to both model-authored/no-body and observed remember branches. A conflict aborts the transaction, so no place or scope index is written. Existing unanchored memory writes remain unchanged. No async observation or cancellation semantics were changed; execution cancellation is not goal cancellation.
+
+Node 22.23.4 focused tests: restored remember-admission invariants plus no-body CAS, memory CAS, and integration wiring, 53/53 passed; typecheck and diff-check passed. Reopen/normal memory paths remain covered by existing memory and integration tests. No second writer modified a running runtime; the regression is a deterministic second SQLite connection gate before the first write.
