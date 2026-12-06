@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 文档/正式 workspace.consult 使用路径一致性审计（`b9d1abb`）：README、离线用户测试、Windows 离线指南均未把 workspace note 误写成普通 Web/Windows 功能，也未建议 stale command、错误参数、重启 replay 或无笔记启动；该能力保持 Linux/source-only，paired loopback、完整 scope、stdin ≤4096 bytes、固定 `explore/gather/unspecified`、CLI/HTTP consult/cancel 合同已由源码实现。Node22 build 与 `serve --help`/`attach --help` 检查通过；未改功能、未扩 Windows ZIP、RC3 不含 workspace note。[审计证据](docs/superpowers/evidence/workspace-note-docs-b9d1abb.md)
+
 - **done-limited** · workspace note 后本地 Web/HTTP 浏览器回归（源码基线 `1866ae2`）：Node22.23.4、Playwright1.64.1、UV_THREADPOOL=1、单 worker。完整 Playwright **5/5**：普通 pairing/status/executions、执行/效果/cancel/pause/SSE、CLI/Web 同一 owner 均通过；workspace Web 回归确认普通 UI/HTTP 不暴露 workspace note/tool/正文、无页错、无跨域请求、无横溢。既有 360/768/1024 tab contrast/geometry 全通过（DOM/computed-style，不是截图比较）。无 workspace Web 控制入口，功能在 authenticated HTTP/CLI 层验证；RC3 未改。[Web E2E 证据](docs/superpowers/evidence/web-e2e-post-workspace-1866ae2.md)
 
 - **done-limited** · workspace note 后最终离线/Web 收口（源码基线 `456c33a`）：Node v22.23.4、`UV_THREADPOOL_SIZE=1`、单 worker 串行。typecheck、build、test:web 均通过；全量 offline **105 files / 963 passed / 14 skipped / 977 total**，14 项仍为 Windows platform skips，未新增或削弱 skip。workspace integration 在全量中 2/2。仅 Linux simulated/paired loopback；RC3 未包含、未重建，未运行 Windows/游戏/外部 provider。[最终证据](docs/superpowers/evidence/final-post-workspace-456c33a.md)
