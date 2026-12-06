@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { createRuntime } from '../../src/execution/factory.js';
 import { createControlServer } from '../../src/server/index.js';
+import { ScriptedModelProvider } from '../../src/providers/scripted/index.js';
 
 const openServers: Array<{ close: () => Promise<void> }> = [];
 
@@ -40,6 +41,23 @@ afterEach(async () => {
 });
 
 describe('control server offline integration', () => {
+  it('runs goal set then message through HTTP and scripted tool call without dispatch for plain text', async () => {
+    const bridge = new FakeClientBridge(12, { context: { accountId: 'http-task-fixture' } });
+    const runtime = createRuntime({ bridge, provider: new ScriptedModelProvider([
+      { stopReason: 'tool_calls', toolCalls: [{ id: 'plain-noop', name: 'observe_ui', arguments: '{}' }] },
+      { stopReason: 'end_turn', text: 'done' },
+    ]) });
+    try {
+      const server = createControlServer(runtime); const { baseUrl, close } = await listen(server);
+      const post = (body: unknown) => fetch(`${baseUrl}/api/v1/commands`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const goal = await jsonResponse(await post({ requestId: 'http-goal', command: 'goal.set', payload: { goalId: 'http-task', text: 'inspect' } }));
+      expect(goal.body).toMatchObject({ state: 'terminal', command: 'goal.set' });
+      const message = await jsonResponse(await post({ requestId: 'http-message', command: 'message', payload: { text: 'inspect now' } }));
+      expect(message.body).toMatchObject({ state: 'terminal', command: 'message', result: { response: { text: 'done' } } });
+      expect(runtime.control.executions()).toHaveLength(0);
+      await close();
+    } finally { runtime.close(); }
+  });
   it('serves JSON routes and a JSON 404', async () => {
     const runtime = createRuntime();
     try {
