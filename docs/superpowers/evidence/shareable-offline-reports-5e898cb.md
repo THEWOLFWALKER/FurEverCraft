@@ -1,0 +1,9 @@
+# User testing and shareable reports — baseline `5e898cb`
+
+The Windows launcher anchors execution and `logs/<UUID>.log` to the extracted copy, not the invoking directory. It logs a fixed header, timestamp and stage code with fixed guidance; it does not copy child stdout/stderr or diagnostics response bodies into the report. `REPORT_WRITE_FAILED` switches users to the current console's stage codes; an incomplete report is not a pass. `STOP_OK`, `STOP_FORCED` and `STOP_UNCERTAIN` stay distinct. General CLI output is not a shareable allowlist (for example, a generated pairing code is intentionally shown at interactive startup).
+
+Added a process-level negative regression using two separate launcher copies, each invoked with the other copy as its working directory. On Linux, real platform preflight rejection writes an exact allowlisted report only under the launched copy; report, stdout and stderr omit fake credential, database/trace and absolute-path sentinels. This guard passed before documentation edits; no product red or runtime change. Existing targeted tests cover redaction, diagnosis, real local fixture smoke, and owned-child/report-failure cleanup, not Windows success-path file writes.
+
+README now points testers to both guides. The source guide includes a copyable minimal failure template, separates persistent test runs, and explicitly prohibits raw SQLite sidecars/backups, trace, full output, and credential-bearing startup JSON. The packaged guide names the per-launch report location and tells users what to share if reporting fails.
+
+Node 22.23.4: typecheck and application build passed; five targeted Vitest suites, one worker, **29/29 passed**. `git diff --check` passed. Status **done-limited** for the tested Linux/offline boundary; no Windows execution, game, or package rebuild.
