@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 最终离线/Web 收口（基线 `177e48d`）：复核剩余可离线项后未发现可证伪的 P0/P1 UI/HTTP 状态缺陷，未做泛化视觉或无效修复。Node22.23.4 单 worker：应用 typecheck/build、Web typecheck/Vite build 通过；全量 `test:offline` **102 文件、931 passed、14 skipped、945 total**；`git diff --check` 通过。覆盖正式 HTTP/SSE、Web execution presentation、restart/resync、slow-reader、scope/status、provider gate、action/recovery 与本地 fixture 集成。14 skips 为平台/Windows 条件，未升级为产品证据；浏览器视觉、真实 Java/26.3 observer、Windows helper、外部 provider、跨进程 model continuation 仍受限/外部。[最终离线/Web 证据](docs/superpowers/evidence/final-offline-web-closeout-177e48d.md)
+
 - **done-limited** · Agent provider/network gate 与能力矩阵 truthful boundary 审计（基线 `6a77a98`）：默认 network off；无 provider 的 allowModelNetwork、禁用 gate 的 provider、缺 key/model、client-offline/loopback 非本地组合均拒绝；injected transport/simulated 只报 fixture/offline，不冒充 live network。provider/status/capabilities/CLI 报告矩阵无误报。Node22 单 worker 65/65、typecheck/diff-check 通过；未调用外部模型/网络，未发现产品缺陷。[Provider gate 证据](docs/superpowers/evidence/provider-network-gate.md)
 
 - **done-limited** · Active goal 自动续跑/paused scheduler wake 与 interlock 安全重启审计（基线 `441bdcf`）：正式 GoalManager/TaskScheduler 仅选择当前 resolved scope 的 active goal；paused/unresolved/foreign goal 不唤醒，wake coalescing 与 generation stale-wake 保护保留。Runtime 启动 owner→SQLite 前置检查，非 clean interlock 拒绝，pending receipt 先恢复；clean shutdown 写 clean 并释放锁，uncertain 保留 owner 防并发接管。Node22 单 worker 45/45、typecheck/diff-check 通过；未使用游戏或付费 API，未发现产品缺陷。[Active scheduler/interlock 证据](docs/superpowers/evidence/active-goal-scheduler-interlock.md)
