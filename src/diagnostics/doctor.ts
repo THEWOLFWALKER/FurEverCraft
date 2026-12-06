@@ -2,6 +2,8 @@ import type { RuntimeAssembly } from '../execution/factory.js';
 import type { BridgeServiceStatus } from '../bridge/service/orchestrator.js';
 import { redact } from './redaction.js';
 import { bodyStateView, type BodyStateView } from '../motor/contracts.js';
+import { SQLiteStore } from '../persistence/store.js';
+import { KnowledgeService } from '../autonomous/knowledge.js';
 
 /**
  * Doctor: a read-only report of the capabilities the assembled Runtime and its
@@ -21,11 +23,11 @@ export type DoctorCapability = {
 
 export type DoctorProviderReport = DoctorCapability & {
   provider: 'scripted' | 'openai' | 'anthropic' | 'unknown';
-  configured: boolean;
+  configured: boolean | null;
   model?: string;
   transport: 'fixture' | 'network' | 'unavailable' | 'unknown';
-  networkEnabled: boolean;
-  canonicalPath: boolean;
+  networkEnabled: boolean | null;
+  canonicalPath: boolean | null;
 };
 
 export type DoctorBodyReport = DoctorCapability & {
@@ -50,23 +52,25 @@ export type DoctorOwnershipReport = DoctorCapability & {
 
 export type DoctorRecoveryReport = DoctorCapability & {
   sessionState: string;
-  attempts: number;
-  budget: number;
-  pendingEffects: number;
-  effectCounts: Record<string, number>;
+  attempts: number | null;
+  budget: number | null;
+  countScope: 'database';
+  pendingEffects: number | null;
+  effectCounts: Record<string, number> | null;
   lastFault?: { kind: string; seq: string; reason: string };
 };
 
 export type DoctorKnowledgeReport = DoctorCapability & {
   activeReleaseId?: string;
   activeVersion?: string;
-  releaseCount: number;
-  coverage?: { unknown: boolean; sources: unknown; namespaces: unknown; conflicts: number };
+  countScope: 'database';
+  releaseCount: number | null;
+  coverage?: { unknown: boolean; sources?: unknown; namespaces?: unknown; conflicts?: number };
 };
 
 export type DoctorBridgeServiceReport = DoctorCapability & {
   attached: boolean;
-  status?: BridgeServiceStatus | null;
+  status?: DoctorBridgeStatus;
   bridge?: unknown;
 };
 
@@ -74,13 +78,15 @@ export type DoctorStoreReport = DoctorCapability & {
   path: string;
   durable: boolean;
   health: 'ok' | 'error';
-  executions: number;
-  effects: number;
-  goals: number;
+  countScope: 'database';
+  executions: number | null;
+  effects: number | null;
+  goals: number | null;
 };
 
 export type DoctorReport = {
   version: 1;
+  source: 'runtime' | 'database';
   generatedAt: number;
   status: 'ok' | 'degraded' | 'unavailable';
   runtimeProfile?: RuntimeAssembly['runtimeProfile'];
@@ -117,10 +123,8 @@ const providerReasonOf = (runtime: RuntimeAssembly): string | undefined => {
   return typeof reason === 'string' ? reason : undefined;
 };
 
-function providerReport(runtime: RuntimeAssembly): DoctorProviderReport {
-  const metadata = runtime.providerMetadata;
+function providerReport(runtime: RuntimeAssembly, metadata: RuntimeAssembly['providerMetadata'], concrete: string | undefined): DoctorProviderReport {
   const networkEnabled = metadata.networkEnabled === true && metadata.transport === 'network';
-  const concrete = providerReasonOf(runtime);
   let state: CapabilityState = 'unavailable';
   let reason: string | undefined;
   if (metadata.transport === 'fixture') state = 'available';
@@ -141,11 +145,10 @@ function providerReport(runtime: RuntimeAssembly): DoctorProviderReport {
   };
 }
 
-function networkReport(runtime: RuntimeAssembly): DoctorCapability {
-  const metadata = runtime.providerMetadata;
+function networkReport(metadata: RuntimeAssembly['providerMetadata'], concrete: string | undefined): DoctorCapability {
   if (metadata.transport === 'fixture') return { state: 'disabled', reason: 'injected-fixture-transport' };
   if (metadata.transport === 'network' && metadata.networkEnabled === true) return { state: 'available' };
-  if (metadata.provider !== 'scripted' && providerReasonOf(runtime) === 'model-provider-not-configured') {
+  if (metadata.provider !== 'scripted' && concrete === 'model-provider-not-configured') {
     return { state: 'disabled', reason: 'provider-not-configured' };
   }
   return { state: 'disabled', reason: 'network-gate-disabled' };
@@ -162,7 +165,7 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
         observation = bodyStateView(adapter, runtime.bridge.context);
         if (adapter.peek && !observation) observationError = 'observation-context-unavailable';
       }
-    } catch (error) { observationError = error instanceof Error ? error.message : String(error); }
+    } catch { observationError = 'observation-read-failed'; }
     const capabilities = adapter.capabilities as unknown as Record<string, unknown>;
     const threeDimensional = capabilities.threeDimensional === true && observation?.threeDimensional !== false;
     // A failed synchronous observation is not a healthy body view, even if the adapter's
@@ -170,7 +173,7 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
     const state: CapabilityState = observationError ? 'unavailable' : threeDimensional ? 'available' : 'unavailable';
     return {
       state,
-      ...(observationError ? { reason: `observation-error:${observationError}` } : threeDimensional ? {} : { reason: 'adapter-not-three-dimensional' }),
+      ...(observationError ? { reason: observationError } : threeDimensional ? {} : { reason: 'adapter-not-three-dimensional' }),
       mode: threeDimensional ? '3d' : 'unknown',
       threeDimensional,
       legacy2d: false,
@@ -204,10 +207,10 @@ function bodyReport(runtime: RuntimeAssembly): DoctorBodyReport {
     stepUp: false,
     controlledDrop: false,
   };
-  const available = runtime.observationAvailable();
+  const available = readOrUnknown(() => runtime.observationAvailable());
   return {
     state: available ? 'available' : 'unavailable',
-    reason: available ? 'legacy-2d-body' : 'session-observation-unavailable',
+    reason: available === null ? 'observation-read-failed' : available ? 'legacy-2d-body' : 'session-observation-unavailable',
     mode: 'legacy-2d',
     threeDimensional: false,
     legacy2d: true,
@@ -231,70 +234,55 @@ function ownershipReport(runtime: RuntimeAssembly): DoctorOwnershipReport {
   };
 }
 
-function storeReport(runtime: RuntimeAssembly): DoctorStoreReport {
-  let path = '<unavailable>';
-  let health: 'ok' | 'error' = 'error';
-  let reason: string | undefined;
-  try {
-    path = runtime.store.db.name;
-    const check = runtime.store.db.pragma('quick_check') as Array<{ quick_check?: string }>;
-    health = check?.[0]?.quick_check === 'ok' ? 'ok' : 'error';
-    if (health === 'error') reason = 'store-integrity-check-failed';
-  } catch (error) {
-    reason = error instanceof Error ? error.message : String(error);
-  }
-  let executions = 0; let effects = 0; let goals = 0;
-  try {
-    // SQL COUNT(*) rather than materialising every row just to read its length (FEC-56).
-    executions = runtime.store.countExecutions();
-    effects = runtime.store.countEffects();
-    goals = runtime.store.countGoals();
-  } catch (error) {
-    health = 'error'; reason = reason ?? (error instanceof Error ? error.message : String(error));
-  }
+function readOrUnknown<T>(read: () => T): T | null {
+  try { return read(); } catch { return null; }
+}
+
+function storeReport(store: SQLiteStore): DoctorStoreReport {
+  const path = store.db.name;
+  // Keep each aggregate independent; an unreadable table is not an empty one.
+  const check = readOrUnknown(() => store.db.pragma('quick_check(1)', { simple: true }));
+  const executions = readOrUnknown(() => store.countExecutions());
+  const effects = readOrUnknown(() => store.countEffects());
+  const goals = readOrUnknown(() => store.countGoals());
+  const reason = check !== 'ok' ? 'store-integrity-check-failed'
+    : executions === null || effects === null || goals === null ? 'store-count-read-failed' : undefined;
   return {
-    state: health === 'ok' ? 'available' : 'unavailable',
-    ...(reason ? { reason } : {}),
-    path,
-    durable: path !== ':memory:',
-    health,
-    executions,
-    effects,
-    goals,
+    state: reason ? 'unavailable' : 'available', ...(reason ? { reason } : {}),
+    path, durable: path !== ':memory:', health: reason ? 'error' : 'ok',
+    countScope: 'database', executions, effects, goals,
   };
+}
+
+function effectSummary(store: SQLiteStore): Pick<DoctorRecoveryReport, 'countScope' | 'effectCounts' | 'pendingEffects'> {
+  const effectCounts = readOrUnknown(() => store.effectStatusCounts());
+  const pendingEffects = effectCounts === null ? null : Object.entries(effectCounts)
+    .filter(([status]) => status !== 'confirmed' && status !== 'partial' && status !== 'not-dispatched')
+    .reduce((total, [, count]) => total + count, 0);
+  return { countScope: 'database', effectCounts, pendingEffects };
 }
 
 function recoveryReport(runtime: RuntimeAssembly): DoctorRecoveryReport {
   const session = runtime.session;
-  let pendingEffects = 0;
-  let effectCounts: Record<string, number> = {};
-  let reason: string | undefined;
-  try {
-    // Group-by status and a derived pending count; never copy the effects table into JS.
-    effectCounts = runtime.store.effectStatusCounts();
-    pendingEffects = Object.entries(effectCounts)
-      .filter(([status]) => status !== 'confirmed' && status !== 'partial' && status !== 'not-dispatched')
-      .reduce((total, [, count]) => total + count, 0);
-  } catch (error) {
-    reason = error instanceof Error ? error.message : String(error);
-  }
+  const effects = effectSummary(runtime.store);
+  let reason = effects.effectCounts === null ? 'effect-status-read-failed' : undefined;
   let lastFault: DoctorRecoveryReport['lastFault'];
   try {
-    const latest = Number(runtime.store.getLatestCriticalSequence() ?? '0');
-    const from = String(Math.max(0, latest - 1000));
-    const events = runtime.store.getCriticalEvents(from, 1000) as Array<{ seq: string; kind: string; payload?: unknown }>;
-    for (let index = events.length - 1; index >= 0; index -= 1) {
-      const event = events[index]!;
-      if (event.kind !== 'runtime.recovery_failed' && event.kind !== 'runtime.stopping' && event.kind !== 'session.failed') continue;
-      const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {};
-      lastFault = { kind: event.kind, seq: event.seq, reason: String(payload.reason ?? payload.error ?? payload.suspended ?? event.kind) };
-      break;
+    // This report only needs the classification, never the persisted payload or context.
+    const latest = Number(runtime.store.getLatestCriticalSequence());
+    const event = runtime.store.db.prepare(`SELECT CAST(event_seq AS INTEGER) AS seq, kind FROM critical_events
+      WHERE CAST(event_seq AS INTEGER)>? AND kind IN ('runtime.recovery_failed', 'runtime.stopping', 'session.failed')
+      ORDER BY CAST(event_seq AS INTEGER) DESC LIMIT 1`).safeIntegers().get(Math.max(0, latest - 1000)) as
+      { seq: bigint; kind: 'runtime.recovery_failed' | 'runtime.stopping' | 'session.failed' } | undefined;
+    if (event) {
+      const reasons = { 'runtime.recovery_failed': 'runtime-recovery-failed', 'runtime.stopping': 'runtime-stopping', 'session.failed': 'session-failed' } as const;
+      lastFault = { kind: event.kind, seq: String(event.seq), reason: reasons[event.kind] };
     }
-  } catch (error) {
-    reason = reason ?? (error instanceof Error ? error.message : String(error));
+  } catch {
+    reason ??= 'recovery-event-read-failed';
   }
   const suspended = session.state === 'suspended';
-  const state: CapabilityState = suspended ? 'unavailable'
+  const state: CapabilityState = suspended || effects.effectCounts === null ? 'unavailable'
     : session.state === 'recoverable-failure' ? 'disabled'
       : session.state === 'running' ? 'available'
         : session.state === 'idle' ? 'disabled' : 'unknown';
@@ -308,52 +296,96 @@ function recoveryReport(runtime: RuntimeAssembly): DoctorRecoveryReport {
     sessionState: session.state,
     attempts: session.recoveryAttempts,
     budget: session.recoveryBudget,
-    pendingEffects,
-    effectCounts,
+    ...effects,
     ...(lastFault ? { lastFault } : {}),
   };
 }
 
-function knowledgeReport(runtime: RuntimeAssembly): DoctorKnowledgeReport {
-  try {
-    const releases = runtime.knowledge.listReleases();
-    const activeReleaseId = runtime.knowledge.activeReleaseId();
-    if (!activeReleaseId) return { state: 'unavailable', reason: 'no-active-release', releaseCount: releases.length };
-    const active = releases.find(release => release.releaseId === activeReleaseId);
-    const coverage = runtime.knowledge.coverage(activeReleaseId);
-    return {
-      state: coverage.unknown ? 'unavailable' : 'available',
-      ...(coverage.unknown ? { reason: coverage.reason ?? 'knowledge-coverage-unknown' } : {}),
-      activeReleaseId,
-      ...(active?.version ? { activeVersion: active.version } : {}),
-      releaseCount: releases.length,
-      coverage: { unknown: coverage.unknown, sources: coverage.sources, namespaces: coverage.namespaces, conflicts: coverage.conflicts },
-    };
-  } catch (error) {
-    return { state: 'unavailable', reason: error instanceof Error ? error.message : String(error), releaseCount: 0 };
-  }
+function knowledgeReport(store: SQLiteStore, knowledge: KnowledgeService): DoctorKnowledgeReport {
+  const count = readOrUnknown(() => (store.db.prepare('SELECT COUNT(*) AS count FROM knowledge_releases').get() as { count: number }).count);
+  const base = { countScope: 'database' as const, releaseCount: count };
+  const active = readOrUnknown(() => store.getActiveKnowledgeRelease());
+  if (active === null) return { ...base, state: 'unavailable', reason: 'knowledge-active-read-failed' };
+  if (active === undefined) return { ...base, state: 'unavailable', reason: count === null ? 'knowledge-count-read-failed' : 'no-active-release' };
+  const identity = { activeReleaseId: active.releaseId, activeVersion: active.version };
+  const coverage = readOrUnknown(() => knowledge.coverage(active.releaseId));
+  if (!coverage || coverage.unknown) return { ...base, ...identity, state: 'unavailable', reason: 'knowledge-coverage-unknown', coverage: { unknown: true } };
+  return {
+    ...base, ...identity,
+    state: count === null ? 'unavailable' : 'available', ...(count === null ? { reason: 'knowledge-count-read-failed' } : {}),
+    coverage: { unknown: false, sources: coverage.sources, namespaces: coverage.namespaces, conflicts: coverage.conflicts },
+  };
 }
 
+const CONTROL_REASON_CODES = new Set([
+  'not-armed', 'preconditions-not-ready', 'preconditions-lost', 'control-generation-changed',
+  'invalid-control-evidence', 'control-evidence-unavailable', 'control-evidence-not-ready', 'observer-control-unknown',
+  'helper-release-pending', 'helper-release-unverified',
+]);
+const SHUTDOWN_ERROR_CODES = new Set(['relay-stop-failed', 'observer-stop-failed', 'helper-stop-failed']);
+const RELAY_STATE_CODES = new Set(['absent', 'idle', 'starting', 'running', 'paused', 'stopping', 'stopped', 'failed']);
+const BRIDGE_LIFECYCLE_CODES = new Set<string>(['idle', 'starting', 'running', 'degraded', 'restarting', 'stopping', 'stopped', 'failed']);
+const BRIDGE_LIMITATION_CODES = new Set(['protocol-observer-unavailable', 'native-input-disabled', 'screen-capture-disabled',
+  'authentication-disabled', 'offline-profile-required-for-real-client-actions']);
+const optionalBool = (value: unknown): boolean | undefined => typeof value === 'boolean' ? value : undefined;
+const countValue = (value: unknown): number | undefined => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const safeCodes = (values: unknown, codes: ReadonlySet<string>, fallback: string): string[] | undefined => Array.isArray(values)
+  ? [...new Set(values.map(value => typeof value === 'string' && codes.has(value) ? value : fallback))] : undefined;
+
+function bridgeCapabilityView(value: unknown) {
+  if (value === null || typeof value !== 'object') return undefined;
+  const { profile, source, protocolObservation, protocolForwarding, nativeInput, windowHealth, screenCapture,
+    authentication, stableNavigation, limitations } = value as Record<string, unknown>;
+  return {
+    profile: profile === 'client-offline' || profile === 'simulated' ? profile : undefined,
+    source: source === 'fixture' || source === 'simulated' || source === 'client' ? source : undefined,
+    protocolObservation: optionalBool(protocolObservation), protocolForwarding: optionalBool(protocolForwarding),
+    nativeInput: optionalBool(nativeInput), windowHealth: optionalBool(windowHealth), screenCapture: optionalBool(screenCapture),
+    authentication: optionalBool(authentication), stableNavigation: optionalBool(stableNavigation),
+    limitations: safeCodes(limitations, BRIDGE_LIMITATION_CODES, 'bridge-limitation-withheld'),
+  };
+}
+
+function bridgeStatusView(status: BridgeServiceStatus) {
+  const { state, relay, observer, helper, control, admissionOpen, controlRevoked, restarts, ipc, shutdown } = status;
+  return {
+    state: BRIDGE_LIFECYCLE_CODES.has(state) ? state : 'unknown' as const,
+    relay: { state: RELAY_STATE_CODES.has(relay.state) ? relay.state : 'unknown', pid: countValue(relay.pid) },
+    observerAttached: observer != null, helperAttached: helper != null,
+    admissionOpen: optionalBool(admissionOpen), controlRevoked: optionalBool(controlRevoked),
+    control: { allowed: optionalBool(control.allowed), generation: countValue(control.generation), reasons: safeCodes(control.reasons, CONTROL_REASON_CODES, 'control-detail-withheld') },
+    restarts: { attempts: countValue(restarts.attempts), max: countValue(restarts.max), lastDelayMs: countValue(restarts.lastDelayMs) },
+    ipc: { messages: countValue(ipc.messages), bytes: countValue(ipc.bytes), dropped: countValue(ipc.dropped),
+      controlLost: optionalBool(ipc.controlLost), globalUnknown: optionalBool(ipc.globalUnknown), backpressured: optionalBool(ipc.backpressured), lossRevision: countValue(ipc.lossRevision) },
+    shutdown: { forced: optionalBool(shutdown.forced), graceMs: countValue(shutdown.graceMs), releaseUncertain: optionalBool(shutdown.releaseUncertain),
+      errors: safeCodes(shutdown.errors, SHUTDOWN_ERROR_CODES, 'shutdown-detail-withheld') },
+  };
+}
+
+type DoctorBridgeStatus = ReturnType<typeof bridgeStatusView>;
+
 function bridgeServiceReport(runtime: RuntimeAssembly): DoctorBridgeServiceReport {
-  const bridge = (runtime.bridge as { capabilities?: unknown }).capabilities;
+  const bridge = bridgeCapabilityView((runtime.bridge as { capabilities?: unknown }).capabilities);
   if (!runtime.bridgeService) {
-    return { state: 'unavailable', reason: 'bridge-service-not-attached', attached: false, ...(bridge === undefined ? {} : { bridge: redact(bridge) }) };
+    return { state: 'unavailable', reason: 'bridge-service-not-attached', attached: false, ...(bridge === undefined ? {} : { bridge }) };
   }
   try {
-    const status = runtime.bridgeService.status();
-    const state: CapabilityState = status.state === 'running' ? 'available'
-      : status.state === 'degraded' ? 'disabled'
-        : status.state === 'failed' ? 'unavailable'
-          : status.state === 'stopped' || status.state === 'idle' ? 'disabled' : 'unknown';
+    const status = bridgeStatusView(runtime.bridgeService.status());
+    const lifecycle = status.state;
+    const state: CapabilityState = lifecycle === 'running' ? 'available'
+      : lifecycle === 'failed' ? 'unavailable'
+        : lifecycle === 'degraded' || lifecycle === 'stopped' || lifecycle === 'idle' ? 'disabled' : 'unknown';
     return {
       state,
-      ...(state === 'available' ? {} : { reason: `bridge-service-${status.state}` }),
+      ...(state === 'available' ? {} : { reason: `bridge-service-${lifecycle}` }),
       attached: true,
-      status: redact(status) as BridgeServiceStatus,
-      ...(bridge === undefined ? {} : { bridge: redact(bridge) }),
+      // Observer/helper views and reasons can carry errors from child processes.
+      // Only project known diagnostic codes and operational fields.
+      status,
+      ...(bridge === undefined ? {} : { bridge }),
     };
-  } catch (error) {
-    return { state: 'unavailable', reason: error instanceof Error ? error.message : String(error), attached: true, ...(bridge === undefined ? {} : { bridge: redact(bridge) }) };
+  } catch {
+    return { state: 'unavailable', reason: 'bridge-status-read-failed', attached: true, ...(bridge === undefined ? {} : { bridge }) };
   }
 }
 
@@ -372,14 +404,19 @@ function externalReport(runtime: RuntimeAssembly): DoctorReport['external'] {
 }
 
 /** Build a truthful doctor report from an assembled Runtime. Read-only. */
-export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOptions = {}): DoctorReport {  const provider = providerReport(runtime);
-  const network = networkReport(runtime);
+export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOptions = {}): DoctorReport {
+  const metadata = readOrUnknown(() => runtime.providerMetadata);
+  const concrete = readOrUnknown(() => providerReasonOf(runtime)) ?? undefined;
+  const modelUnavailable = { state: 'unknown', reason: 'model-metadata-read-failed' } as const;
+  const provider: DoctorProviderReport = metadata ? providerReport(runtime, metadata, concrete)
+    : { ...modelUnavailable, provider: 'unknown', configured: null, transport: 'unknown', networkEnabled: null, canonicalPath: null };
+  const network = metadata ? networkReport(metadata, concrete) : modelUnavailable;
   const body = bodyReport(runtime);
   const ownership = ownershipReport(runtime);
   const recovery = recoveryReport(runtime);
-  const knowledge = knowledgeReport(runtime);
+  const knowledge = knowledgeReport(runtime.store, runtime.knowledge);
   const bridgeService = bridgeServiceReport(runtime);
-  const store = storeReport(runtime);
+  const store = storeReport(runtime.store);
   const external = externalReport(runtime);
   const context = runtime.bridge.context;
 
@@ -401,6 +438,7 @@ export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOpt
 
   return {
     version: 1,
+    source: 'runtime',
     generatedAt: nowOf(options),
     status,
     runtimeProfile: runtime.runtimeProfile,
@@ -417,7 +455,7 @@ export function collectDoctorReport(runtime: RuntimeAssembly, options: DoctorOpt
     },
     provider,
     network,
-    paidModelApi: network.state === 'available' ? { state: 'available' } : { state: 'disabled', reason: 'offline-batch-paid-api-disabled' },
+    paidModelApi: network.state === 'unknown' ? network : network.state === 'available' ? { state: 'available' } : { state: 'disabled', reason: 'offline-batch-paid-api-disabled' },
     body,
     ownership,
     recovery,
@@ -446,18 +484,19 @@ export function unavailableDoctorReport(input: UnavailableDoctorInput): DoctorRe
   const body: DoctorBodyReport = { ...capability, mode: 'unknown', threeDimensional: false, legacy2d: false, source: 'unavailable', dimension: 'unknown', inputs: capability, jump: 'unknown', capabilities: {} };
   return {
     version: 1,
+    source: 'runtime',
     generatedAt: input.generatedAt ?? Date.now(),
     status: 'unavailable',
     profile: { id: input.profile, simulated: false, source: 'unavailable', dimension: 'unknown', connectionEpoch: 'unknown', bodyEpoch: 'unknown' },
-    provider: { ...capability, provider: 'unknown', configured: false, transport: 'unavailable', networkEnabled: false, canonicalPath: false },
+    provider: { ...capability, provider: 'unknown', configured: null, transport: 'unknown', networkEnabled: null, canonicalPath: null },
     network: { state: 'disabled', reason: 'network-gate-disabled' },
     paidModelApi: { state: 'disabled', reason: 'offline-batch-paid-api-disabled' },
     body,
     ownership: { ...capability, ...(input.dbPath ? { path: `${input.dbPath}.owner.lock` } : {}) },
-    recovery: { ...capability, sessionState: 'unavailable', attempts: 0, budget: 0, pendingEffects: 0, effectCounts: {} },
-    knowledge: { ...capability, releaseCount: 0 },
+    recovery: { ...capability, sessionState: 'unavailable', attempts: null, budget: null, countScope: 'database', pendingEffects: null, effectCounts: null },
+    knowledge: { ...capability, countScope: 'database', releaseCount: null },
     bridgeService: { ...capability, attached: false },
-    store: { ...capability, path: input.dbPath ?? '<unavailable>', durable: false, health: 'error', executions: 0, effects: 0, goals: 0 },
+    store: { ...capability, path: input.dbPath ?? '<unavailable>', durable: false, health: 'error', countScope: 'database', executions: null, effects: null, goals: null },
     external: {
       osInput: { state: 'disabled', reason: 'os-input-gate-disabled' },
       screenCapture: { state: 'disabled', reason: 'screen-capture-gate-disabled' },
@@ -465,6 +504,42 @@ export function unavailableDoctorReport(input: UnavailableDoctorInput): DoctorRe
     },
     warnings: [`runtime:${input.reason}`],
   };
+}
+
+/** Inspect a database without assembling a Runtime or acquiring its owner lock. */
+export function collectDatabaseDoctorReport(path: string, options: DoctorOptions = {}): DoctorReport {
+  const unknown = { state: 'unknown', reason: 'database-only-no-live-runtime' } as const;
+  const report = unavailableDoctorReport({ profile: 'unknown', reason: unknown.reason, dbPath: path, generatedAt: nowOf(options) });
+  report.source = 'database';
+  report.provider = { ...report.provider, ...unknown };
+  report.ownership = unknown;
+  report.body = { ...report.body, ...unknown, inputs: unknown };
+  report.bridgeService = { ...report.bridgeService, ...unknown };
+  report.network = report.paidModelApi = unknown;
+  report.external = { osInput: unknown, screenCapture: unknown, liveMinecraft: unknown };
+  report.recovery = { ...report.recovery, ...unknown, sessionState: 'unknown' };
+  let store: SQLiteStore;
+  try { store = new SQLiteStore(path, { readonly: true }); }
+  catch (error) {
+    const code = error instanceof Error ? error.message : '';
+    const reason = code === 'store-not-found' || code === 'readonly-store-requires-file' ? code : 'store-open-failed';
+    return { ...report, store: { ...report.store, reason }, knowledge: { ...report.knowledge, reason }, warnings: [`store:${reason}`] };
+  }
+  try {
+    return store.db.transaction((): DoctorReport => {
+      const storage = storeReport(store);
+      const recovery = { ...report.recovery, ...effectSummary(store) };
+      const knowledge = knowledgeReport(store, new KnowledgeService({ store }));
+      const warnings: string[] = [unknown.reason];
+      if (storage.reason) warnings.push(`store:${storage.reason}`);
+      if (recovery.effectCounts === null) warnings.push('recovery:effect-status-read-failed');
+      if (knowledge.reason) warnings.push(`knowledge:${knowledge.reason}`);
+      return { ...report, status: storage.health === 'ok' && recovery.effectCounts !== null && knowledge.releaseCount !== null ? 'degraded' : 'unavailable',
+        store: storage, recovery, knowledge, warnings };
+    })();
+  } catch {
+    return { ...report, store: { ...report.store, reason: 'store-read-failed' }, warnings: ['store:store-read-failed'] };
+  } finally { store.close(); }
 }
 
 /** Convenience alias for the capability report. */

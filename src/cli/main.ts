@@ -21,7 +21,7 @@ import { loadProfileConfig, type ProfileConfig } from '../config/profile.js';
 import { getGameVersionProfile, versionProfileSummary } from '../bridge/version-profile.js';
 import { createControlServer, generatePairingCode } from '../server/index.js';
 import { replayTrace, exportTraceFromStore, readTraceFile, TRACE_REPLAY_LIMITS, type ReplayLimits } from '../diagnostics/trace.js';
-import { collectDoctorReport, unavailableDoctorReport, type DoctorReport } from '../diagnostics/doctor.js';
+import { collectDatabaseDoctorReport, collectDoctorReport, unavailableDoctorReport, type DoctorReport } from '../diagnostics/doctor.js';
 import { ProcessSupervisor, type ChildProcessLike } from '../bridge/supervisor.js';
 import { spawnBridgeServiceProcess } from '../bridge/service/spawn.js';
 import type { BridgeServiceEntryConfig } from '../bridge/service/entry.js';
@@ -866,24 +866,21 @@ export async function runBridgeCommand(options: BridgeCommandOptions = {}, deps:
 export type DoctorCommandOptions = { profile?: string; db?: string; generatedAt?: number };
 
 /**
- * Assemble the requested profile and report what it actually has. A profile that
- * cannot be assembled is reported as unavailable with its real reason. Client
- * diagnostics use the same composition as serve with external capabilities disabled.
+ * With a file, inspect only persisted data. Without a file, probe an ephemeral
+ * profile using the same composition as serve with external capabilities disabled.
  */
 export function runDoctorCommand(options: DoctorCommandOptions = {}): DoctorReport {
+  if (options.db !== undefined) return collectDatabaseDoctorReport(options.db, options);
   const profile = options.profile ?? 'simulated';
+  if (profile !== 'simulated' && profile !== 'simulated-3d' && profile !== 'client-offline') {
+    return unavailableDoctorReport({ profile: 'unknown', reason: 'unsupported-profile', generatedAt: options.generatedAt });
+  }
   let runtime: ReturnType<typeof createRuntime> | undefined;
   try {
-    runtime = createRuntime({ profile: profile as 'simulated' | 'simulated-3d' | 'client-offline',
-      ...(options.db ? { db: options.db } : {}), ...(profile === 'client-offline' ? createClientOfflineBridge() : {}) });
-    return collectDoctorReport(runtime, options.generatedAt === undefined ? {} : { generatedAt: options.generatedAt });
-  } catch (error) {
-    return unavailableDoctorReport({
-      profile,
-      reason: error instanceof Error ? error.message : String(error),
-      ...(options.db ? { dbPath: options.db } : {}),
-      ...(options.generatedAt === undefined ? {} : { generatedAt: options.generatedAt }),
-    });
+    runtime = createRuntime({ profile, ...(profile === 'client-offline' ? createClientOfflineBridge() : {}) });
+    return collectDoctorReport(runtime, options);
+  } catch {
+    return unavailableDoctorReport({ profile, reason: runtime ? 'runtime-diagnostic-read-failed' : 'runtime-assembly-failed', generatedAt: options.generatedAt });
   } finally {
     runtime?.close();
   }
@@ -989,7 +986,7 @@ export function main(argv = process.argv) {
   program.command('doctor').option('--db <path>').action((options, command) => {
     const profile = command.parent?.opts().profile ?? 'simulated';
     const db = options.db ?? command.parent?.opts().db;
-    console.log(JSON.stringify(redact(runDoctorCommand({ profile, ...(db ? { db } : {}) }))));
+    console.log(JSON.stringify(redact(runDoctorCommand({ profile, db }))));
   });
   program.command('bridge')
     .option('--config <path>', 'profile config')

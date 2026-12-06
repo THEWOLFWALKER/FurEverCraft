@@ -87,7 +87,7 @@ npm run cli -- attach --url http://127.0.0.1:3000
 
 ### 原版客户端诊断
 
-`client-offline` 的 HTTP 控制台只绑定 `127.0.0.1`，并要求配对。示例配置关闭上游，直接运行可检查只读服务和门禁。`attach` 的 `arm`、`disarm` 与网页共用同一授权决策。当前 `arm` 会返回缺少经验证的身体和输入校准。`doctor --profile client-offline` 使用同一装配，保持外部开关关闭。
+`client-offline` 的 HTTP 控制台只绑定 `127.0.0.1`，并要求配对。示例配置关闭上游，直接运行可检查只读服务和门禁。`attach` 的 `arm`、`disarm` 与网页共用同一授权决策。当前 `arm` 会返回缺少经验证的身体和输入校准。不带 `--db` 的 `doctor --profile client-offline` 探测临时装配，保持外部开关关闭。`npm run doctor -- --db <path>` 只读取已有 SQLite 文件，不装配 Runtime、不获取所有者锁、不迁移也不结算回执；不能从文件判断实时模型、身体或授权状态。要检查正在运行的服务，授权后的 `attach` 内 `doctor` 会汇总该服务的 capabilities、status 和 provider；授权的 `GET /api/v1/doctor` 提供服务端完整诊断报告。文件诊断和 HTTP 完整诊断的数据库聚合标为 `countScope: "database"`，`0` 表示读取成功且无记录，`null` 表示未知。
 
 仅在已有授权的目标配置中，显式开启 `allowMinecraftUpstream` 并填写 `targetHost`/`targetPort` 后才启动 relay。`observeCandidate: true` 启用候选诊断；它只显示锚点、等待或缺口状态，不发布坐标或聊天内容。`windowsHelper` 可配置仓库内固定的 `native/windows/FurEverCraft.Helper.ps1`、`heartbeatIntervalMs: 250` 和 `dryRun: true`；该路径验证原生文件哈希并禁用原生输入。`allowOsInput` 和 `allowScreenCapture` 保持关闭。
 
@@ -104,7 +104,7 @@ npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research
 npm run cli -- knowledge:import --root /path/to/samples --manifest docs/research/26.3-evidence-manifest.json --db /path/to/runtime.sqlite --publish
 ```
 
-复现 30 文件样本时，按复核清单中每项的 `immutable_url` 获取原始字节，放到样本根目录下的 `path`，检查长度和 SHA-256。导入时加上 `--recheck docs/research/26.3-evidence-recheck-2026-11-24.json`。发布需要已初始化的数据库。可以先用 `npm run doctor -- --db /path/to/runtime.sqlite` 初始化临时库，再运行两次发布，核对 release ID 和 3,344 条事实是否一致。[原始样本清单](docs/research/26.3-evidence-recheck-2026-11-24.json)
+复现 30 文件样本时，按复核清单中每项的 `immutable_url` 获取原始字节，放到样本根目录下的 `path`，检查长度和 SHA-256。导入时加上 `--recheck docs/research/26.3-evidence-recheck-2026-11-24.json`。发布需要已初始化的数据库。要创建新的临时库，先运行 `npm run serve -- --profile simulated --db /path/to/runtime.sqlite --port 3000`，按离线手册完成配对，在 `attach` 中发送 `shutdown` 并等待服务进程正常退出（`quit` 只会断开 attach），再运行两次发布，核对 release ID 和 3,344 条事实是否一致。不要用 `doctor` 初始化或迁移数据库。[原始样本清单](docs/research/26.3-evidence-recheck-2026-11-24.json)
 
 ## 当前进度与验证
 
