@@ -3,7 +3,7 @@
 ## 2026-12-06：恢复点（文档核对基线 `581485c`）
 
 - **done-offline** · 新增[离线用户测试手册](docs/user-testing/offline.md)，并用[阶段 4 记录](docs/superpowers/evidence/stage4-sse.md)纠正历史审计的慢读空缺。Node 22.23.4 / ABI 127 实际 SQLite open/query/close 得到 `{ ok: 1 }`，应用 build 与 CLI/assembly 定向回归 24/24 通过；不是本提交全量回归，也未启动浏览器或游戏。
-- **not-done** · 下一项：未解析 scope 时 Web 执行数卡读取列表长度与 loaded，而非 status 标量。先验证正式 HTTP 与实际 Web 数据转换，再改实现。
+- **done-limited** · Web 执行总数与分页分离：已知零显示 `0`，未解析作用域、关闭或读取失败显示 `—`。回环 HTTP/SSE 与实际 App 输出验证新 boot 丢弃迟到的旧 HTTP 200/500/401、快照恢复读数且不解除已知配对/写门禁、命令失败不抹掉读数。Node 22.23.4 单 worker 定向 6 文件 29/29；应用与 Web 类型检查及构建退出 0。[证据与复现](docs/superpowers/evidence/web-executions-sse.md)。未启动浏览器，非全量验收；Windows RC1 禁用。
 
 - **done-offline** · ControlService 在 unresolved stable scope 下不再伪造 `executions: 0`；正式 client-offline status 回归确认 `executions` 为 undefined（`7884816`）。这不证明 Web 指标卡显示 `—`。focused assembly-review + web-presentation 18/18，Node 22 typecheck 通过。
 - **done-limited** · 在较早的验证基线 `5f2a9b4` 的 Node 22.23.4 环境重建 `better-sqlite3` ABI 后，重新完成 `npm run typecheck`、`npm run build`、`npm run test:web`（Web TypeScript + Vite 静态构建）以及全量单 worker 离线套件：96 个文件通过，882 passed，14 skipped，896 total；另有关键正式入口/采石/重开/SSE 回归 36/36 通过。未启动浏览器，因此 Web 视觉 E2E 仍 `not-run`。此前 ABI 127/137 不匹配导致的复核失败已修复为本地依赖环境问题，不是产品测试结论。工作树和 `origin/main` 已核对一致。

@@ -48,6 +48,8 @@ export type EventRead = { events: EventRecord[]; gap: boolean; next: string; sca
 export type Snapshot = Omit<Status, 'executions'> & {
   capabilities?: Capabilities; goals?: Goal[]; executions?: Execution[]; effects?: Effect[];
   places?: Place[]; provider?: Provider; cursor?: string; gap?: boolean; windowed?: boolean;
+  /** Scoped total; the legacy executions array is only a bounded page. */
+  executionsTotal?: number;
 };
 
 export class ApiError extends Error {

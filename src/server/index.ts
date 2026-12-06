@@ -426,8 +426,11 @@ export function createControlServer(runtimeOrControl: RuntimeAssembly | ControlS
       try {
         const page = effectsPage({}, EFFECT_PAGE_DEFAULT);
         const places = control.placesPage();
+        const { executions: executionsTotal, ...status } = control.status();
         return {
-          ...control.status(), capabilities: control.capabilities(), goals: control.goals(), executions: control.executions(),
+          ...status, capabilities: control.capabilities(), goals: control.goals(), executions: control.executions(),
+          // Keep the legacy execution page and carry the independent scoped count alongside it.
+          ...(status.state === 'closed' || executionsTotal === undefined ? {} : { executionsTotal }),
           effects: page.items, effectPage: { truncated: page.truncated, limit: page.limit, ...(page.nextCursor === undefined ? {} : { nextCursor: page.nextCursor }) },
           places: places.items, placesTruncated: places.truncated, placesNextCursor: places.nextCursor, provider: control.provider(), cursor, gap, ...(windowed ? { windowed: true } : {}),
         };

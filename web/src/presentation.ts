@@ -6,6 +6,13 @@ export function toneForStatus(status?: string): Tone {
   return 'idle';
 }
 export const displayCount = (loaded: boolean, count: number): number | undefined => loaded ? count : undefined;
+export function executionsMetricCount(input: {
+  status?: { executions?: number; closed?: boolean; state?: string };
+  unavailable: boolean;
+}): number | undefined {
+  const { status, unavailable } = input;
+  return unavailable || status?.closed || status?.state === 'closed' ? undefined : status?.executions;
+}
 export function sessionPresentation(input: {
   available: boolean; pairingRequired: boolean; readFailed: boolean;
   closed?: boolean; stopping?: boolean; paused?: boolean; sessionState?: string; clientState?: string; state?: string;

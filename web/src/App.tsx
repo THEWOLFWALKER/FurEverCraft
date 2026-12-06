@@ -1,4 +1,4 @@
-import { displayCount, sessionPresentation, toneForStatus } from './presentation';
+import { displayCount, executionsMetricCount, sessionPresentation, toneForStatus } from './presentation';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api, isAuthError, pair, subscribeEvents,
@@ -106,11 +106,14 @@ export default function App() {
   const [events, setEvents] = useState<EventRecord[]>([]);
   const [stream, setStream] = useState<StreamState>('connecting');
   const [gap, setGap] = useState<string>();
-  const [error, setError] = useState<string>();
+  const [readError, setReadError] = useState<string>();
+  const [commandError, setCommandError] = useState<string>();
+  const [httpReadReady, setHttpReadReady] = useState(false);
   const [feedback, setFeedback] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const refreshingRef = useRef(false);
+  const refreshGeneration = useRef(0);
   const [loaded, setLoaded] = useState({ goals: false, executions: false, effects: false, places: false });
   const [confirmStop, setConfirmStop] = useState(false);
   const [activeTab, setActiveTab] = useState<'overview'|'conversation'|'tasks'|'world'|'settings'>('overview');
@@ -128,8 +131,8 @@ export default function App() {
   const worldCells = (status?.context as { cells?: Record<string, string> } | undefined)?.cells ?? {};
 
   const applySnapshot = useCallback((snapshot: Snapshot) => {
-    const { capabilities: nextCapabilities, goals: nextGoals, executions: nextExecutions, effects: nextEffects, places: nextPlaces, provider: nextProvider, cursor: nextCursor, ...rest } = snapshot;
-    setStatus(rest as Status);
+    const { capabilities: nextCapabilities, goals: nextGoals, executions: nextExecutions, effects: nextEffects, places: nextPlaces, provider: nextProvider, cursor: nextCursor, executionsTotal, ...rest } = snapshot;
+    setStatus({ ...rest, executions: executionsTotal });
     if (nextCapabilities) setCapabilities(nextCapabilities);
     if (nextGoals) setGoals(nextGoals);
     if (nextExecutions) setExecutions(nextExecutions);
@@ -142,18 +145,22 @@ export default function App() {
 
   const refresh = useCallback(async () => {
     if (refreshingRef.current) return;
+    const generation = refreshGeneration.current;
     refreshingRef.current = true; setRefreshing(true);
     try {
       const [nextStatus, nextGoals, nextExecutions, nextEffectsPage, nextPlaces, nextCapabilities, nextProvider, nextConfig] = await Promise.all([
         api.status(), api.goals(), api.executions(), api.effects(undefined, 100), api.places(), api.capabilities(), api.provider(), api.config(),
       ]);
+      if (generation !== refreshGeneration.current) return;
       setLoaded({ goals: true, executions: true, effects: true, places: true });
       setStatus(nextStatus); setGoals(nextGoals); setExecutions(nextExecutions); setEffects(nextEffectsPage.items); setPlaces(nextPlaces);
       setCapabilities(nextCapabilities); setProvider(nextProvider); setConfig(nextConfig);
-      setError(undefined); setPairingRequired(false); setLastUpdated(new Date().toLocaleTimeString());
+      setReadError(undefined); setPairingRequired(false); setHttpReadReady(true); setLastUpdated(new Date().toLocaleTimeString());
     } catch (cause) {
-      if (isAuthError(cause)) { setPairingRequired(true); setError(undefined); }
-      else setError('The latest data could not be read. Previously loaded values may be out of date.');
+      if (generation !== refreshGeneration.current) return;
+      setHttpReadReady(false);
+      if (isAuthError(cause)) { setPairingRequired(true); setReadError('This browser could not read the current status.'); }
+      else setReadError('The latest data could not be read. Previously loaded values may be out of date.');
     } finally { refreshingRef.current = false; setRefreshing(false); }
   }, []);
 
@@ -169,8 +176,12 @@ export default function App() {
       },
       onState: state => setStream(state),
       onSnapshot: (snapshot, restarted) => {
-        if (restarted) setEvents([]);
+        // An accepted snapshot supersedes reads already in flight, including from a retired boot.
+        refreshGeneration.current++;
+        if (restarted) { setEvents([]); setHttpReadReady(false); }
         applySnapshot(snapshot); setStream('open');
+        // Snapshot read evidence does not grant HTTP write readiness or clear a pairing requirement.
+        if (snapshot.state !== 'closed' && !snapshot.closed) setReadError(undefined);
         setGap(previous => snapshot.gap ? previous ?? 'snapshot resync after gap' : undefined);
       },
       onGap: next => { setGap(next.reason ?? 'event gap'); },
@@ -187,18 +198,18 @@ export default function App() {
   };
 
   const run = useCallback(async (command: string, payload: Record<string, unknown>, expectedRevision?: number) => {
-    setBusy(true); setFeedback(undefined);
+    setBusy(true); setFeedback(undefined); setCommandError(undefined);
     try {
       const result = await api.command(command, payload, expectedRevision);
       const state = String((result.body as { state?: string }).state ?? (result.status >= 400 ? 'rejected' : 'unknown'));
       if (command === 'message' || command === 'chat') setConversation(previous => [...previous.slice(-40), { role: 'you', text: String(payload.text ?? ''), state }]);
-      if (result.status === 401) { setPairingRequired(true); setError('Pairing session required or expired.'); }
-      else if (result.status >= 400) setError('This action could not be completed. Check the current state and try again.');
-      else { setError(undefined); setFeedback(`${command}: ${state}`); }
-      await refresh();
+      if (result.status === 401) { setPairingRequired(true); setHttpReadReady(false); setCommandError('Pairing session required or expired.'); }
+      else if (result.status >= 400) setCommandError('This action could not be completed. Check the current state and try again.');
+      else setFeedback(`${command}: ${state}`);
+      if (result.status !== 401) await refresh();
     } catch (cause) {
-      if (isAuthError(cause)) setPairingRequired(true);
-      else setError('The action could not be completed. Check your connection and try again.');
+      if (isAuthError(cause)) { setPairingRequired(true); setHttpReadReady(false); setCommandError('Pairing session required or expired.'); }
+      else setCommandError('The action could not be completed. Check your connection and try again.');
     } finally { setBusy(false); }
   }, [refresh]);
 
@@ -206,13 +217,13 @@ export default function App() {
   const sessionState = status?.session?.state;
   const clientState = status?.session?.clientState;
   const sessionRecoverable = sessionState === 'recoverable-failure' || sessionState === 'suspended' || clientState === 'disconnected';
-  const { headline, tone } = sessionPresentation({ available: status !== undefined, pairingRequired, readFailed: Boolean(error), closed: status?.closed, stopping: status?.stopping, paused: status?.paused, sessionState, clientState, state: status?.state });
+  const { headline, tone } = sessionPresentation({ available: status !== undefined, pairingRequired, readFailed: Boolean(readError), closed: status?.closed, stopping: status?.stopping, paused: status?.paused, sessionState, clientState, state: status?.state });
   const pendingEffects = effects.filter(effect => !['confirmed', 'partial'].includes(effect.status)).length;
   const selected = executions.find(execution => execution.execution_id === selectedExecution);
   const visibleEffects = selectedExecution ? effects.filter(effect => effect.execution_id === selectedExecution) : effects;
   const terminalStatuses = ['succeeded', 'failed', 'canceled'];
 
-  const blocked = pairingRequired ? 'Pair this browser first' : !status || error ? 'Current status is unavailable' : status?.closed ? 'Runtime is closed' : status?.stopping ? 'Runtime is stopping' : undefined;
+  const blocked = pairingRequired ? 'Pair this browser first' : !status || readError ? 'Current status is unavailable' : status.closed || status.state === 'closed' ? 'Runtime is closed' : status.stopping ? 'Runtime is stopping' : !httpReadReady ? 'Waiting for HTTP status' : undefined;
   const gameInput = status?.gameInput;
   const actionReasons = {
     goal: busy ? 'A command is in flight' : blocked ?? (!goalId.trim() || !goalText.trim() ? 'Goal id and text are required' : undefined),
@@ -256,7 +267,8 @@ export default function App() {
       </div>
 
       {gap && <div className="panel notice" role="status">Event stream gap ({gap}); full state was reloaded. The cursor is {value(cursor.current)}.</div>}
-      {error && <div className="panel error" role="alert">Command or read failed: {error}. Unavailable values are shown as —.</div>}
+      {readError && <div className="panel error" role="alert">Read failed: {readError} Unavailable values are shown as —.</div>}
+      {commandError && <div className="panel error" role="alert">Command failed: {commandError}</div>}
       {feedback && <div className="panel notice" role="status">{feedback}. The state below was re-read from the service.</div>}
 
       {pairingRequired && (
@@ -298,7 +310,7 @@ export default function App() {
           </div>
           <div className="grid metrics" style={{ marginTop: 16 }}>
             <Metric label="Active goal revision" count={activeGoal?.revision} hint="Current goal version" />
-            <Metric label="Executions" count={displayCount(loaded.executions, executions.length)} hint="Recorded skill runs" />
+            <Metric label="Executions" count={executionsMetricCount({ status, unavailable: Boolean(readError) })} hint="Recorded skill runs" />
             <Metric label="Non-confirmed effects" count={displayCount(loaded.effects, pendingEffects)} hint="Results awaiting confirmation" />
             <Metric label="Places" count={displayCount(loaded.places, places.length)} hint="Locations in this world" />
           </div>
@@ -337,7 +349,7 @@ export default function App() {
               </>}
               {confirmStop && <div className="confirmation" role="group" aria-label="Confirm stop">
                 <p>Stop autonomous work? Actions already sent to the game cannot be undone.</p>
-                <div className="actions"><button className="danger" disabled={busy} onClick={() => { setConfirmStop(false); void run('stop', {}); }}>Confirm stop</button><button onClick={() => setConfirmStop(false)}>Keep working</button></div>
+                <div className="actions"><button className="danger" disabled={Boolean(actionReasons.stop)} onClick={() => { setConfirmStop(false); void run('stop', {}); }}>Confirm stop</button><button onClick={() => setConfirmStop(false)}>Keep working</button></div>
               </div>}
               {unavailable.length > 0 && <p className="notice">Disabled: {unavailable.join(' · ')}</p>}
             </div>
