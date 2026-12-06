@@ -1,5 +1,10 @@
 # 当前进度与验证（唯一当前状态文件）
 
+## 2026-12-06：当前提交验证
+
+- **done-limited** · 在提交 `b8d0d4d` 上以 Node 22.23.4 完成 `npm run typecheck`、`npm run build`、`npm run test:web`（Web TypeScript + Vite 静态构建）以及全量单 worker 离线套件：96 个文件通过，882 passed，14 skipped，896 total。未启动浏览器，因此 Web 视觉 E2E 仍 `not-run`。工作树和 `origin/main` 已核对一致。
+- **not-done** · 仍有明确离线/外部边界：候选超时 stale-age 尚无有效红测；workspace 目录 `readdir` 隔离、TOCTOU/openat 与生产 ToolRegistry 接线；跨进程 model-turn continuation、活动目标重启自主续跑、跨进程原子记点 CAS；真实 Java 客户端/26.3 observer、Windows helper、外部 provider 和浏览器验收。
+
 ## 2026-12-06：受限 26.3 知识库子集
 
 - **done-limited** · 基于固定 mcmeta commit、immutable URL 和 SHA-256 清单抓取并校验 30 个 JSON 样本（manifest 18 项 + 独立 recheck 补充 12 项），Node 22 下 importer 验证 `filesChecked=30, missing=0, mismatched=0, parseFailures=0`，生成 3344 条 partial facts 的 validated release（未写入默认 SQLite）。[使用说明](docs/knowledge/README.md)与可复现抓取脚本 `scripts/fetch-mcmeta-26.3-subset.mjs` 已记录来源和限制：这不是完整 26.3 知识库，不证明实时世界、碰撞、库存、工具耐久或采石可达性；缺少引用保持 unknown。
