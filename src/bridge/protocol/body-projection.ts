@@ -432,6 +432,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
     return this.peek();
   }
 
+  readonly reportsMotionDispatch = true;
   async submit(plan: MotionPlan) {
     return { commandId: plan.commandId, accepted: false, reason: 'read-only-body-projection', observedRevision: String(this.revision) };
   }

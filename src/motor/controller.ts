@@ -61,6 +61,7 @@ export type MotionControllerOptions = {
   budget?: Partial<ControlBudget>;
   planner?: ActionPlannerOptions;
   progress?: ProgressController;
+  onDispatch?: () => void;
   /** Per-execution Motor writer factory; the default is Motor3D over the same body. */
   motor?: MotorFactory;
   /** Called once when the run abandons its lease (pause, target change, disconnect, stale observation, focus loss). */
@@ -523,8 +524,19 @@ export class MotionController {
   }
 
   private motorFor(request: RunRequest): Pick<Motor3D, 'orientTo' | 'walk' | 'jumpShort' | 'stop' | 'release'> {
-    return this.options.motor?.({ context: this.body.context, clock: this.clock, body: this.body, leaseId: request.leaseId, ownerToken: request.ownerToken })
-      ?? new Motor3D({ context: this.body.context, clock: this.clock, body: this.body, leaseId: request.leaseId, ownerToken: request.ownerToken });
+    const deps = { context: this.body.context, clock: this.clock, body: this.body, leaseId: request.leaseId, ownerToken: request.ownerToken, onDispatch: this.options.onDispatch };
+    const custom = this.options.motor?.(deps);
+    if (!custom) return new Motor3D(deps);
+    const mayDispatch = () => this.options.onDispatch?.();
+    // A public injected Motor can issue input without forwarding the optional hook.
+    // Mark only when a driving method runs, not on construction or cleanup.
+    return {
+      orientTo: (...args) => { mayDispatch(); return custom.orientTo(...args); },
+      walk: (...args) => { mayDispatch(); return custom.walk(...args); },
+      jumpShort: (...args) => { mayDispatch(); return custom.jumpShort(...args); },
+      stop: () => custom.stop(),
+      release: () => custom.release(),
+    };
   }
 
   /**

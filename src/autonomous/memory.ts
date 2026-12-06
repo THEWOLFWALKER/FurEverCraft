@@ -242,7 +242,7 @@ export class MemoryService {
    * written and it can never be a return target until `verifyPlaceFromObservation` binds a fresh
    * observed pose (FEC-51).
    */
-  rememberPlace(place: { placeId: string; context: unknown; status?: string; payload: unknown; lastVerifiedAt?: string; provenance?: unknown; expectedRevision?: number }): PlaceView {
+  rememberPlace(place: { placeId: string; context: unknown; status?: string; payload: unknown; lastVerifiedAt?: string; provenance?: unknown; expectedRevision?: number }, onSaved?: () => void): PlaceView {
     const scope = normalizeMemoryScope(place.context);
     const recordedAt = this.utcNowIso();
     const provenance = { ...(asRecord(place.provenance) ?? {}), recordedAt, source: asRecord(place.provenance)?.source ?? 'model' };
@@ -252,6 +252,7 @@ export class MemoryService {
       // A caller-supplied lastVerifiedAt is not evidence. It is intentionally not persisted.
       timeBasis: 'unknown', verificationStatus: 'unverified',
     });
+    onSaved?.();
     const stored = this.store.findPlaceByScope(place.placeId, scope);
     if (!stored) throw new Error('place-not-found');
     return this.placeView(stored);
@@ -272,7 +273,7 @@ export class MemoryService {
     provenance?: unknown;
     expectedRevision?: number;
     observedAtUtc?: string;
-  }): PlaceView {
+  }, onSaved?: () => void): PlaceView {
     const scope = normalizeMemoryScope(place.context);
     if (!place.observation || typeof place.observation !== 'object') throw new Error('observation-required');
     if (!TRUSTED_OBSERVATION_SOURCES.has(place.observation.source)) throw new Error('observation-not-trusted');
@@ -299,6 +300,7 @@ export class MemoryService {
       placeId: place.placeId, context: scope, status: 'known', payload, lastVerifiedAt: recordedAt,
       timeBasis: 'utc', verificationStatus: 'verified', provenance, expectedRevision: place.expectedRevision,
     });
+    onSaved?.();
     const stored = this.store.findPlaceByScope(place.placeId, scope);
     if (!stored) throw new Error('place-not-found');
     return this.placeView(stored);

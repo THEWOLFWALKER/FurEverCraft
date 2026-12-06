@@ -807,7 +807,12 @@ export class SQLiteStore {
     return row ? { ...row, payload: parse(row.payload_json) } : undefined;
   }
 
-  savePlace(place: { placeId: string; context: unknown; status: string; lastVerifiedAt?: string; payload: unknown; provenance?: unknown; revision?: number; expectedRevision?: number; invalidatedReason?: string; timeBasis?: string; verificationStatus?: string }) {
+  savePlace(place: { placeId: string; context: unknown; status: string; lastVerifiedAt?: string; payload: unknown; provenance?: unknown; revision?: number; expectedRevision?: number; invalidatedReason?: string; timeBasis?: string; verificationStatus?: string }): void {
+    // Commit the place and its scope index together before reporting a saved place.
+    return this.db.transaction(() => this.writePlaceAndScope(place)).immediate();
+  }
+
+  private writePlaceAndScope(place: Parameters<SQLiteStore['savePlace']>[0]) {
     // A place id is only unique inside its scope: the same place in another world must not
     // overwrite this one. Legacy single-column layouts are widened to (place_id, context).
     const reuse = place.context === undefined ? undefined : this.findPlaceByScope(place.placeId, place.context) as { rowid: number; revision: number; provenance?: unknown; time_basis?: string; verification_status?: string } | undefined;

@@ -245,9 +245,10 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       if (motionSink.owner === owner) pulse?.abort();
       await motionSink.release(owner);
     },
-    async submit(plan: MotionPlan) {
+    reportsMotionDispatch: true,
+    async submit(plan: MotionPlan, onDispatch?: () => void) {
       pulse?.abort();
-      const response = await motionSink.submit(plan);
+      const response = await motionSink.submit(plan, onDispatch);
       if (!response.accepted || !response.dispatchedUntil) return response;
       const lease = response.dispatchedUntil;
       const result = (accepted: boolean, reason?: string) => ({ ...response, accepted, reason });

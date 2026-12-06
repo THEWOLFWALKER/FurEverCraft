@@ -61,7 +61,11 @@ export class Motor3D {
 
   private async issue(intent: MotionIntent, observation: WorldObservation): Promise<AsyncPrimitiveResult> {
     try {
-      const receipt = await this.deps.body.submit(this.plan(intent, observation));
+      const { body, onDispatch } = this.deps;
+      const plan = this.plan(intent, observation);
+      // Old adapters cannot distinguish a refusal from a lost acknowledgment.
+      if (!body.reportsMotionDispatch) onDispatch?.();
+      const receipt = await body.submit(plan, onDispatch);
       return receipt.accepted
         ? { status: 'accepted', phase: 'run', receipt }
         : { status: 'rejected', phase: 'failed', reason: receipt.reason ?? 'input-rejected', receipt };

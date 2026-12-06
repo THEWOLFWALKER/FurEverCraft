@@ -84,7 +84,8 @@ export class SimulatedBodyAdapter implements BodyAdapter {
     };
   }
 
-  async submit(plan: MotionPlan): Promise<InputReceipt> {
+  readonly reportsMotionDispatch = true;
+  async submit(plan: MotionPlan, onDispatch?: () => void): Promise<InputReceipt> {
     this.counters.submitted += 1;
     const observation = this.body.read();
     const reject = (reason: string): InputReceipt => { this.counters.rejected += 1; return { commandId: plan.commandId, accepted: false, reason, observedRevision: observation.revision }; };
@@ -120,7 +121,7 @@ export class SimulatedBodyAdapter implements BodyAdapter {
     const receipt = this.body.submit({
       ...baseInputPlan(this.context, plan, observation.revision),
       delta,
-    });
+    }, onDispatch);
     if (receipt.accepted) this.counters.accepted += 1; else this.counters.rejected += 1;
     return receipt;
   }
@@ -229,17 +230,19 @@ export class Legacy2DBodyAdapter implements BodyAdapter {
     };
   }
 
-  async submit(plan: MotionPlan): Promise<InputReceipt> {
+  readonly reportsMotionDispatch = true;
+  async submit(plan: MotionPlan, onDispatch?: () => void): Promise<InputReceipt> {
     if (plan.intent.kind === 'stop') return { commandId: plan.commandId, accepted: true, observedRevision: 'legacy' };
     if (plan.intent.kind === 'turn') {
       if (!this.bridge.lookAt) return { commandId: plan.commandId, accepted: false, reason: 'orientation-unavailable', observedRevision: 'legacy' };
+      onDispatch?.();
       this.bridge.lookAt(this.bridge.position.x + 1, this.bridge.position.y);
       return { commandId: plan.commandId, accepted: true, observedRevision: 'legacy' };
     }
     if (plan.intent.kind === 'jump') return { commandId: plan.commandId, accepted: false, reason: 'jump-capability-unavailable', observedRevision: 'legacy' };
     const direction = plan.intent.direction;
     const to = { x: this.bridge.position.x + Math.sign(direction.x), y: this.bridge.position.y + Math.sign(direction.z) };
-    try { this.bridge.walk(to.x, to.y); return { commandId: plan.commandId, accepted: true, observedRevision: 'legacy' }; }
+    try { onDispatch?.(); this.bridge.walk(to.x, to.y); return { commandId: plan.commandId, accepted: true, observedRevision: 'legacy' }; }
     catch (error) { return { commandId: plan.commandId, accepted: false, reason: error instanceof Error ? error.message : String(error), observedRevision: 'legacy' }; }
   }
 

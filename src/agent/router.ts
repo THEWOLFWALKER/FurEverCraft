@@ -179,7 +179,7 @@ export class ToolRouter {
     }
     return observation;
   }
-  async invoke(call: ToolCall, admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal } = {}): Promise<z.infer<typeof ToolCallResultSchema>> {
+  async invoke(call: ToolCall, admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal; markMutation?: () => void } = {}): Promise<z.infer<typeof ToolCallResultSchema>> {
     let raw: unknown;
     try { raw = JSON.parse(call.arguments || '{}'); } catch { return { callId: call.id, name: call.name, ok: false, error: 'invalid-json-arguments' }; }
     try {
@@ -274,6 +274,7 @@ export class ToolRouter {
             return { callId: call.id, name: call.name, ok: false, error: 'goal-scope-mismatch' };
           }
           result = this.store.reviseGoal(goalId, Number(args.expectedRevision), String(args.change));
+          admissionContext.markMutation?.();
           break;
         }
         case 'query_memory': if (!this.memory) return { callId: call.id, name: call.name, ok: false, error: 'memory-unavailable' }; result = { scope: { ...this.memoryScope }, spatial: this.memory.querySpatial({ ...(args as { limit?: number; cursor?: string }), scope: this.memoryScope }), episodic: this.memory.queryEpisodic({ ...(args as { limit?: number; cursor?: string }), scope: this.memoryScope }) }; break;
@@ -310,12 +311,12 @@ export class ToolRouter {
                 evidenceRef: `${observation.source}:${observation.revision}`, fieldRevision: observation.revision, scope,
               },
               payload: args.payload, provenance: { source: 'body-observation' },
-            });
+            }, admissionContext.markMutation);
             break;
           }
           // Without a body the place is model-authored and stays explicitly unverified (FEC-51);
           // it is recorded but never becomes a return target until observation binds it.
-          result = this.memory.rememberPlace({ placeId, context: this.memoryScope, payload: args.payload });
+          result = this.memory.rememberPlace({ placeId, context: this.memoryScope, payload: args.payload }, admissionContext.markMutation);
           break;
         }
         case 'start_skill': {
@@ -358,6 +359,7 @@ export class ToolRouter {
           if (!this.store) return { callId: call.id, name: call.name, ok: false, error: 'store-unavailable' };
           const target = this.store.getExecution(String(args.executionId));
           if (!target || !matchesBridgeScope(target.context, this.bridge)) return { callId: call.id, name: call.name, ok: false, error: 'execution-not-found' };
+          if (this.executor && !['succeeded', 'failed', 'canceled'].includes(target.status)) admissionContext.markMutation?.();
           this.executor?.cancel(String(args.executionId));
           result = { canceled: args.executionId, status: this.store.getExecution(String(args.executionId))?.status };
           break;
@@ -460,7 +462,7 @@ export class ToolRouter {
     args: Record<string, unknown>,
     executeArgs: unknown,
     sideEffect: boolean,
-    admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal },
+    admissionContext: { goalId?: string; goalRevision?: number; owner?: string; signal?: AbortSignal; markMutation?: () => void },
   ): Promise<{ ok: boolean; result?: unknown; error?: string }> {
     const implementation = skillImplementations[skill as keyof typeof skillImplementations];
     if (!implementation || !this.executor || !this.store || !this.gateway) return { ok: false, error: 'unsupported-skill' };
@@ -527,6 +529,7 @@ export class ToolRouter {
         const evidence = { barrier: 'pre-dispatch', goalId: admissionContext.goalId, goalRevision: admissionContext.goalRevision };
         const written = gateway.markDispatched(effect.effectId, evidence, { expectedRevision: effect.revision });
         if (written.status !== 'applied') throw new Error(written.reason);
+        admissionContext.markMutation?.();
         const revision = written.effect.revision;
         const settle: ReturnType<BeginSkillEffect> = (outcome, verification) => {
           const current = leaseContextEpoch(this.currentContext()) === admittedEpoch;
@@ -552,8 +555,9 @@ export class ToolRouter {
         // Skills that wait on a timer need an event, not just a predicate, so pause/stop can
         // clear their timer immediately instead of leaving the execution pending until it fires.
         const abortSignal = lifeSignal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifeSignal]) : lifeSignal ?? signal;
+        // Short body input reports through the skill's motion sink, independently of world effects.
         const result = await (implementation as (ctx: Parameters<typeof implementation>[0], arg: any) => SkillResult | Promise<SkillResult>)(
-          { bridge: this.bridge, lease, report, watch: () => watch(abortSignal), ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
+          { bridge: this.bridge, lease, report, watch: () => watch(abortSignal), onDispatch: admissionContext.markMutation, ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
           executeArgs,
         );
         if (settleSingle) {
@@ -658,7 +662,8 @@ export class AgentLoop {
         initialProvider: options.providerName ?? 'provider',
         tools: defaultTools,
         context: options.modelContext,
-        execute: (call, signal) => this.router.invoke(call, { ...this.runContext, ...(signal ? { signal } : {}) }),
+        reportsMutationBoundary: true,
+        execute: (call, signal, markMutation) => this.router.invoke(call, { ...this.runContext, signal, markMutation }),
         // defaultWriteTools includes control-write tools (revise_goal/cancel_execution); the
         // session classifier additionally resolves start_skill through the skill registry.
         writeTools: options.writeTools ?? defaultWriteTools,

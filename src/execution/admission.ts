@@ -2,22 +2,8 @@ import type { BodyContext } from '../contracts/index.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import { getAttachedBodyAdapter } from '../motor/contracts.js';
 import type { SQLiteStore } from '../persistence/store.js';
-import { findSkill, skillManifests } from '../skills/registry.js';
-
-/**
- * Manifest resources that can only be exercised by driving body input. `ui` alone is
- * deliberately excluded: observe_ui reads a snapshot without submitting input. Deriving
- * the set from the registry keeps new input skills (for example explore_area) covered
- * without a second hand list.
- */
-const INPUT_RESOURCES: ReadonlySet<string> = new Set(['movement', 'view', 'hands', 'textEntry']);
-
-/** Skills that submit input to the body. Read-only observation skills are not listed. */
-export const INPUT_SKILLS: ReadonlySet<string> = new Set(
-  skillManifests
-    .filter(manifest => manifest.resources.some(resource => INPUT_RESOURCES.has(resource)))
-    .map(manifest => manifest.id),
-);
+import { findSkill, INPUT_SKILLS } from '../skills/registry.js';
+export { INPUT_SKILLS } from '../skills/registry.js';
 
 /**
  * Fail closed for input: an unregistered/unmapped skill cannot be proven read-only, so it

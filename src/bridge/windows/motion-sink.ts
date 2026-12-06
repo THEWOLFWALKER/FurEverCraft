@@ -50,7 +50,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
       return serial(async () => { if (owner === ownerToken) await releaseCurrent(); });
     },
     releaseAll() { return serial(releaseCurrent); },
-    submit(plan: MotionPlan): Promise<InputReceipt & { dispatchedUntil?: number }> {
+    submit(plan: MotionPlan, onDispatch?: () => void): Promise<InputReceipt & { dispatchedUntil?: number }> {
       const enqueued = plan.intent.kind === 'stop' ? undefined : authority();
       return serial(async () => {
         const reply = (accepted: boolean, observedRevision: string, reason?: string) => ({ accepted, commandId: plan.commandId, observedRevision, reason });
@@ -88,6 +88,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
           const dx = Math.max(-maxTurnCounts, Math.min(maxTurnCounts, counts));
           if (dx === 0) return reply(false, sample.revision, 'motion-below-calibration-resolution');
           owner = plan.ownerToken;
+          onDispatch?.();
           dispatched = await dispatchOwned(() => driver.moveRelative(dx, 0, plan.commandId, dispatchedUntil, current.generation));
         } else {
           const yaw = sample.pose.yaw * Math.PI / 180;
@@ -102,6 +103,7 @@ export function createWindowsMotionSink({ driver, clock, peek, authority, calibr
           if (Math.abs(across) > threshold) held[across > 0 ? right : left] = true;
           if (!Object.keys(held).length) return reply(false, sample.revision, 'motion-zero-direction');
           owner = plan.ownerToken;
+          onDispatch?.();
           dispatched = await dispatchOwned(() => driver.setHeldInputs(held, current.generation, dispatchedUntil));
         }
         const receipt = dispatched as { accepted?: boolean; ambiguous?: boolean; partial?: boolean } | undefined;

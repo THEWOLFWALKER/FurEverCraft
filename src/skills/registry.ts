@@ -39,6 +39,12 @@ export const skillManifests: readonly SkillManifest[] = [
 export function findSkills(query?: string) { return skillManifests.filter(s => !query || s.id.includes(query)); }
 export function findSkill(id: string) { return skillManifests.find(skill => skill.id === id); }
 
+// `ui` alone describes observation; these resources may drive actual body input.
+const INPUT_RESOURCES: ReadonlySet<string> = new Set(['movement', 'view', 'hands', 'textEntry']);
+export const INPUT_SKILLS: ReadonlySet<string> = new Set(skillManifests
+  .filter(manifest => manifest.resources.some(resource => INPUT_RESOURCES.has(resource)))
+  .map(manifest => manifest.id));
+
 /** Return every declared prerequisite that is not positively observed. Unknown is not satisfied. */
 export function missingPreconditions(manifest: SkillManifest, observed: Readonly<Record<string, boolean | undefined>> = {}): string[] {
   return manifest.prerequisites.filter(name => observed[name] !== true);

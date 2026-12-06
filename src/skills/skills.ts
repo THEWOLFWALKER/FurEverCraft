@@ -29,6 +29,7 @@ export type SkillContext = {
   nav?: { navigate: typeof navigate };
   /** Injected Motor writer factory for the 3D control loop. */
   motor?: MotorFactory;
+  onDispatch?: () => void;
 };
 export type SkillResult = { ok: boolean; outcome: 'confirmed' | 'partial' | 'ambiguous' | 'failed' | 'canceled'; value?: unknown; reason?: string };
 const canceled = (ctx: SkillContext) => { if (ctx.isCanceled?.()) return true; return false; };
@@ -64,7 +65,12 @@ export function navigateTo(ctx: SkillContext, target: { x: number; y: number; z?
     return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   }
   ctx.report({ stage: 'dispatch', completed: 0, message: 'planning' });
-  const result = (ctx.nav?.navigate ?? navigate)(ctx.bridge, { x: target.x, y: target.y }, budget);
+  const navigatePort = ctx.nav?.navigate ?? navigate;
+  // Legacy injected ports may drive the bridge without implementing the optional hook.
+  if (navigatePort !== navigate) ctx.onDispatch?.();
+  const result = ctx.nav
+    ? ctx.nav.navigate(ctx.bridge, { x: target.x, y: target.y }, budget, ctx.onDispatch)
+    : navigate(ctx.bridge, { x: target.x, y: target.y }, budget, ctx.onDispatch);
   ctx.report({ stage: 'dispatch', completed: result.path.length, total: result.path.length, message: result.status });
   return result.status === 'succeeded' ? { ok: true, outcome: 'confirmed', value: result } : { ok: false, outcome: 'failed', reason: result.reason, value: result };
 }
@@ -183,6 +189,7 @@ export function lookAt(ctx: SkillContext, target: { x: number; y: number }): Ski
   if (!ctx.bridge.lookAt) return { ok: false, outcome: 'failed', reason: `orientation-unavailable:${target.x},${target.y}` };
   ctx.report({ stage: 'dispatch', completed: 0, total: 1 });
   try {
+    ctx.onDispatch?.();
     const result = ctx.bridge.lookAt(target.x, target.y);
     ctx.report({ stage: 'verify', completed: 1, total: 1 });
     return { ok: result.accepted, outcome: result.accepted ? 'confirmed' : 'ambiguous', value: result };

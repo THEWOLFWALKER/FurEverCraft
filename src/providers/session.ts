@@ -8,7 +8,9 @@ export type ProviderSessionOptions = {
   providers: Record<string, ModelProvider>;
   initialProvider?: string;
   tools?: unknown[];
-  execute: (call: ToolCall, signal?: AbortSignal) => Promise<unknown>;
+  execute: (call: ToolCall, signal?: AbortSignal, markMutation?: () => void) => Promise<unknown>;
+  /** When true, the executor explicitly reports crossing the mutation boundary. */
+  reportsMutationBoundary?: boolean;
   /** Explicit additional tools with external effects. Classification is dynamic for start_skill. */
   writeTools?: Iterable<string>;
   /** Override the shared classifier (tests/fixtures). */
@@ -47,8 +49,8 @@ export type ProviderSessionTurn = {
 };
 
 export class ProviderTurnIncomplete extends ProviderError {
-  constructor(readonly toolTurnsCompleted: number, cause: ProviderError) {
-    super('model-turn-incomplete', cause.status, cause.provider);
+  constructor(readonly toolTurnsCompleted: number, cause: unknown) {
+    super('model-turn-incomplete', cause instanceof ProviderError ? cause.status : undefined, cause instanceof ProviderError ? cause.provider : undefined);
     this.cause = cause;
   }
 }
@@ -80,6 +82,7 @@ export class ProviderSession {
   private readonly providers: Record<string, ModelProvider>;
   private readonly tools: unknown[];
   private readonly execute: ProviderSessionOptions['execute'];
+  private readonly reportsMutationBoundary: boolean;
   private readonly classifyTool: (call: ToolCall) => ToolClass;
   private readonly maxTurns: number;
   private readonly maxParallelCalls: number;
@@ -101,6 +104,7 @@ export class ProviderSession {
     this.maxRequestBytes = options.maxRequestBytes ?? 256 * 1024;
     if (!Number.isSafeInteger(this.maxRequestBytes) || this.maxRequestBytes <= 0) throw new ProviderError('provider-request-budget-invalid');
     this.execute = options.execute;
+    this.reportsMutationBoundary = options.reportsMutationBoundary ?? false;
     this.maxTurns = Math.max(1, options.maxTurns ?? 8);
     this.maxParallelCalls = Math.max(1, options.maxParallelCalls ?? 8);
     this.sessionId = options.sessionId ?? `provider-session-${randomUUID()}`;
@@ -169,13 +173,12 @@ export class ProviderSession {
     const compactionBefore = this.history.compaction;
     const turnsBefore = this.completedToolTurns;
     this.running = true;
-    try { return await this.runTurn(input, options, identity); }
+    let mutationReached = false;
+    try { return await this.runTurn(input, options, identity, () => { mutationReached = true; }); }
     catch (error) {
       const completed = this.completedToolTurns - turnsBefore;
       if (completed === 0) this.history.replace(historyBefore, compactionBefore);
-      else if (error instanceof ProviderError && this.turns.slice(-completed).some(turn =>
-        turn.response.toolCalls?.some((call, index) =>
-          turn.executed.includes(turn.provenance[index]!.internalId) && isMutationClass(this.classifyTool(call))))) {
+      else if (mutationReached && (error instanceof ProviderError || (isAbort(error) && this.reportsMutationBoundary))) {
         throw new ProviderTurnIncomplete(completed, error);
       }
       throw error;
@@ -183,7 +186,7 @@ export class ProviderSession {
     finally { this.running = false; }
   }
 
-  private async runTurn(input: string | ModelMessage, options: ProviderSessionRunOptions, identity: string | undefined) {
+  private async runTurn(input: string | ModelMessage, options: ProviderSessionRunOptions, identity: string | undefined, markMutation: () => void) {
     const { signal } = options;
     const goalRevision = () => options.goalId && options.getGoalRevision
       ? options.getGoalRevision(options.goalId) : options.expectedRevision;
@@ -252,7 +255,7 @@ export class ProviderSession {
       if (!hasMutation) {
         // Pure-read fan-out is bounded by admitToolCalls (maxParallelCalls, default 8) and
         // allSettled guarantees every outcome is represented even if one read throws.
-        const settled = await Promise.allSettled(pending.map(plan => this.runCall(plan, signal, executed, replayLedger)));
+        const settled = await Promise.allSettled(pending.map(plan => this.runCall(plan, signal, executed, replayLedger, markMutation)));
         settled.forEach((outcome, index) => {
           const plan = pending[index]!;
           if (outcome.status === 'fulfilled') {
@@ -277,7 +280,7 @@ export class ProviderSession {
             sawAbort = true;
             break;
           }
-          const outcome = await this.runCall(plan, signal, executed, replayLedger);
+          const outcome = await this.runCall(plan, signal, executed, replayLedger, markMutation);
           results.set(plan.call.id, outcome.result);
           if (outcome.aborted) {
             // The current call started and may have dispatched; all later calls never started.
@@ -324,10 +327,13 @@ export class ProviderSession {
     });
   }
 
-  private async runCall(plan: PlannedCall, signal: AbortSignal | undefined, executed: string[], ledger?: ToolExecutionLedger): Promise<{ result: unknown; aborted: boolean }> {
+  private async runCall(plan: PlannedCall, signal: AbortSignal | undefined, executed: string[], ledger: ToolExecutionLedger | undefined, markMutation: () => void): Promise<{ result: unknown; aborted: boolean }> {
     if (signal?.aborted) return { result: notExecuted(), aborted: true };
+    const mutation = isMutationClass(this.classifyTool(plan.call));
+    // Executors without instrumentation cannot prove an attempted mutation was refused.
+    if (mutation && !this.reportsMutationBoundary) markMutation();
     try {
-      const result = await this.execute(plan.call, signal);
+      const result = await this.execute(plan.call, signal, mutation ? markMutation : undefined);
       ledger?.record(plan.logicalId, plan.call, result);
       executed.push(plan.call.id);
       return { result, aborted: false };

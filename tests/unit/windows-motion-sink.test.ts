@@ -29,7 +29,9 @@ it('checks revision, focus, generation and ownership at the Windows dispatch bou
   focus = true;
   driver.getWindowState.mockImplementationOnce(async () => { generation++; return { exists: true, visible: true, focused: true }; });
   expect(await sink.submit(plan)).toMatchObject({ accepted: false, reason: 'motion-window-or-authority-changed' });
-  expect(await sink.submit({ ...plan, observationRef: '0' })).toMatchObject({ accepted: false, reason: 'motion-observation-fenced' });
+  const dispatchBoundary = vi.fn();
+  expect(await sink.submit({ ...plan, observationRef: '0' }, dispatchBoundary)).toMatchObject({ accepted: false, reason: 'motion-observation-fenced' });
+  expect(dispatchBoundary).not.toHaveBeenCalled();
   expect(driver.setHeldInputs).not.toHaveBeenCalled();
   let started!: () => void;
   let releaseWindow!: () => void;
@@ -52,7 +54,9 @@ it('checks revision, focus, generation and ownership at the Windows dispatch bou
   await sink.release('other');
   expect(driver.releaseOwnedInputs).not.toHaveBeenCalled();
   driver.setHeldInputs.mockImplementationOnce(async () => { generation++; return { accepted: true }; });
-  expect(await sink.submit(plan)).toMatchObject({ accepted: false, reason: 'motion-dispatch-unconfirmed' });
+  expect(await sink.submit(plan, dispatchBoundary)).toMatchObject({ accepted: false, reason: 'motion-dispatch-unconfirmed' });
+  expect(dispatchBoundary).toHaveBeenCalledOnce();
+  expect(driver.setHeldInputs).toHaveBeenCalledTimes(2);
   expect(driver.releaseOwnedInputs).toHaveBeenCalledTimes(1);
   expect(sink.owner).toBeUndefined();
 });

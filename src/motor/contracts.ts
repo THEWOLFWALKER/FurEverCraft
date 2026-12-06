@@ -99,7 +99,9 @@ export type MotionPlan = {
 
 /** The only injected input boundary. No controller writes a body/world directly. */
 export interface InputSink {
-  submit(plan: MotionPlan): Promise<InputReceipt>;
+  /** Instrumented sinks call onDispatch after preflight, at the first possible input. */
+  readonly reportsMotionDispatch?: boolean;
+  submit(plan: MotionPlan, onDispatch?: () => void): Promise<InputReceipt>;
   /** Release held input for this owner immediately. Never touches another owner's input. */
   release(ownerToken: string): Promise<void>;
 }

@@ -83,7 +83,7 @@ export class SimulatedBody implements InputGateway, BodyReader {
     this.supported = world.supportAtFeet(this.pose).status === 'blocked';
   }
 
-  submit(plan: InputPlan3D): InputReceipt {
+  submit(plan: InputPlan3D, onDispatch?: () => void): InputReceipt {
     const now = this.clock.now();
     if (plan.context.connectionEpoch !== this.context.connectionEpoch
       || plan.context.bodyEpoch !== this.context.bodyEpoch
@@ -102,6 +102,7 @@ export class SimulatedBody implements InputGateway, BodyReader {
     this.pending = this.pending.filter(entry => entry.plan.ownerToken !== plan.ownerToken);
     if (this.options.latencyTicks > 0) this.pending.push({ due: this.tickCount + this.options.latencyTicks, plan: stored });
     else this.active.set(stored.commandId, stored);
+    onDispatch?.();
     return { commandId: plan.commandId, accepted: true, observedRevision: String(this.revision) };
   }
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { existsSync } from 'node:fs';
+import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import { Readable, Writable } from 'node:stream';
@@ -86,6 +87,89 @@ function knowledgeRelease(id: string, version: string, value: number): Knowledge
     rules: [{ id: `rule-${version}`, namespace: 'rule', scopeKind: 'global', predicate: 'block.hardness', subject: 'stone', value, sourceId: 'fixture-source', sourceVersion: `fixture-${version}` }],
   };
 }
+
+describe('canonical model cancellation after body or memory operations', () => {
+  it.each(['navigate', 'no-route', 'input-refused', 'input-reply-lost', 'look', 'explore', 'return', 'legacy-nav', 'legacy-motor', 'gather-before-dig', 'place-conflict', 'place-saved'] as const)('%s preserves uncertainty only after actual input or a saved place', async mode => {
+    const scoped = { ...context, accountId: 'model-dispatch-fixture' };
+    const { clock, world, body, adapter } = make3D({ context: scoped });
+    const bridge = new FakeClientBridge(16, { context: scoped });
+    const moved = ['navigate', 'gather-before-dig', 'input-reply-lost', 'look', 'explore', 'return', 'legacy-nav', 'legacy-motor'].includes(mode);
+    const movement = moved || mode === 'no-route' || mode === 'input-refused';
+    if (mode === 'gather-before-dig') {
+      // The target is reachable for navigation but no dig should start once re-observation loses it.
+      world.setBlock({ x: 3, y: 0, z: 0 }, 'full_cube', 'coal_ore');
+    }
+    const submit = body.submit.bind(body);
+    const sink: string[] = [];
+    const refusals: string[] = [];
+    const lookAt = bridge.lookAt.bind(bridge);
+    bridge.lookAt = (x, y) => {
+      const result = lookAt(x, y);
+      if (result.accepted) sink.push('look');
+      return result;
+    };
+    body.submit = (plan, onDispatch) => {
+      // Reject at SimulatedBody's real preflight, or lose the acknowledgment after it accepted input.
+      const receipt = submit(mode === 'input-refused' ? { ...plan, deadline: -1 } : plan, onDispatch);
+      if (receipt.accepted) {
+        sink.push(plan.commandId);
+        if (mode === 'gather-before-dig') world.setAir({ x: 3, y: 0, z: 0 });
+        if (mode === 'input-reply-lost') throw new Error('fixture-motion-reply-lost');
+      } else if (receipt.reason) refusals.push(receipt.reason);
+      return receipt;
+    };
+    const walk = bridge.walk.bind(bridge);
+    bridge.walk = (x, y) => { const result = walk(x, y); sink.push('planar-walk'); return result; };
+    let enter!: () => void;
+    const gate = new Promise<void>(resolve => { enter = resolve; });
+    let calls = 0;
+    let followup: unknown;
+    const runtime = createRuntime({ bridge, clock, bodyAdapter: mode === 'look' || mode === 'legacy-nav' ? undefined : adapter,
+      nav: mode === 'legacy-nav' ? { navigate: (bridge, target, budget) => navigate(bridge, target, budget) } : undefined,
+      motor: mode === 'legacy-motor' ? ({ onDispatch: _ignored, ...deps }) => new Motor3D(deps) : undefined,
+      modelProvider: 'openai', transport: {
+      async post(_url, request, _headers, signal) {
+        if (++calls === 1) return openAITool('operation', movement ? 'start_skill' : 'remember_place', JSON.stringify(
+          mode === 'gather-before-dig' ? { skill: 'gather_blocks', block: 'coal_ore', count: 1 }
+            : mode === 'look' ? { skill: 'look_at', x: 1, y: 1 }
+              : mode === 'explore' ? { skill: 'explore_area', radius: 2 }
+                : mode === 'return' || mode === 'legacy-nav' ? { skill: 'return_to_place', placeId: 'base' }
+                  : movement ? { skill: 'navigate_to', x: mode === 'no-route' ? 1000 : 2, y: 0, z: 3 }
+              : { placeId: 'base', payload: mode === 'place-conflict' ? { x: 12 } : {} }));
+        followup = request;
+        return new Promise<never>((_, reject) => {
+          const cancel = () => reject(new DOMException('The operation was aborted', 'AbortError'));
+          if (signal?.aborted) cancel(); else signal?.addEventListener('abort', cancel, { once: true });
+          enter();
+        });
+      },
+    } });
+    try {
+      await runtime.start();
+      if (mode === 'return') {
+        // Verify the place at the target, then move the fixture through its real route before the model return.
+        expect((await runtime.router.invoke({ id: 'save-base', name: 'remember_place', arguments: '{"placeId":"base","payload":{}}' })).ok).toBe(true);
+        expect((await runtime.router.invoke({ id: 'leave-base', name: 'start_skill', arguments: '{"skill":"navigate_to","x":2,"y":0,"z":3}' })).ok).toBe(true);
+        sink.length = 0;
+      }
+      if (mode === 'legacy-nav') runtime.memory.rememberPlaceFromObservation({ placeId: 'base', context: runtime.memoryScope, observation: { source: 'client-reported', pose: { x: 2, y: 0 }, evidenceRef: 'legacy-fixture' } });
+      const receipt = runtime.control.command({ requestId: 'model-op', command: 'message', payload: { text: 'Use one tool' } });
+      await Promise.race([gate, receipt.then(r => { throw new Error(`settled before followup: ${r.code}`); }), once(AbortSignal.timeout(3000), 'abort').then(() => { throw new Error('follow-up not requested'); })]);
+      expect(calls).toBe(2);
+      if (mode === 'place-conflict') expect(JSON.stringify(followup)).toContain('place-payload-mismatch');
+      if (moved) expect(sink.length).toBeGreaterThan(0);
+      else expect(sink).toHaveLength(0);
+      if (mode === 'input-refused') expect(refusals).toContain('input-expired');
+      expect(runtime.store.listEffects()).toHaveLength(0);
+      const saved = runtime.store.db.prepare('SELECT revision FROM places').all();
+      expect(saved).toEqual(mode === 'place-saved' || mode === 'return' || mode === 'legacy-nav' ? [{ revision: 0 }] : []);
+      expect(await runtime.close()).toMatchObject({ complete: true });
+      expect(await receipt).toMatchObject(moved || mode === 'place-saved'
+        ? { state: 'unknown', code: 'model-turn-incomplete' }
+        : { state: 'rejected', code: 'stopping' });
+    } finally { await runtime.close(); }
+  });
+});
 
 describe('production integration: 3D tool → executor → skill → Motor → sink → independent body', () => {
   it('navigates through start_skill with non-zero z and observes a changed world pose', async () => {

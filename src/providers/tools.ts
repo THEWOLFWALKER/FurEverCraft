@@ -10,7 +10,7 @@
  * skill registry's `writes` flag instead of a hard-coded list, because the effect of
  * `start_skill` depends on the skill named in its arguments.
  */
-import { findSkill } from '../skills/registry.js';
+import { findSkill, INPUT_SKILLS } from '../skills/registry.js';
 import type { ToolCall } from './scripted/index.js';
 
 export type ToolClass = 'read' | 'write' | 'control-write';
@@ -54,13 +54,14 @@ export function classifyToolCall(call: Pick<ToolCall, 'name' | 'arguments'>, opt
   for (const name of options.controlWriteTools ?? []) controlWrites.add(name);
   if (controlWrites.has(call.name)) return 'control-write';
 
-  // Dynamic skill classification: the registry is the single source of truth for whether
-  // a skill changes the body/world. A malformed/unknown skill falls through to the caller's
-  // explicit write list; the router will reject it before doing anything.
+  // Both short body input and durable writes need ordered execution. The registry
+  // identifies candidates for serialization, not evidence that dispatch occurred.
+  // Malformed/unknown skills remain on the conservative fallback.
   if (call.name === 'start_skill') {
     const skill = parseArgs(call.arguments)?.skill;
     if (typeof skill === 'string') {
       const writes = options.skillWrites ? options.skillWrites(skill) : findSkill(skill)?.writes;
+      if (INPUT_SKILLS.has(skill)) return 'write';
       if (writes !== undefined) return writes ? 'write' : 'read';
     }
   }

@@ -15,7 +15,7 @@ export type NavigationResult = { executionId: string; status: 'succeeded' | 'fai
  * `navigateToBody` and the asynchronous 3D body contract. This function must
  * never be used as evidence of 3D control.
  */
-export function navigate(bridge: ClientBridgeCapabilities, target: { x: number; y: number }, budget = 3): NavigationResult {
+export function navigate(bridge: ClientBridgeCapabilities, target: { x: number; y: number }, budget = 3, onDispatch?: () => void): NavigationResult {
   const executionId = nextId('exec');
   const path: string[] = [];
   for (let attempt = 0; attempt <= budget; attempt++) {
@@ -35,6 +35,7 @@ export function navigate(bridge: ClientBridgeCapabilities, target: { x: number; 
       for (const k of found) {
         const [x, y] = k.split(',').map(Number) as [number, number];
         const before = `${bridge.position.x},${bridge.position.y}`;
+        onDispatch?.();
         bridge.walk(x, y);
         // A silent drop leaves the body in place; the step did not happen, so the route is void.
         if (`${bridge.position.x},${bridge.position.y}` === before) return { executionId, status: 'failed', path, reason: 'walk-dropped' };
@@ -59,6 +60,7 @@ export type BodyNavigationOptions = {
   budget?: Partial<ControlBudget>;
   /** Injected Motor writer factory for every executed edge. */
   motor?: MotorFactory;
+  onDispatch?: () => void;
   signal?: AbortSignal;
   isPaused?: () => boolean;
   watch?: () => string | undefined;
@@ -136,6 +138,7 @@ export async function navigateBody(body: BodyAdapter, clock: Clock, target: Bloc
     ...(options.budget ? { budget: options.budget } : {}),
     ...(options.maxReplans !== undefined ? { budget: { ...(options.budget ?? {}), maxReplans: options.maxReplans } } : {}),
     ...(options.motor ? { motor: options.motor } : {}),
+    onDispatch: options.onDispatch,
     ...(options.onLeaseRevoke ? { onLeaseRevoke: options.onLeaseRevoke } : {}),
     ...(options.onProgress ? { onProgress: options.onProgress } : {}),
   });
@@ -388,6 +391,7 @@ export type BodySkillContext = {
   signal?: AbortSignal;
   clock?: Clock;
   motor?: MotorFactory;
+  onDispatch?: () => void;
 };
 
 /**
@@ -409,7 +413,7 @@ export async function navigateToSkill(ctx: BodySkillContext, target: { x: number
     ownerToken: ctx.lease.owner,
     maxReplans: budget,
     ...(ctx.signal ? { signal: ctx.signal } : {}),
-    ...(ctx.motor ? { motor: ctx.motor } : {}),
+    ...(ctx.motor ? { motor: ctx.motor } : {}), onDispatch: ctx.onDispatch,
     watch: ctx.watch,
     ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}),
     onProgress: (stage, completed, total, message) => ctx.report({ stage: stage === 'plan' ? 'dispatch' : 'verify', completed, total, message }),
@@ -422,7 +426,7 @@ export async function returnToPlaceSkill(ctx: BodySkillContext, placeId: string,
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await returnToPlaceBody(body, clock, placeId, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
+  const result = await returnToPlaceBody(body, clock, placeId, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), onDispatch: ctx.onDispatch, ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
   return toSkillResult(result);
 }
 
@@ -431,7 +435,7 @@ export async function exploreAreaSkill(ctx: BodySkillContext, radius: number, bu
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await exploreBody(body, clock, radius, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
+  const result = await exploreBody(body, clock, radius, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), onDispatch: ctx.onDispatch, ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}) });
   return toSkillResult(result);
 }
 
@@ -440,7 +444,7 @@ export async function gatherBlocksSkill(ctx: BodySkillContext, block: string, bu
   if (!body) return { ok: false, outcome: 'failed', reason: 'body-adapter-unavailable' };
   const clock = body.clock ?? ctx.clock;
   if (!clock) return { ok: false, outcome: 'failed', reason: 'clock-required' };
-  const result = await gatherBody(body, clock, block, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}), beginEffect: ctx.beginEffect, onBeforeDig: () => ctx.report({ stage: 'dispatch', completed: 0, total: 1, message: 'dig' }) });
+  const result = await gatherBody(body, clock, block, { leaseId: ctx.lease.leaseId, ownerToken: ctx.lease.owner, maxReplans: budget, watch: ctx.watch, ...(ctx.signal ? { signal: ctx.signal } : {}), ...(ctx.motor ? { motor: ctx.motor } : {}), onDispatch: ctx.onDispatch, ...(ctx.isPaused ?? ctx.isCanceled ? { isPaused: ctx.isPaused ?? ctx.isCanceled } : {}), beginEffect: ctx.beginEffect, onBeforeDig: () => ctx.report({ stage: 'dispatch', completed: 0, total: 1, message: 'dig' }) });
   const outcome = result.status;
   return outcome === 'confirmed'
     ? { ok: true, outcome, value: result }

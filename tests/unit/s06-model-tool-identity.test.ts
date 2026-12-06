@@ -300,7 +300,10 @@ describe('S06 FEC-43 shared tool classifier', () => {
     expect(classifyToolCall(call('c', 'remember_place', { placeId: 'p', payload: {} }))).toBe('write');
     expect(classifyToolCall(call('d', 'revise_goal', { goalId: 'g', expectedRevision: 1, change: 'x' }))).toBe('control-write');
     expect(classifyToolCall(call('e', 'cancel_execution', { executionId: 'x' }))).toBe('control-write');
-    expect(classifyToolCall(call('f', 'start_skill', { skill: 'navigate_to', x: 1, y: 2, z: 3 }))).toBe('read');
+    for (const skill of ['navigate_to', 'look_at', 'explore_area', 'return_to_place', 'gather_blocks']) {
+      expect(classifyToolCall(call('f', 'start_skill', { skill }))).toBe('write');
+    }
+    expect(classifyToolCall(call('read-ui', 'start_skill', { skill: 'observe_ui' }))).toBe('read');
     expect(classifyToolCall(call('g', 'start_skill', { skill: 'place_one', x: 1, y: 2 }))).toBe('write');
     expect(defaultWriteTools).toEqual(expect.arrayContaining(['send_chat', 'remember_place', 'revise_goal', 'cancel_execution']));
   });

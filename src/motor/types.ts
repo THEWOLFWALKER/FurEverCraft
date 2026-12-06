@@ -94,4 +94,4 @@ export type InputGateway = { submit(plan: InputPlan3D): InputReceipt; release(ow
 export type MotorDeps = { context: BodyContext; clock: Clock; reader: BodyReader; input: InputGateway };
 
 /** Asynchronous 3D contract deps used by the closed-loop controller. */
-export type MotorAsyncDeps = { context: BodyContext; clock: Clock; body: import('./contracts.js').BodyAdapter; leaseId: string; ownerToken: string };
+export type MotorAsyncDeps = { context: BodyContext; clock: Clock; body: import('./contracts.js').BodyAdapter; leaseId: string; ownerToken: string; onDispatch?: () => void };
