@@ -8,6 +8,7 @@
 
 - **blocked-external** · 正式 `client-offline` 仍是 fail-closed 诊断入口：候选 observer 只生成 `synthetic`、`controlEligible=false` 的投影；返回的 body position/inventory/snapshot/input 均不可用，`observationReady=false`，缺少经核实的 Java 26.3 协议/registry、完整 passive observer 帧和物理确认。本批禁止连接真实客户端/服务器、下载资产或执行真实输入，因此不能把 loopback-player、synthetic candidate 或 3D fixture 计作生产身体链。
 - **done-limited** · 唯一动作入口离线审查通过：正式模型技能从 Router→Executor→ActionGateway→Skill→Motor/InputSink（或受控 legacy adapter）进入；效果写入与结算只经 gateway，stop/pause/quit 的 owner release 是明确控制例外。Direct skill/fixture API 和 simulated/native sink 不能证明真实客户端或 OS 输入，只能作为受限边界证据。
+- **done-limited** · 新增隔离的 workspace read/search prototype：root realpath containment、单文件字节额度、取消检查、基础 audit；symlink 逃逸已用真实临时文件红灯后修复并由 5/5 focused tests、Node 22 typecheck 验证。network/shell/workspace-write 默认关闭；尚未接入 Router/Executor/ActionGateway，未实现写入、总预算、deadline、完整失败审计，因此生产 ToolRegistry 仍 `not-done`。
 - [审查证据](docs/superpowers/evidence/astra-product-wiring-01dec52.md)与开发审查确认：`WorldState` 定义存在但没有正式实例接线；`model-context` 只能读取 attached BodyAdapter 或 bridge snapshot，不消费 CandidateObservation 的 synthetic projection。允许的离线验收仍是 fail-closed：缺 real body/fake body 均拒绝、gap/stale 不提升为 pose、CLI/Web/doctor 显示只读诊断；真实 observer→WorldState→observed-server adapter→model/CLI 链待外部前提。
 
 ## 2026-12-06：v8 作用域隔离与批量控制收口

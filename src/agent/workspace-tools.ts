@@ -1,0 +1,14 @@
+import { readdirSync, statSync, realpathSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+
+export type WorkspaceToolOptions = { root: string; maxBytes?: number; maxMatches?: number };
+export class WorkspaceToolRegistry {
+  private readonly root: string; private readonly maxBytes: number; private readonly maxMatches: number; private readonly events: Array<Record<string, unknown>> = [];
+  constructor(options: WorkspaceToolOptions) { this.root = realpathSync(options.root); this.maxBytes = options.maxBytes ?? 1_000_000; this.maxMatches = options.maxMatches ?? 100; }
+  capabilities() { return { network: false, shell: false, workspaceWrite: false }; }
+  audit() { return [...this.events]; }
+  private safe(path: string) { const target = resolve(this.root, path); if (!(target === this.root || target.startsWith(`${this.root}/`))) return undefined; try { const actual = realpathSync(target); return actual === this.root || actual.startsWith(`${this.root}/`) ? actual : undefined; } catch { return target; } }
+  async read(input: { path: string; signal?: AbortSignal }) { if (input.signal?.aborted) return { ok: false, error: 'canceled' }; const target = this.safe(input.path); if (!target) return { ok: false, error: 'path-outside-root' }; let stat; try { stat = statSync(target); } catch { return { ok: false, error: 'file-not-found' }; } if (!stat.isFile()) return { ok: false, error: 'not-a-file' }; if (stat.size > this.maxBytes) return { ok: false, error: 'quota-exceeded' }; const content = readFileSync(target, 'utf8'); this.events.push({ tool: 'workspace.read', path: relative(this.root, target) }); return { ok: true, content }; }
+  async search(input: { query: string; signal?: AbortSignal }) { if (input.signal?.aborted) return { ok: false, error: 'canceled' }; const matches: Array<{ path: string; line: number; text: string }> = []; const walk = (dir: string) => { for (const entry of readdirSync(dir, { withFileTypes: true })) { if (input.signal?.aborted) return; const target = join(dir, entry.name); const safeTarget = this.safe(relative(this.root, target)); if (!safeTarget) continue; if (entry.isDirectory()) walk(safeTarget); else if (statSync(safeTarget).size <= this.maxBytes) { const lines = readFileSync(target, 'utf8').split(/\r?\n/); lines.forEach((text, index) => { if (text.includes(input.query) && matches.length < this.maxMatches) matches.push({ path: relative(this.root, target), line: index + 1, text }); }); } } }; walk(this.root); if (input.signal?.aborted) return { ok: false, error: 'canceled' }; this.events.push({ tool: 'workspace.search', query: input.query, count: matches.length }); return { ok: true, matches }; }
+  async write(_input: { path: string; content: string }) { return { ok: false, error: 'workspace-write-not-implemented' }; }
+}
