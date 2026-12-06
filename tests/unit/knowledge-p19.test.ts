@@ -128,6 +128,12 @@ describe('P19 knowledge releases', () => {
   });
 
   it('sees active release changes across shared SQLite services and preserves cache on invalid publish', () => { const file = tempDb(); const first = new SQLiteStore(file); const second = new SQLiteStore(file); const svc1 = new KnowledgeService({ store: first }); const svc2 = new KnowledgeService({ store: second }); svc1.publish(releaseOne()); const r1 = svc1.query({ predicate: 'block.hardness' }); const bad = releaseOne(); bad.releaseId = 'bad'; bad.rules[0]!.sourceVersion = 'invalid'; expect(() => svc1.publish(bad)).toThrow(); expect(svc1.query({ predicate: 'block.hardness' }).items).toEqual(r1.items); const r2 = releaseOne(); r2.releaseId = 'release-2'; r2.version = '2.0.0'; svc2.publish(r2); svc2.activate('release-2'); expect(svc1.query({}).releaseId).toBe('release-2'); first.close(); second.close(); });
+  it.each([[Number.NaN, 128], [Infinity, 128], [-Infinity, 128], [0, 1], [-5, 1]])('normalizes cache limit %s to %s entries', (maxCacheEntries, expected) => {
+    const knowledge = new KnowledgeService({ maxCacheEntries });
+    knowledge.publish(releaseOne());
+    for (let i = 0; i < expected + 2; i++) knowledge.query({ cursor: String(i) });
+    expect(knowledge.queryStats().size).toBe(expected);
+  });
   it('bounds query cache entries while preserving results', () => { const knowledge = new KnowledgeService({ maxCacheEntries: 2 } as any); knowledge.publish(releaseOne()); const a = knowledge.query({ predicate: 'block.hardness' }); const b = knowledge.query({ namespace: 'example' }); const c = knowledge.query({ predicate: 'craft.recipe.torch' }); expect(knowledge.queryStats().size).toBeLessThanOrEqual(2); expect(c.status).toBeDefined(); expect(a.status).toBeDefined(); });
   it('caches identical query work and invalidates on publish', () => { const knowledge = new KnowledgeService(); knowledge.publish(releaseOne()); const first = knowledge.query({ predicate: 'block.hardness' }); const stats1 = knowledge.queryStats(); const second = knowledge.query({ predicate: 'block.hardness' }); expect(second).toEqual(first); expect(knowledge.queryStats()).toMatchObject({ cacheHits: stats1.cacheHits + 1 }); const replacement = releaseOne(); replacement.releaseId = 'release-2'; replacement.version = '2.0.0'; knowledge.publish(replacement); knowledge.query({ predicate: 'block.hardness' }); expect(knowledge.queryStats().cacheMisses).toBeGreaterThan(stats1.cacheMisses); });
   it('survives a store restart with the same active release', () => {

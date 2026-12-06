@@ -330,7 +330,8 @@ export class KnowledgeService {
     this.store = options.store;
     this.scopeProvider = options.scopeProvider;
     this.fixedScope = options.trustedScope;
-    this.maxCacheEntries = Math.max(1, Math.trunc(options.maxCacheEntries ?? 128));
+    const maxCacheEntries = options.maxCacheEntries ?? 128;
+    this.maxCacheEntries = Number.isFinite(maxCacheEntries) ? Math.max(1, Math.trunc(maxCacheEntries)) : 128;
   }
 
   publish(release: KnowledgeRelease, activate = true): KnowledgeReleaseRef {
