@@ -3,7 +3,7 @@
 ## 2026-12-06：当前提交验证
 
 - **done-limited** · 在提交 `b8d0d4d` 上以 Node 22.23.4 完成 `npm run typecheck`、`npm run build`、`npm run test:web`（Web TypeScript + Vite 静态构建）以及全量单 worker 离线套件：96 个文件通过，882 passed，14 skipped，896 total。未启动浏览器，因此 Web 视觉 E2E 仍 `not-run`。工作树和 `origin/main` 已核对一致。
-- **not-done** · 仍有明确离线/外部边界：候选超时 stale-age 尚无有效红测；workspace 目录 `readdir` 隔离、TOCTOU/openat 与生产 ToolRegistry 接线；跨进程 model-turn continuation、活动目标重启自主续跑、跨进程原子记点 CAS；真实 Java 客户端/26.3 observer、Windows helper、外部 provider 和浏览器验收。
+- **not-done** · 仍有明确离线/外部边界：候选超时 stale-age 尚无有效红测；workspace 目录 `readdir` 隔离、TOCTOU/openat 与生产 ToolRegistry 接线；跨进程 model-turn continuation、活动目标重启自主续跑、跨进程原子记点 CAS；真实 Java 客户端/26.3 observer、Windows helper、外部 provider 和浏览器验收。当前云环境只读探测显示 Java 未安装、DISPLAY/WAYLAND_DISPLAY 未设置、nvidia-smi 不可用；未启动或安装游戏/客户端，仍停在实机门槛前。
 
 ## 2026-12-06：受限 26.3 知识库子集
 
