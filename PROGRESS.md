@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Windows x64 离线 RC4（源码 `0082c73bce9816f013aea2a68baee8b668e48ac6`）：从固定提交在 Linux 断网命名空间构建，ZIP 71,171,680 字节、SHA-256 `49431e0b905b2d588618ba786652603eca9fa15814d940b014ae61ce75239a1c`；8,216 唯一条目、321 dist SHA、双入口与 ZIP 内 launcher 的独占 `runs/<UUID>/report.log` 已核对。Node 22 typecheck/build/test:web、全量离线 963 通过/14 Windows 条件跳过、Python 3/3。RC3 保持原样，Windows 用户实跑证据仅属 RC3；RC4 尚未在 Windows 实测。这是合成测试包，不提供单人世界观察。[RC4 证据与产物](docs/superpowers/evidence/windows-offline-rc4-0082c73.md)
+
 - **done-limited** · Windows 离线启动器每次有效选择独占 `runs/<UUID>/`，只输出本次 `report.log`（基线 `efd0903`）。无效输入不创建；路径冲突或报告创建失败不覆盖、不回退、不启动子进程；运行中的报告故障不改变子进程清理语义。Linux Node 22 验证中文/空格、同目录重复、跨解压目录、冲突和实际合成 CLI；未运行新版 Windows CMD。本次只改源码，RC3 仍为 `logs/<UUID>.log`、无需用户重测。[证据](docs/superpowers/evidence/windows-offline-run-directory-efd0903.md)
 
 - **done-limited** · Windows RC3 用户实跑（核对基线 `9cc233a`）：四份报告中一份环境自检、三份完整合成回环，验证用户机器上的 Windows x64 便携 Node/SQLite、诊断、模拟采石和正常退出；不证明 Minecraft 版本/真实动作、断网状态、Defender/组织策略，不含独立菜单 `2` 记录。下方 RC3 未实测表述指打包时的验证范围。**blocked-external / not-done** · 可信 26.3 游戏只读观测并非仅缺包装；raw relay 不能解读加密登录后的 PLAY，候选数据不是可信 body，普通单人整合服不经过外置 relay。不必启动游戏、开 LAN 或改安全配置。[源码与回报证据](docs/superpowers/evidence/windows-rc3-user-readonly-readiness-9cc233a.md) · [Windows 用户说明](docs/user-testing/windows-rc3-user-followup-9cc233a.md)

@@ -1,0 +1,11 @@
+# Windows x64 RC4 内部包 — `0082c73`
+
+**done-limited** · Linux 构建并验证独立运行目录增量。Windows 用户实跑仅覆盖 [RC3](windows-rc3-user-readonly-readiness-9cc233a.md)，不转移为 RC4 证据。本次未在 Windows 运行内置 Node/SQLite/CMD，未测试 Defender 或组织策略，也未运行游戏或外部模型。不提供单人世界观测；无需创建/进入世界、开 LAN 或改服务端安全配置。
+
+- Node `v22.23.4`、npm `10.9.9`，`UV_THREADPOOL_SIZE=1`；预检约 11 GiB 可用内存和 9.3 GiB 可用磁盘。串行 `npm run typecheck`、`npm run build`、`npm run test:web` 均通过；`npm run test:offline -- --maxWorkers=1 --minWorkers=1`：105 文件、963 通过、14 条 Windows 条件跳过（977 项）；Python packaging：`python3 -m unittest discover -s tests/packaging -p test_windows_package.py` 3/3。无浏览器重跑。
+- 对完整提交 `0082c73bce9816f013aea2a68baee8b668e48ac6`，使用该提交的[正式 builder](../../../packaging/windows-offline/package.py) 从 `git archive` 新工作区导出并重编译。`unshare -Urn`（仅 `lo`）、`npm_config_offline=true`、已有 npm 缓存和 `--ignore-scripts`；两份 vendor pins 匹配：Node `cbc74b5e0982c9dbb41525fd8fb5dcd32fbee237863f7829072f4639a1ce5f20`、SQLite `d279ce668f5714ce78798f8743b85474a057bf7d1d6284884244c2898572f6d9`。依赖安装仅有既有 deprecated 警告。
+- [RC4 ZIP](/home/orca/FurEverCraft-delivery/windows-offline-RC4-0082c73/FurEverCraft-offline-win-x64-RC4.zip)：71,171,680 bytes，SHA-256 `49431e0b905b2d588618ba786652603eca9fa15814d940b014ae61ce75239a1c`；[交付说明](/home/orca/FurEverCraft-delivery/windows-offline-RC4-0082c73/交付说明.md)、[SHA256SUMS](/home/orca/FurEverCraft-delivery/windows-offline-RC4-0082c73/SHA256SUMS.txt)。新目录，从未覆盖 RC3；RC3 仍为 71,161,001 bytes，SHA-256 `5558d7e5f0122afc5254d44811df73438d39e7ea5d8d5e5e91d5e2737f7e4327`。
+- [ZIP 核验器](/home/orca/FurEverCraft-delivery/windows-offline-RC4-0082c73/verify_rc4.py) 独立读取真实 ZIP，8,216 唯一条目（大小写折叠后亦唯一）、CRC 全通过；321 个 dist 文件集合与 manifest 精确一致，逐文件重算 SHA；182 个生产依赖按锁版本核对；无打包运行目录或旧报告、DB、Web dist、游戏 JAR。固定 Windows x64 PE/许可字节与 vendor 一致。英文 CMD SHA `fd309c97f3e5e011bcb19be5cfa7472503d06c973df8e1a0d5297a65568b228a`，中文 CMD SHA `f088801c823b75a15a8941796969f4fba2166a878bbc9df08a02681b4ff795e0`，中文 UTF-8 路径位与 ASCII/CRLF 无 BOM 内容已核对。
+- 从 ZIP 取真实 launcher，以 Linux Node 在中文/空格解压路径运行：空/无效/多行输入不创建 `runs`，两次有效自检分别产生且仅产生 `runs/<UUID>/report.log`（报告为 `PLATFORM_MISMATCH`，不是模拟 Windows 通过）；复用 UUID 返回 `REPORT_WRITE_FAILED`，两份已有报告字节不变、无 `logs` 回退。源码测试另用 Linux 合成 CLI 验证专用 cwd 下采石及正常退出；不把该测试当作 Windows 版 SQLite 或 CMD 执行。
+
+本轮未上传、未提交。分发仅需 ZIP、中文说明和 SHA256SUMS；静态核验脚本供内部复核。
