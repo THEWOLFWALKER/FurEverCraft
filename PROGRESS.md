@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Harness B1 本地托管卷：Node22 operator 专用入口 + 预装 C17/Linux UAPI 工具链构建的 native broker，仅可信同 UID 父路径与支持的同一根挂载本地 ext（验收 ext4）。隔离 inode lease、no-replace 导出、私有带标记代提升和原子指针；独立实际 SIGKILL crash 定向 6/6（标记前、指针前后、接管与未知 inode/字节保留），作者定向 15/15 + build/typecheck；无全仓、断电/device/bind 或恶意同 UID 安全证明。**not-done** · B2 只接可信授权卷身份并另证 G1/G2、整树回收；不开放 `exec`，不声称 C 发布闸或共享 CLI 已集成。[入口、工具链与 B2 交接](docs/harness/b1-managed-volume.md) · [独立复审](docs/superpowers/evidence/harness-b1-managed-volume-review.md)
+
 - **done-limited** · MC 本地声明知识适配器：可信导入阶段校验并按额度建立不可变授权视图，未准备不查询；词法搜索、整槽 ID 点查和 UTF-8 分块，按实际响应字节限额，定长认证游标绑定视图/代；只针对既有 18/30 文件、3332 facts 的离线研究子集。实施方 Node22 定向 74/74、build/typecheck；独立最终 26 个定向通过（含实际长 ID、跨 scope/代、整槽、有界准备和失败原子性），未跑最终全仓，S04 同失效独立见于无适配器基线。**not-done** · 无生产接线、Harness 注册、远程或向量；**blocked-external** · 完整 26.3 材料/再分发权未审结。[模块合同](docs/knowledge/mc-knowledge-source-adapter.md) · [独立复审](docs/superpowers/evidence/mc-knowledge-source-adapter-review.md)
 
 - **done-limited** · 独立 Harness A：Node22 本地 CLI/回环 HTTP、配对、作用域回执与目标世代、SSE、单 owner 接管、按轮类别和持久请求额度授权的 compatible provider。首答只在普通首次响应；持久回执不含 prompt/答复，刻意持久化的只有目标文本。停机受理与终态分开，SQLite 释放错误仍关库、返回固定失败码及非零退出。实施方定向 10 文件 47/47、fresh typecheck/build；独立本轮定向 6/6（真实 DB trigger、关库、正常 idle、接管、新 owner 不受历史重放影响）。只验证本机/注入或回环模型，无实网模型、Windows 或联合全套验证。**not-done** · 真实 workspace 隔离底座 B、独立知识 `search → read`、上下文权限/版本/预算/去重/引用及全部向量模式均未交付；`exec` 明确不可用。[入口和验证](docs/harness/independent-agent-handoff.md) · [独立复审](docs/superpowers/evidence/independent-agent-a-review.md)
