@@ -95,6 +95,20 @@ npm run cli -- attach --url http://127.0.0.1:3000
 
 离线模式默认关闭网络。启动模型网络时，在 Serve 配置中显式设置 `allowModelNetwork: true`，再选择 `--provider openai` 或 `--provider anthropic`，并填写 `--model`。模型密钥通过 `MINECRAFT_AGENT_MODEL_API_KEY` 或 `--api-key-file` 提供。自动重试只覆盖模型请求，游戏写动作仍走执行回执与恢复。非交互式启动启用配对时，从环境变量或 `--pair-code-file` 提供本地配对码。
 
+## 独立 Agent Harness（Node 22，离线控制面）
+
+与 Minecraft CLI 分开构建和使用；无需游戏、provider 或联网。下列 `pair.txt` 为操作者以私有权限预先创建的一次性配对码文件，两个终端读取同一路径。不要将其内容写进命令行、日志或问题报告。
+
+```bash
+npm run build
+node dist/cli/agent.js workspace create --state-dir /path/to/private-state
+node dist/cli/agent.js serve --profile standalone --workspace <workspace-id> --state-dir /path/to/private-state --host 127.0.0.1 --port 0 --pair-code-file /path/to/pair.txt
+# 第二个终端：使用 serve 输出的回环 URL
+node dist/cli/agent.js attach --url <announced-url> --pair-code-file /path/to/pair.txt
+```
+
+`/quit` 只断开 attach；结束 `serve` 可用 Ctrl+C，最终 `shutdown` 诊断和退出码才表示清理是否成功。独立模型默认关闭；兼容接口的文件配置与分轮授权见[独立入口说明](docs/harness/independent-agent-handoff.md)。Phase A 未交付通用文件读写、命令沙箱、知识检索或 Windows 独立离线包。
+
 ## 管理离线知识
 
 在本地已有研究清单和样本时，可以先校验，再发布到运行时的 SQLite。校验检查目标版本、路径、原始字节哈希及导入覆盖；发布时需要数据库所有权。重复发布同一来源保留原发布内容，失败不会替换当前激活的 release。

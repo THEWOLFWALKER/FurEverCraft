@@ -47,7 +47,13 @@
 
 角色交接：Astra 仅负责本次首次规划，交回计划后结束，不参与后续评审或开发。后续技术决策、架构复审由 Sol 负责；合同、验收和边界已明确的开发任务可交由 LaneAI `deepseek-v4.1-flash`。遇到未定的权限、隔离、恢复或跨线接口语义，由 Sol 决策后再实施，不回派 Astra。
 
+优先使用 Flash 承接合同、文件边界和验收已定的实现包，不按包的行数或规模限制委派。核心框架、可信协议、复杂函数可由一位 Sol 主写；必须由另一位未主写该范围的 Sol 独立复审，同一人不得自证通过。
+
 每阶段由一位集成 owner 管理公共接口、schema 迁移与提交。Core、storage/backend、provider、CLI/HTTP、platform 可并行写各自文件；同一个 composition/现有 ProviderSession 修改只由其 owner 集成。不用工作量数字替代验收：先在旧行为观察有效红灯，最小实现，绿测，记录真实入口/失败/取消/重启及未覆盖边界，阶段结束更新唯一进度。保留独立证人：宿主外部哨兵、只读 DB、第二进程、真实服务收到的 payload 与实际卷字节；不得拿同一对象返回值自证。全流程不需要等待新的技术选型。
+
+无人值守执行：lead 指定每条线和包的 owner；Sol 是共享计划、研究结论、证据、`PROGRESS.md` 和整合的单写者，Flash 只写已分配的实现/测试范围。共享接口、边界或验收有变，Sol 立即通知受影响 owner，必要时明确停哪一块、其余无依赖工作继续。Flash 发现会改变公开合同、跨线依赖或权限边界的偏差时立即同步 Sol，不等到阶段结束；常规工程决策由当前 owner 自主闭环，不把每步变成审批；恢复上下文后先向相关 owner 确认当前基线与占用文件。
+
+交接与发布：实施 owner 提供基线、精确文件范围、RED/GREEN 命令与结果、真实可观察证人、未覆盖项和冲突；Sol 复用已核对的同源码结果，不无故重跑，获交接后才集中更新共享进度/证据。每包只暂存已复审的明确路径，核对 staged diff、秘密/日志/ZIP 和并行变更；依既有授权仅向 `origin/main` 快进，不 force、不改权限。发现非快进或未预期的并行改变即停止该次推送，不覆盖；成功后只读核对远端完整 SHA，报告本地提交、远端 SHA 和验证边界。发布产物与远端权限变更仍不在此流程内。
 
 ## A · 独立核心首包（立即实施，无沙箱也能交付的真实能力）
 
@@ -58,6 +64,8 @@
 - [ ] A3 `src/harness/providers/compatible.ts` 对接正式 compatible endpoint；composition 仅从本地受信配置读 `{baseURL,model,keyRef,allowModelNetwork,disclosureGrant}`。grant 绑定 workspace/session、endpoint/model、数据类别、预算与有效期；每次 complete/retry 重新验证，不只对首轮验证。密钥仅在固定目的地请求 header；禁止重定向；错误返回固定码，原文不进诊断。正式入口 `agent serve … --provider-config <local-file>`；文件信息不能由 HTTP/模型覆盖。无 grant 或过期必须在 transport 前失败。先交 `agent.get_status` 中性只读工具供 provider 调用；wire 名建议 `agent_get_status`（descriptor 内部 dotted id→固定合法 wire 名，映射一对一，拒绝碰撞）。
 - [ ] A4 `tests/integration/harness-compatible-http.test.ts` 启动无费用回环 compatible 服务，正式 CLI 创建 session/目标后发 `message`，观测 POST `/v1/chat/completions`、指定 model、工具 schema、第二次请求包含配对 tool result、最终回执与持久重放。双 grant 少任一项→夹具收到零请求；中途撤权无下一次请求；history 越界/redirect/外域/token 哨兵拒绝。`tests/unit/harness-dependencies.test.ts` 解析实际 TS import 图，另用新进程 module-load 哨兵断言无游戏模块。先 `npm run build`，再 `npm exec -- vitest run tests/integration/harness-core-cli.test.ts tests/integration/harness-compatible-http.test.ts tests/unit/harness-dependencies.test.ts --maxWorkers=1 --minWorkers=1`，最后 typecheck。**A 交付口径：** 可操作的独立控制/模型/恢复入口，尚非全文件与命令产品。
 
+**首包验收 `done-limited`：** [独立复审](../evidence/independent-agent-a-review.md)与[实跑交接](../../harness/independent-agent-handoff.md)是实际范围；A1–A4 为原始验收条款，遇差异以已验证交接为准（无 provider 重试；应用实际只交受限中性 registry；不含文件/命令/检索）。
+
 ## B · 真实 Linux 文件/命令隔离底座
 
 **依赖/owner：** A 的 grant、scope、operation、capability 类型稳定即并行；backend owner 建 `src/adapters/workspace/{volume,linux-worker,broker-protocol}.ts`，native worker/固定镜像清单置 `native/harness/linux/`。隔离观察器由测试 owner 独立写。
@@ -65,6 +73,18 @@
 - [ ] 写 `tests/integration/harness-linux-boundary.test.ts`：同一操作正例能访问声明工具链和本卷；宿主及 sibling 卷文件、宿主 env/FD/凭据、控制 socket、loopback/DNS 与接口皆不可达；进程/输出/工作量/磁盘限额可观测；取消后独立确认整棵作业树停止。故意选择仅 cwd 的负对照应不能通过本门（只用临时哨兵，无宿主真实秘密）。没有符合内核条件时另测明确 `unavailable`、项目 spawn=0，不拿它当隔离正例。
 - [ ] 托管卷与元数据分离；按根句柄打开普通对象，拒绝路径穿越、别名/链接/挂载、设备、reparse；只读固定工具链镜像、作业私有暂存、禁 host mounts/网络/继承环境，wall/CPU/memory/PID/output/volume quotas。协议以 operationId/grant epoch/序号/期限绑定 job；stdout 不是控制协议。核查工具镜像来源/许可。operator `workspace import --workspace <id> --from <dir>` / `export --workspace <id> --to <new-dir>` 本地执行，明确 state-dir；失败不污染原卷、不覆盖目标。导入不得与在途作业绕过单写者。
 - [ ] 在合格 runner 运行 B 定向套件；停止线：真实 G1/G2 未过则 `exec` 不公开，A/D 中无依赖的工作照常做。不得默默切主机 shell。
+
+### B 的下一包顺序（全部 `not-done`）
+
+- [ ] **B0 · 能力探针（Flash 可领）**：`src/adapters/workspace/linux-capabilities.ts` 定义 `probeLinuxIsolation(): IsolationCapability`，只从可信宿主配置/能力探针选择，验证隔离、只读固定工具链、可封闭通讯、作业资源限制和整树回收均可兑现。首个稳定不可用原因保持 `isolation-backend-unavailable`；先写 `tests/unit/harness-linux-capabilities.test.ts` 覆盖每项缺失与零项目 spawn。探针通过不等于 G1/G2 已通过，不能提前注册 exec。
+- [ ] **B1 · 托管卷入口 / 跨进程写互斥（核心 Sol 主写、另 Sol 审；Flash 可领独立导入导出读者/fixture）**：`src/adapters/workspace/volume.ts` 暴露宿主绑定的只读 volume identity 和受限 staged generation，不接受模型传 root、宿主路径或 mount。受控导入/导出成功前不发布；拒绝 symlink/hardlink、设备、越 quota、写者并行、目标已存在。`tests/integration/harness-volume-boundary.test.ts` 独立比较宿主与两个卷的 canary、冲突、撤销与发布前后字节；首版不接 effect ledger，C 接发布闸和持久 witness。
+- [ ] **B2 · 真实 worker 和独立观察（复杂核心 Sol 主写、独立 Sol 审；Flash 可领 `tests/integration/harness-linux-boundary.test.ts` 和隔离 fixture）**：`broker-protocol.ts`/`linux-worker.ts` 只接可信卷身份和受限 operation/lease/deadline 租约，caller 无权控制网络/mount/FD/toolchain。清理失败或 job tree 未证明全停即不可复用卷/作业；不允许主机 shell/cwd 退化。先用同一合格 runner 验证正例及无真秘密哨兵的宿主、兄弟卷、FD/env、网络、资源限制、取消和过期边界，随后重启读状态；B 门由独立观察者确认再开放 C 工具。
+
+### R · 独立检索工作包（rev20；不阻塞 B，不接在途 MC 源）
+
+- [ ] **R1 · 本地 keyword，Flash 可领**：中性 `src/harness/core/knowledge-source.ts` 固定 scoped `search`/`read` 契约；受信宿主按许可索引有界版本化 corpus，扩展同一 registry 的 strict 非空 schema；默认工具列表无检索。独立测试对照另 scope 有/无时公开分页、count、read 全相同；过期/version mismatch 无数据；实测 UTF-8 序列化限额、迭代次数和 citation ID。MC 适配器不得成为 Core 依赖。
+- [ ] **R2 · 上下文及披露（R1 后）**：隔离 `knowledge-context.ts`，按权限/版本过滤后做预算、去重和引用；新增 per-round `knowledge` 披露类，缺授权目标 transport 不接收知识。正例先用本地可证 corpus/回环，负例检查外部哨兵为零；旧 chat/history grant 不能继承检索授权。
+- [ ] **R3 · 可选向量**：本地 vector/hybrid 需要独立授权开关和测试；远程 embedding 再用单独 grant 和持久额度。无审批无传输；没有 fixture 证明时唯一公开状态仍为 `not-done`，不做默认降级到云端。
 
 ## C · 首个完整纵向切片：修复项目并运行测试
 

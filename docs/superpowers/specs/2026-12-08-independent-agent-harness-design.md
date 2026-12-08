@@ -63,7 +63,13 @@
 | G4 正式入口与迁移 | CLI/HTTP 对同一 owner 返回相同 scope/效果，未配对不能读写，SSE/diagnostics 无秘密。跑历史游戏回归（未解析 scope、候选只读、停止释放、accepted≠effect、unknown 不重派），验证新 core 未加载 MC、旧 adapter 未获得 workspace 权限。 |
 | G5 分发 | Linux 已验证后端与 Windows 实机分别验收；干净 Windows 机器无 npm 离线解压、可见逐能力状态/明确缺件，并重新跑 G1–G3 而不只跑菜单 smoke。分清模拟 provider、真实 sandbox、目标 OS、真实外部模型、真实 Minecraft，不从任一层外推另一层。 |
 
-**未完成边界与实施决定：** 当前没有本规格的 standalone Core、通用持久 workspace/卷提交协议、已证明隔离的命令执行或 Windows 独立 Harness 包。真实 Minecraft 及真实 provider 仍按各自授权验收；它们不是验证独立 Core 的前置条件。请 builder 重点检查：专用卷与原地编辑的用户预期、OS 隔离能否在目标 SKU 上失败闭合、跨 DB/卷恢复证据、以及是否仍有从普通模型 loop/旧游戏路径逃逸的派发。托管卷及显式导入导出已选定；Windows 默认普通用户只读检测，无可证明后端时诚实禁执行。按同日实施计划直接推进，不重复征询技术选型。
+**未完成边界与实施决定：** Phase A 的独立控制面已按[交接范围](../../harness/independent-agent-handoff.md)验证；仍没有通用持久 workspace/卷提交协议、已证明隔离的命令执行或 Windows 独立 Harness 包。真实 Minecraft 及真实 provider 仍按各自授权验收；它们不是验证独立 Core 的前置条件。请 builder 重点检查：专用卷与原地编辑的用户预期、OS 隔离能否在目标 SKU 上失败闭合、跨 DB/卷恢复证据、以及是否仍有从普通模型 loop/旧游戏路径逃逸的派发。托管卷及显式导入导出已选定；Windows 默认普通用户只读检测，无可证明后端时诚实禁执行。按同日实施计划直接推进，不重复征询技术选型。
+
+## 7.1 知识检索（Goal rev20，尚未实现）
+
+- 中性、只读 `knowledge.search` → `knowledge.read`（entry/chunk），经同一 descriptor registry 和发布授权登记；模型不提供 scope、卷根、来源许可、版本信任或 embedding endpoint。scope、release/version、namespace/来源权限在候选、计数、游标和读取之前检查。命中只回最小标识与引用；错 scope/版本不能借 ID 或续页泄漏存在性。MC 来源是可选 declared knowledge，不是实时观察，也不成为独立 Core 的静态依赖。
+- 检索默认关闭，操作者可以单独打开本地 keyword；宿主按完整 UTF-8 序列化预算、相关性、去重和引用拼装上下文。正文是数据、不能替代目标指令；外发须经本轮 `knowledge` 类别授权，不能借已有 `history/status` 放行。词法查询和读取可不联网；不含任何已实现的向量能力。
+- 可选本地 vector/hybrid 以后独立开关、单独验收，不安装/自动回退到远端；远端 embedding 另需明确同 endpoint/model、数据类别、范围、额度和有效期的 grant（不同于 chat grant）。缺授权时无 transport，索引构建/持续文件扫描不得默认开启。
 
 ## 8. 执行依赖、可并行边界与现场交付
 
