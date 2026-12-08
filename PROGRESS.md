@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Harness B2 固定 Linux canary：普通 UID 的真实 namespace 内运行源码构建的固定程序；只读工具、隔离合成宿主/兄弟/控制路径与 env/FD、拒绝网络和有界私有暂存，另有 host 对象 lease、严格帧序和不可用 admission。独立 Node22 定向 4/4；作者定向 17/17，非全仓。无可信 cgroup v2 委派时项目派发为零；标称已配置也未接 worker。**not-done** · 任意项目 worker、真实 B1 锁内桥接、合格 cgroup/整树回收、G1/G2、持久效果以及 `exec`。[实际范围](docs/harness/b2-fixed-canary.md) · [下一包（不等 cgroup 的卷桥及 R1/R2）](docs/superpowers/plans/2026-12-08-harness-b2-worker-slice.md#next-offline-packages-not-gated-on-cgroup-availability)
+
 - **done-limited** · Harness B1 本地托管卷：Node22 operator 专用入口 + 预装 C17/Linux UAPI 工具链构建的 native broker，仅可信同 UID 父路径与支持的同一根挂载本地 ext（验收 ext4）。隔离 inode lease、no-replace 导出、私有带标记代提升和原子指针；独立实际 SIGKILL crash 定向 6/6（标记前、指针前后、接管与未知 inode/字节保留），作者定向 15/15 + build/typecheck；无全仓、断电/device/bind 或恶意同 UID 安全证明。**not-done** · B2 只接可信授权卷身份并另证 G1/G2、整树回收；不开放 `exec`，不声称 C 发布闸或共享 CLI 已集成。[入口、工具链与 B2 交接](docs/harness/b1-managed-volume.md) · [独立复审](docs/superpowers/evidence/harness-b1-managed-volume-review.md)
 
 - **done-limited** · MC 本地声明知识适配器：可信导入阶段校验并按额度建立不可变授权视图，未准备不查询；词法搜索、整槽 ID 点查和 UTF-8 分块，按实际响应字节限额，定长认证游标绑定视图/代；只针对既有 18/30 文件、3332 facts 的离线研究子集。实施方 Node22 定向 74/74、build/typecheck；独立最终 26 个定向通过（含实际长 ID、跨 scope/代、整槽、有界准备和失败原子性），未跑最终全仓，S04 同失效独立见于无适配器基线。**not-done** · 无生产接线、Harness 注册、远程或向量；**blocked-external** · 完整 26.3 材料/再分发权未审结。[模块合同](docs/knowledge/mc-knowledge-source-adapter.md) · [独立复审](docs/superpowers/evidence/mc-knowledge-source-adapter-review.md)
