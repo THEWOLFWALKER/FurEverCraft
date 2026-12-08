@@ -4,6 +4,12 @@ import { admitToolCalls, CanonicalHistory, isToolHistoryComplete, ToolExecutionL
 import { ProviderError, raceAbort, TRUNCATING_STOP_REASONS, utf8Bytes } from './shared.js';
 import { classifyToolCall, createToolClassifier, isMutationClass, type ToolClass } from './tools.js';
 
+export type PreparedModelContext = Readonly<{
+  data: unknown;
+  /** Host-local receipt for this exact snapshot. Never serialized into the request. */
+  confirmDelivery?: () => void;
+}>;
+
 export type ProviderSessionOptions = {
   providers: Record<string, ModelProvider>;
   initialProvider?: string;
@@ -20,7 +26,10 @@ export type ProviderSessionOptions = {
   maxTurns?: number;
   maxParallelCalls?: number;
   ledger?: ToolExecutionLedger;
-  context?: { identity(): string; read(goalId?: string): unknown };
+  context?: { identity(): string } & (
+    { prepare(goalId: string | undefined, sessionKey: string): PreparedModelContext }
+    | { read(goalId?: string): unknown }
+  );
   maxRequestBytes?: number;
 };
 
@@ -140,10 +149,13 @@ export class ProviderSession {
     return key;
   }
 
-  private requestMessages(goalId: string | undefined): ModelMessage[] {
+  private requestMessages(goalId: string | undefined) {
     const injected: ModelMessage[] = [];
-    if (this.context) {
-      const factText = JSON.stringify(this.context.read(goalId));
+    const context = this.context;
+    const prepared: PreparedModelContext | undefined = context && ('prepare' in context
+      ? context.prepare(goalId, this.sessionId) : { data: context.read(goalId) });
+    if (prepared) {
+      const factText = JSON.stringify(prepared.data);
       if (utf8Bytes(factText) > 12 * 1024) throw new ProviderError('provider-context-budget-exceeded');
       injected.push({
         role: 'system',
@@ -165,7 +177,7 @@ export class ProviderSession {
     if (utf8Bytes(JSON.stringify({ messages, tools: this.tools })) > this.maxRequestBytes) {
       throw new ProviderError('provider-request-budget-exceeded');
     }
-    return messages;
+    return { messages, confirmDelivery: prepared?.confirmDelivery };
   }
 
   async run(input: string | ModelMessage, options: ProviderSessionRunOptions = {}): Promise<{ response: ModelResponse; turns: ProviderSessionTurn[] }> {
@@ -206,7 +218,7 @@ export class ProviderSession {
     for (let turn = 0; turn < this.maxTurns; turn++) {
       requireCurrent();
       let response: ModelResponse;
-      const messages = this.requestMessages(options.goalId);
+      const { messages, confirmDelivery } = this.requestMessages(options.goalId);
       requireCurrent();
       try {
         const request = this.modelProvider.complete(messages, this.tools, signal);
@@ -221,6 +233,9 @@ export class ProviderSession {
         throw new ProviderError('provider-response-truncated');
       }
       const rawCalls = response.toolCalls?.length ? admitToolCalls(response, this.maxParallelCalls) : [];
+      // Keep the receipt local to the budgeted request that got this current, successful response.
+      // Offline/unavailable fallbacks are not a provider delivery acknowledgement.
+      if (response.stopReason !== 'unavailable') confirmDelivery?.();
       if (!rawCalls.length) {
         // FEC-41: a text-only assistant response is part of the conversation too.
         this.history.appendAssistant(response, this.providerName);

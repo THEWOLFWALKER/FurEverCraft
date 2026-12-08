@@ -786,6 +786,19 @@ export class SQLiteStore {
     return { items: rows.slice(0, limit), truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: String(start + limit) } : {}) };
   }
 
+  /**
+   * Bounded, scope- and goal-filtered execution page for MC model feedback. Filtering in SQL
+   * avoids reading unrelated goals' records and then dropping them after a small page.
+   */
+  listExecutionsPageForGoalForScope(read: StableScopeRead, goalId: string, options: { limit?: number; cursor?: string } = {}) {
+    const limit = boundedLimit(options.limit);
+    const start = boundedCursor(options.cursor);
+    const rows = (this.db.prepare(`SELECT execution_id FROM executions WHERE scope_key=? AND goal_id=? AND ${this.actionableExecution} ORDER BY execution_id LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)`)
+      .all(read.scopeKey, goalId, limit + 1, start) as Array<{ execution_id: string }>)
+      .map(row => this.getExecution(row.execution_id)).filter((row): row is NonNullable<typeof row> => Boolean(row));
+    return { items: rows.slice(0, limit), truncated: rows.length > limit, ...(rows.length > limit ? { nextCursor: String(start + limit) } : {}) };
+  }
+
   private effectScopePredicate(scopeKey: string) {
     return { sql: `context_status='resolved' AND scope_key=? AND EXISTS (
       SELECT 1 FROM executions WHERE executions.execution_id=effects.execution_id

@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · MC 模型变化摘要：受信绑定帧的目标相关变化有界发送；按真实会话、目标修订及 body 身份分区，确认凭证绑定实际请求条目，失败/取消/迟到不误消费，正常确认后同帧不重复。续轮独立分区，不重放确认动作。独立 Node22 仅叠冻结 MC 包的隔离树 typecheck/build、46/46；作者同一冻结摘要的共享树全套 139 文件、1253 通过、14 个 Windows 条件跳过。仅 synthetic/fixture；无真实 26.3、外部模型或 Windows 证据，不涉及打包。[摘要说明](docs/minecraft/mc-change-summary.md) · [独立复审](docs/superpowers/evidence/mc-change-summary-independent-review.md#独立终审按实际请求确认)
+
 - **done-limited** · 可选 MC 声明知识接独立 Harness：默认不加载 MC 模块，需显式受信配置、许可及固定 release ID/version；仅授权 scope/namespace 影响检索和来源计数。搜索、读取、引用及注入保留证据等级，缺证或 `none` 的 reference 不宣称验证。独立 Node22 干净树全量 TypeScript 检查、构建、定向 28/28；另外修改独立夹具以显式 `none` 重跑两个正式 CLI 回环对照，2/2（非另计覆盖）。仅关键词、无实时世界或真实模型调用，未验证真实发行数据或许可。[操作说明](docs/harness/mc-knowledge-adapter.md) · [独立复审](docs/superpowers/evidence/harness-mc-knowledge-independent-review.md)
 
 - **done-limited** · Windows 离线 launcher：合成 3D smoke 要求有效且严格推进的后继帧、库存 `0→1`、已确认执行与效果，先记录 `STOP_OK` 再报 `SMOKE_OK`；独立 slot-only TCP 回环仅证明真实本机转发及 `partial`/未知总库存。独立 Node22 定向 7/7、固定源码构建及实际 staging 布局反例通过（版本缺失/无效/不前进、关闭或停止报告失败均不报成功）；随包说明已核对。作者的 1188 通过/14 跳过、E2E 5/5、Python 3/3 属于前 R3 候选。vendor 已核固定摘要，本轮未组装/上传 ZIP、无 Windows 或真实游戏运行。**not-done** · 以合入 SHA 另跑合并树 typecheck/build、单 worker 全套离线及串行 E2E/Python。[证据与交接](docs/harness/packaging-smoke-3cfcdb4.md)
