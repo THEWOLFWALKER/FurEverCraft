@@ -19,7 +19,8 @@ import { createConfiguredProvider } from '../providers/index.js';
 import type { HttpTransport } from '../providers/shared.js';
 import type { ProviderSession } from '../providers/session.js';
 import { SkillLifecycle } from '../skills/lifecycle.js';
-import { attachBodyAdapter, matchesBodyObservation, type BodyAdapter } from '../motor/contracts.js';
+import { registeredObservationProducer } from '../motor/observation-authority.js';
+import { attachBodyAdapter, currentBodyObservation, type BodyAdapter } from '../motor/contracts.js';
 import { createSimulatedBodyAdapter } from '../fixtures/body-adapter.js';
 import type { BridgeService } from '../bridge/service/orchestrator.js';
 import type { Clock } from '../contracts/index.js';
@@ -319,14 +320,15 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     // A failure here must fail construction (and release ownership) rather than replay accepted.
     store.recoverPendingReceipts();
     const events = options.events ?? new EventHub(1024, store, bridge.context);
-    const inputsEnabled = bodyAdapter?.source !== 'synthetic' && (options.inputsEnabled ?? simulatedProfile);
+    const inputsEnabled = (!bodyAdapter || simulatedProfile && registeredObservationProducer(bodyAdapter, 'simulated'))
+      && (options.inputsEnabled ?? simulatedProfile);
     const sessionSupervisor = new SessionSupervisor(events, options.clientLifecycle, options.maxRecoveryAttempts, async (context, signal) => {
       const identity = leaseContextEpoch(context);
       if (identity !== leaseContextEpoch(bridge.context)) return false;
       const sample = bodyAdapter ? await bodyAdapter.observe({ signal }) : bridge.snapshot();
       return identity === leaseContextEpoch(bridge.context) && identity === leaseContextEpoch(sample.context)
         && sample.freshness === 'current' && !sample.gap
-        && (!bodyAdapter || ('pose' in sample && matchesBodyObservation(sample, bodyAdapter, bridge.context)));
+        && (!bodyAdapter || ('pose' in sample && currentBodyObservation(sample, bodyAdapter, bridge.context)));
     });
     // An attached bridge service owns relay/observer/helper control. Its admission gate starts
     // closed and a failure re-closes it; the runtime must enforce that state instead of only

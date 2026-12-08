@@ -522,7 +522,7 @@ describe('offline protocol player through the public serve entry point', () => {
     expect(auth.map((event: { payload: { action: string } }) => event.payload)).toEqual([{ action: 'register' }, { action: 'login' }]);
   }, 20_000);
 
-  it('confirms ordinary chat and mining only after the wire observations arrive', async () => {
+  it('confirms observed chat but does not promote the wire mining slot to whole-inventory evidence', async () => {
     const serving = startServe([], ['--loopback-player', '--no-pairing', '--port', '0']);
     const { listening: url } = await serving.ready;
     const read = async (path: string) => fetch(url + '/api/v1/' + path).then(response => response.json());
@@ -530,7 +530,7 @@ describe('offline protocol player through the public serve entry point', () => {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ requestId, command, payload }),
     }).then(response => response.json());
-    expect((await read('status')).inventory).toBe(0);
+    expect(await read('status')).not.toHaveProperty('inventory');
     expect(await write('chat-hello', 'chat', { text: 'hello from fixture' })).toMatchObject({ state: 'terminal', result: { ok: true } });
     const chatEffects = (await read('effects')).items;
     expect(chatEffects).toHaveLength(1);
@@ -549,9 +549,11 @@ describe('offline protocol player through the public serve entry point', () => {
     expect(await write('dig-stone', 'message', { text: 'gather stone' })).toMatchObject({ state: 'terminal' });
     expect(await read('executions')).toEqual(expect.arrayContaining([
       expect.objectContaining({ skillId: 'send_chat', status: 'succeeded', outcome: 'confirmed' }),
-      expect.objectContaining({ skillId: 'gather_blocks', status: 'succeeded', outcome: 'confirmed' }),
+      expect.objectContaining({ skillId: 'gather_blocks', status: 'suspended', outcome: 'partial', reason: 'inventory-delta-unconfirmed' }),
     ]));
-    expect((await read('status')).inventory).toBe(1);
+    const digEffects = (await read('effects')).items.filter((effect: { status: string }) => effect.status === 'partial');
+    expect(digEffects).toEqual([expect.objectContaining({ evidence: expect.objectContaining({ observedFree: true, inventoryEvidence: 'missing' }) })]);
+    expect(await read('status')).not.toHaveProperty('inventory');
     expect(await write('no-login-in-chat', 'chat', { text: '/login test-credential' })).toMatchObject({ state: 'unknown', result: { ok: false } });
     expect(JSON.stringify(await read('effects'))).not.toContain('test-credential');
   }, 20_000);

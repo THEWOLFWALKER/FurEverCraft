@@ -118,23 +118,40 @@ export class ActionPlanner {
   async planRouteAsync(
     start: BlockPos,
     target: BlockPos,
-    options: { signal?: AbortSignal; deadline?: number; now?: () => number } = {},
+    options: { signal?: AbortSignal; deadline?: number; now?: () => number; shouldStop?: () => boolean } = {},
   ): Promise<NavRoute> {
     const now = options.now ?? (() => Date.now());
     const search = this.routeGenerator(start, target);
+    // Cancellation and the deadline are checked before the first expansion, on every
+    // resume, and before any route is returned. A search that completes in fewer than
+    // one yield batch must still observe a cancellation or an expired deadline.
+    const stop = (): NavRoute | undefined => {
+      if (options.signal?.aborted || options.shouldStop?.()) return this.emptyRoute('CANCELED', 'plan-canceled');
+      if (options.deadline !== undefined && now() >= options.deadline) return this.emptyRoute('BUDGET_EXHAUSTED', 'plan-deadline-exhausted');
+      return undefined;
+    };
+    const early = stop();
+    if (early) { search.return(early); return early; }
     let next = search.next();
     while (!next.done) {
-      if (options.signal?.aborted) {
-        const closed = search.return(this.emptyRoute('CANCELED', 'plan-canceled'));
-        return closed.value as NavRoute;
-      }
-      if (options.deadline !== undefined && now() >= options.deadline) {
-        const closed = search.return(this.emptyRoute('BUDGET_EXHAUSTED', 'plan-deadline-exhausted'));
+      const interrupted = stop();
+      if (interrupted) {
+        const closed = search.return(interrupted);
         return closed.value as NavRoute;
       }
       await setImmediatePromise();
+      const resumed = stop();
+      if (resumed) {
+        resumed.expanded = next.value.expanded;
+        search.return(resumed);
+        return resumed;
+      }
       next = search.next();
     }
+    // The generator finished: a cancellation/deadline that landed before return still
+    // wins over a route that was completed after the caller stopped caring.
+    const finished = stop();
+    if (finished) { search.return(finished); return finished; }
     return next.value;
   }
 
@@ -178,7 +195,10 @@ export class ActionPlanner {
     let unsupportedTransition = false;
 
     while (open.length) {
-      if (expanded++ >= this.maxExpansions) return { ...base, expanded, status: 'BUDGET_EXHAUSTED', reason: `expansion-budget:${this.maxExpansions}` };
+      // The cap bounds real expansions: no node is expanded past it, and the reported
+      // `expanded` never exceeds the configured maximum.
+      if (expanded >= this.maxExpansions) return { ...base, expanded, status: 'BUDGET_EXHAUSTED', reason: `expansion-budget:${this.maxExpansions}` };
+      expanded += 1;
       // Small deterministic priority queue: local maps are bounded, insertion sort keeps A* stable.
       open.sort((a, b) => a.priority - b.priority || a.cost - b.cost || blockKey(a.at).localeCompare(blockKey(b.at)));
       const node = open.shift()!;

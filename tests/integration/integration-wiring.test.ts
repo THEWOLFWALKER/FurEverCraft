@@ -47,23 +47,6 @@ const openRuntimes: Array<{ close(): void }> = [];
 afterEach(() => { while (openRuntimes.length) openRuntimes.pop()!.close(); });
 function track<T extends { close(): void }>(runtime: T): T { openRuntimes.push(runtime); return runtime; }
 
-/** Delegating adapter that yields a macrotask so a pause can land mid-navigation. */
-class SlowAdapter implements BodyAdapter {
-  readonly context = context;
-  readonly capabilities;
-  readonly source = 'simulated' as const;
-  constructor(readonly inner: SimulatedBodyAdapter) { this.capabilities = inner.capabilities; }
-  get clock() { return this.inner.clock; }
-  peek(): WorldObservation { return this.inner.peek(); }
-  async observe(): Promise<WorldObservation> { await new Promise(resolve => setTimeout(resolve, 0)); return this.inner.observe(); }
-  submit(plan: Parameters<BodyAdapter['submit']>[0]) { return this.inner.submit(plan); }
-  release(owner: string) { return this.inner.release(owner); }
-  advance(ticks: number) { this.inner.advance(ticks); }
-  findBlock(block: string) { return this.inner.findBlock(block); }
-  digBlock(pos: Parameters<NonNullable<BodyAdapter['digBlock']>>[0], block: string) { return this.inner.digBlock!(pos, block); }
-  findPlace(placeId: string) { return this.inner.findPlace(placeId); }
-}
-
 class RecordingTransport implements HttpTransport {
   readonly requests: Array<{ url: string; body: unknown; headers: Record<string, string> }> = [];
   private readonly responses: unknown[];
@@ -193,7 +176,7 @@ describe('production integration: 3D tool → executor → skill → Motor → s
 
   it('rejects a stale observation before dispatching input', async () => {
     const { clock, body, adapter } = make3D();
-    adapter.setObservationOverride({ observationLagMs: 1_500 });
+    clock.advance(2_000); // The unchanged observed frame really has aged.
     const bridge = new FakeClientBridge(16, { context });
     const runtime = track(createRuntime({ profile: 'simulated', bridge, clock, bodyAdapter: adapter }));
     const before = body.currentPose;
@@ -207,8 +190,9 @@ describe('production integration: 3D tool → executor → skill → Motor → s
   it('pause releases held input and stops the skill through the real scheduler/lifecycle', async () => {
     const { clock, body, adapter } = make3D({ start: { x: 0.5, z: 0.5 } });
     const bridge = new FakeClientBridge(16, { context });
-    const slow = new SlowAdapter(adapter);
-    const runtime = track(createRuntime({ profile: 'simulated', bridge, clock, bodyAdapter: slow }));
+    const observe = adapter.observe.bind(adapter);
+    adapter.observe = async options => { await new Promise(resolve => setTimeout(resolve, 0)); return observe(options); };
+    const runtime = track(createRuntime({ profile: 'simulated', bridge, clock, bodyAdapter: adapter }));
     const generationBefore = runtime.lifecycle.generationValue;
     expect(runtime.scheduler.pausedValue).toBe(false);
 
@@ -373,19 +357,13 @@ describe('production integration: 3D tool → executor → skill → Motor → s
   it('does not confirm a 3D dig without collection evidence', async () => {
     const { clock, world, adapter } = make3D();
     world.setBlock({ x: 1, y: 0, z: 3 }, 'full_cube', 'coal_ore');
-    const noDrop: BodyAdapter = {
-      context: adapter.context, capabilities: adapter.capabilities, source: adapter.source, clock: adapter.clock,
-      inventory: adapter.inventory,
-      observe: () => adapter.observe(), peek: () => adapter.peek(), advance: ticks => adapter.advance!(ticks),
-      submit: plan => adapter.submit(plan), release: owner => adapter.release(owner),
-      findBlock: block => adapter.findBlock!(block), findPlace: placeId => adapter.findPlace!(placeId),
-      digBlock: async (pos, block) => {
-        const result = await adapter.digBlock!(pos, block);
-        // The block disappears, but this body has no evidence that it received the item.
-        return { ...result, collected: 0, items: [] };
-      },
+    const dig = adapter.digBlock.bind(adapter);
+    adapter.digBlock = async (...args) => {
+      const result = await dig(...args);
+      // The block disappears, but the receipt contains no pickup evidence.
+      return { ...result, collected: 0, items: [] };
     };
-    const runtime = track(createRuntime({ profile: 'simulated', bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: noDrop }));
+    const runtime = track(createRuntime({ profile: 'simulated', bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
     const result = await runtime.router.invoke({ id: 'gather-no-drop', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'coal_ore' }) });
     expect(result.ok).toBe(false);
     expect(result.result).toMatchObject({ outcome: 'partial', reason: 'collection-not-observed' });

@@ -5,6 +5,7 @@ import { ActionPlanner, JUMP_MAX_RISE } from '../../src/motor/action-graph.js';
 import { MotionController } from '../../src/motor/controller.js';
 import { ProgressController } from '../../src/motor/progress.js';
 import { resolveTarget3D, isReal3DObservation, NavigationTarget3DSchema, type BodyAdapter, type WorldObservation } from '../../src/motor/contracts.js';
+import { registerObservationProducer } from '../../src/motor/observation-authority.js';
 import { poseBlock } from '../../src/motor/route.js';
 import { SimulatedBody, SIMULATOR_ASSUMPTIONS } from '../../src/fixtures/simulated-body.js';
 import { SimulatedBodyAdapter, Legacy2DBodyAdapter } from '../../src/fixtures/body-adapter.js';
@@ -100,7 +101,7 @@ describe('P10 3D body contract migration', () => {
     const result = await controller.run({ target: { x: 1, y: 0, z: 1 }, leaseId: 'l', ownerToken: 'o' });
     expect(result.status).toBe('failed');
     expect(result.reason).toBe('legacy-observation-not-3d');
-    expect(result.pose).not.toBeNull();
+    expect(result.pose).toBeNull(); // Do not publish legacy coordinates as 3D evidence.
   });
 
   it('reports non-zero z and dimension in observations and route evidence', async () => {
@@ -220,14 +221,9 @@ describe('P11 navigation → Motor → sink chain', () => {
 
   it('reports released=false when the sink rejects release', async () => {
     const { adapter, clock } = makeHarness();
-    const rejecting: BodyAdapter = {
-      context: adapter.context, capabilities: adapter.capabilities, source: 'simulated', clock: adapter.clock,
-      observe: () => adapter.observe(),
-      advance: ticks => adapter.advance!(ticks),
-      submit: plan => adapter.submit(plan),
-      release: async () => { throw new Error('release-failed'); },
-    };
-    const result = await navigateToBody(rejecting, clock, { x: 1, y: 0, z: 0 }, navOptions());
+    adapter.release = async () => { throw new Error('release-failed'); };
+    const result = await navigateToBody(adapter, clock, { x: 1, y: 0, z: 0 }, navOptions());
+    expect(adapter.counters.accepted).toBeGreaterThan(0);
     expect(result.released).toBe(false);
   });
 
@@ -281,7 +277,7 @@ describe('P11 navigation → Motor → sink chain', () => {
 describe('P12 realtime control and recovery', () => {
   it('rejects stale observations and releases the lease before any input', async () => {
     const { adapter, clock } = makeHarness();
-    adapter.setObservationOverride({ observationLagMs: 1_500 });
+    clock.advance(1_500);
     let revoked: string | undefined;
     const result = await navigateToBody(adapter, clock, { x: 2, y: 0, z: 0 }, navOptions({ onLeaseRevoke: (reason: string) => { revoked = reason; } }));
     expect(result.status).toBe('failed');
@@ -298,6 +294,7 @@ describe('P12 realtime control and recovery', () => {
     expect(gapped.status).toBe('failed');
     expect(gapped.reason).toBe('observation-gap');
 
+    adapter.setObservationOverride(undefined);
     let observeCount = 0;
     const wrongDimension: BodyAdapter = {
       context: adapter.context,
@@ -330,15 +327,18 @@ describe('P12 realtime control and recovery', () => {
 
   it('inserts an obstacle and replans around it without teleporting', async () => {
     const { adapter, body, world, clock } = makeHarness();
-    let calls = 0;
-    const result = await navigateToBody(adapter, clock, { x: 3, y: 0, z: 0 }, navOptions({
-      watch: () => {
-        calls += 1;
-        // Insert while the body is on its way east; the next fresh observation must see it.
-        if (calls === 14) world.setBlock({ x: 2, y: 0, z: 0 }, 'full_cube', 'stone');
-        return undefined;
-      },
-    }));
+    let inserted = false;
+    const submit = adapter.submit.bind(adapter);
+    adapter.submit = async (plan, dispatch) => {
+      const receipt = await submit(plan, dispatch);
+      if (!inserted && receipt.accepted && plan.intent.kind === 'walk') {
+        inserted = true;
+        world.setBlock({ x: 2, y: 0, z: 0 }, 'full_cube', 'stone');
+      }
+      return receipt;
+    };
+    const result = await navigateToBody(adapter, clock, { x: 3, y: 0, z: 0 }, navOptions());
+    expect(inserted).toBe(true);
     expect(result.status).toBe('confirmed');
     expect(result.replans).toBeGreaterThan(0);
     expect(result.temporaryFailures.length).toBeGreaterThan(0);
@@ -366,15 +366,10 @@ describe('P12 realtime control and recovery', () => {
   it('releases held input immediately on pause, disconnect and focus loss', async () => {
     for (const reason of ['paused', 'disconnected', 'focus-lost'] as const) {
       const { adapter, body, clock } = makeHarness();
-      let calls = 0;
       const result = await navigateToBody(adapter, clock, { x: 5, y: 0, z: 5 }, navOptions({
-        watch: () => {
-          calls += 1;
-          if (calls !== 5) return undefined;
-          return reason;
-        },
+        watch: () => body.ownerToken ? reason : undefined,
       }));
-      expect(result.status).toBe(reason === 'paused' ? 'canceled' : 'failed');
+      expect(result.outcome).toBe(reason === 'paused' ? 'canceled' : 'ambiguous');
       expect(result.reason).toBe(reason);
       expect(result.released).toBe(true);
       expect(adapter.counters.releases).toBeGreaterThan(0);
@@ -399,25 +394,16 @@ describe('P12 realtime control and recovery', () => {
       const { adapter, body, clock } = makeHarness();
       let controller: MotionController;
       let accepted = 0;
-      const hooked: BodyAdapter = {
-        context: adapter.context,
-        capabilities: adapter.capabilities,
-        source: 'simulated',
-        observe: () => adapter.observe(),
-        advance: ticks => adapter.advance!(ticks),
-        release: owner => adapter.release(owner),
-        submit: async plan => {
-          const receipt = await adapter.submit(plan);
-          if (receipt.accepted && plan.intent.kind !== 'stop') {
-            accepted += 1;
-            if (accepted === 2) controller[method]();
-          }
-          return receipt;
-        },
+      const submit = adapter.submit.bind(adapter);
+      adapter.submit = async (plan, dispatch) => {
+        const receipt = await submit(plan, dispatch);
+        if (receipt.accepted && plan.intent.kind !== 'stop' && ++accepted === 2) controller[method]();
+        return receipt;
       };
-      controller = new MotionController(hooked, clock, {});
+      controller = new MotionController(adapter, clock, {});
       const result = await controller.run({ target: { x: 5, y: 0, z: 5 }, leaseId: 'l', ownerToken: 'o' });
-      expect(result.status).toBe(status);
+      expect(accepted).toBe(2);
+      expect(result.outcome).toBe(status === 'canceled' ? 'canceled' : 'ambiguous');
       expect(result.reason).toBe(reason);
       expect(adapter.counters.releases).toBeGreaterThan(0);
       expect(body.ownerToken).toBeUndefined();
@@ -428,7 +414,7 @@ describe('P12 realtime control and recovery', () => {
   it('enforces a hard control tick budget instead of retrying forever', async () => {
     const { adapter, clock } = makeHarness();
     const result = await navigateToBody(adapter, clock, { x: 8, y: 0, z: 8 }, navOptions({ budget: { maxTicks: 5 } }));
-    expect(result.status).toBe('failed');
+    expect(result.outcome).toBe('ambiguous');
     expect(result.reasonCode).toBe('control-budget-exhausted');
     expect(result.ticks).toBeLessThanOrEqual(6);
   });
@@ -442,14 +428,18 @@ describe('P12 realtime control and recovery', () => {
       ['2,-1,0', { pos: { x: 2, y: -1, z: 0 }, cell: 'blocked' as const, shape: 'full_cube' as const, revision: '1' }],
     ]);
     const clock = new ManualClock();
+    const frame = (): WorldObservation => ({ context, dimension: context.dimension, revision: '1', observedAt: clock.now(), pose, velocity: { x: 0, y: -0.1, z: 0 }, supported, freshness: 'current', gap: false, source: 'simulated', threeDimensional: true, coordinateMapping: 'world-xyz', cells, worldRevision: '1' });
     const adapter: BodyAdapter = {
       context, capabilities: { threeDimensional: true, turn: true, walk: true, stop: true, jump: 'none', jumpMaxRise: 0, stepUp: false, controlledDrop: false },
       source: 'simulated', clock,
-      observe: async () => ({ context, dimension: context.dimension, revision: '1', observedAt: clock.now(), pose, velocity: { x: 0, y: -0.1, z: 0 }, supported, freshness: 'current', gap: false, source: 'simulated', threeDimensional: true, coordinateMapping: 'world-xyz', cells, worldRevision: '1' }),
+      observe: async () => peek(),
+      peek: () => peek(),
       submit: async plan => ({ commandId: plan.commandId, accepted: true, observedRevision: '1' }),
       release: async () => undefined,
       advance: () => undefined,
     };
+    const producer = registerObservationProducer(adapter, clock, 'simulated');
+    const peek = () => producer.sample(producer.bind(adapter), frame());
     const falling = await navigateToBody(adapter, clock, { x: 2, y: 0, z: 0 }, navOptions({ budget: { maxTicks: 20 } }));
     expect(falling.status).toBe('failed');
     expect(falling.reason).toBe('unstable-start-budget-exhausted');
@@ -467,16 +457,21 @@ describe('P12 realtime control and recovery', () => {
       ['2,1,0', { pos: { x: 2, y: 1, z: 0 }, cell: 'free' as const, shape: 'air' as const, revision: '1' }],
       ['2,-1,0', { pos: { x: 2, y: -1, z: 0 }, cell: 'blocked' as const, shape: 'full_cube' as const, revision: '1' }],
     ]);
+    for (const y of [0, 1]) cells.set(`1,${y},0`, { pos: { x: 1, y, z: 0 }, cell: 'free', shape: 'air', revision: '1' });
+    const frame = (): WorldObservation => ({ context, dimension: context.dimension, revision: '1', observedAt: clock.now(), pose, velocity: { x: 0, y: 0, z: 0 }, supported: true, support: 'supported', freshness: 'current', gap: false, source: 'simulated', threeDimensional: true, coordinateMapping: 'world-xyz', cells, worldRevision: '1' });
     const adapter: BodyAdapter = {
       context, capabilities: { threeDimensional: true, turn: true, walk: true, stop: true, jump: 'none', jumpMaxRise: 0, stepUp: false, controlledDrop: false },
       source: 'simulated', clock,
-      observe: async () => ({ context, dimension: context.dimension, revision: '1', observedAt: clock.now(), pose, velocity: { x: 0, y: 0, z: 0 }, supported: true, support: 'supported', freshness: 'current', gap: false, source: 'simulated', threeDimensional: true, coordinateMapping: 'world-xyz', cells, worldRevision: '1' }),
+      observe: async () => peek(),
+      peek: () => peek(),
       submit: async plan => ({ commandId: plan.commandId, accepted: true, observedRevision: '1' }),
       release: async () => undefined,
       // The body never moves, so the bounded local final approach cannot close
       // the gap: the same block must stay partial instead of being confirmed.
       advance: () => undefined,
     };
+    const producer = registerObservationProducer(adapter, clock, 'simulated');
+    const peek = () => producer.sample(producer.bind(adapter), frame());
     const result = await navigateToBody(adapter, clock, { x: 2, y: 0, z: 0 }, navOptions());
     expect(result.status).toBe('partial');
     expect(result.outcome).toBe('partial');
@@ -484,6 +479,7 @@ describe('P12 realtime control and recovery', () => {
     expect(result.reasonCode).toBe('arrival-tolerance-not-met');
     expect(result.replans).toBe(0);
   });
+
 
   it('bounds retries against an unreachable target and records temporary failures', async () => {
     const second = makeHarness();

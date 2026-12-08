@@ -15,6 +15,7 @@ import { registerTargetLifecycleCandidate } from '../compat/target-lifecycle.js'
 import { createRuntime } from '../execution/factory.js';
 import { SystemClock } from '../contracts/index.js';
 import type { BodyAdapter, MotionPlan } from '../motor/contracts.js';
+import { registerObservationProducer } from '../motor/observation-authority.js';
 import type { Pose3D } from '../motor/types.js';
 import { createWindowsMotionSink } from '../bridge/windows/motion-sink.js';
 import type { ModelProvider } from '../providers/scripted/index.js';
@@ -135,6 +136,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     active = false;
     pulse?.abort();
     projection?.invalidate();
+    producer.retire();
     const context = { ...bridge.context };
     void motionSink.releaseAll().then(() => {
       runtime.session.events.publish('fixture.input-released', { reason }, true, context);
@@ -183,8 +185,10 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
   const helper = new WindowsHelperDriver(transport, true);
   const peek = () => {
     if (!active || !projection) throw new Error('fixture-observation-unavailable');
-    // The fixture simulates a client driven by the fake sink. Its wire evidence remains synthetic.
-    return { ...projection.peek(), source: 'simulated' as const };
+    // A private fixture producer binds to the exact observer instance, not frame metadata.
+    // Its wire slot updates are not complete inventory, even in this simulation.
+    const binding = producer.bind(projection);
+    return producer.sample(binding, { ...projection.peek(), source: 'simulated' });
   };
   const motionSink = createWindowsMotionSink({ driver: helper, clock, peek, authority: () => service.status().control,
     calibration: { forward: '87', backward: '83', left: '65', right: '68', mouseCountsPerDegree: 1, maxTurnCounts: 180 } });
@@ -214,6 +218,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       if (before === undefined) return refused;
       const tx = upstream!;
       const rx = client!;
+      options?.beforeDispatch?.();
       const receipt = await helper.click('left', commandId, Date.now() + 100, control.generation);
       if ((receipt as { accepted?: boolean } | undefined)?.accepted !== true) return { ...refused, ambiguous: true };
       if (!active || sample.context.connectionEpoch !== bridge.context.connectionEpoch || options?.signal?.aborted) {
@@ -224,6 +229,13 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       serverCount++;
       await transfer(tx, rx, join([oreUpdate(false), inventoryUpdate(serverCount)]), options?.signal);
       await waitFor(() => !active || projection?.playerSlotCount(0) === before + 1, options?.signal);
+      // Require a new actual pose sample after the update; reading the projection
+      // or receiving a slot/voxel update does not refresh its pose timestamp.
+      if (active && sample.context.connectionEpoch === bridge.context.connectionEpoch) {
+        const previous = peek().observedAt;
+        await transfer(rx, tx, position(pose, 'motion'), options?.signal);
+        await waitFor(() => !active || peek().observedAt > previous, options?.signal);
+      }
       if (!active || sample.context.connectionEpoch !== bridge.context.connectionEpoch) return { ...refused, ambiguous: true };
       return { accepted: true, collected: 1, items: ['stone'], commandId };
     },
@@ -290,6 +302,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
       return result(active, active ? undefined : 'fixture-link-lost');
     },
   };
+  const producer = registerObservationProducer(body, clock, 'simulated');
 
   function disconnect(): Promise<void> {
     if (disconnecting) return disconnecting;
@@ -301,6 +314,7 @@ export function createLoopbackPlayer(db: string, options: { disconnectOnWalk?: n
     active = false;
     pulse?.abort();
     projection?.invalidate();
+    producer.retire();
     projection = undefined;
     sessionId = undefined;
     observedChat = undefined;

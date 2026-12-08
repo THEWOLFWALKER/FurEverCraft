@@ -3,7 +3,7 @@ import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import { matchesBridgeScope } from '../bridge/capabilities.js';
 import type { MemoryService, MemoryScope } from '../autonomous/memory.js';
 import type { SQLiteStore } from '../persistence/store.js';
-import { getAttachedBodyAdapter, matchesBodyObservation } from '../motor/contracts.js';
+import { getAttachedBodyAdapter, currentBodyObservation } from '../motor/contracts.js';
 import { leaseContextEpoch } from '../execution/runtime.js';
 import { redact } from '../diagnostics/redaction.js';
 
@@ -42,7 +42,7 @@ export function createModelContextProvider(
         const body = getAttachedBodyAdapter(bridge);
         if (!body) return bridge.snapshot();
         const sample = body.peek?.();
-        return sample && matchesBodyObservation(sample, body, bridge.context) ? sample : undefined;
+        return sample && currentBodyObservation(sample, body, bridge.context) ? sample : undefined;
       }
       const scope = currentScope();
       const history = memory.queryPlaces({ scope, limit: 4 });

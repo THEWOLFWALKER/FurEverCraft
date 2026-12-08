@@ -6,7 +6,7 @@ import type { BodyContext } from '../contracts/index.js';
 import { canonicalScopeKey, resolveStableScope } from '../contracts/context.js';
 import { redact } from '../diagnostics/redaction.js';
 import { collectDoctorReport, type DoctorOptions, type DoctorReport } from '../diagnostics/doctor.js';
-import { bodyStateFromObservation, legacyBodyStateView, matchesBodyObservation, type BodyStateView, type WorldObservation } from '../motor/contracts.js';
+import { bodyStateFromObservation, legacyBodyStateView, currentBodyObservation, observationInventory, planarInventory, type BodyStateView, type WorldObservation } from '../motor/contracts.js';
 import { ProviderTurnIncomplete } from '../providers/session.js';
 import { CheckpointTurnIncomplete } from '../agent/router.js';
 import { restoreCheckpoint } from '../providers/checkpoint.js';
@@ -121,7 +121,7 @@ export class ControlService {
     const adapter = this.runtime.bodyAdapter;
     try {
       const sample = adapter?.peek?.();
-      if (adapter && sample && matchesBodyObservation(sample, adapter, this.runtime.bridge.context)) return sample;
+      if (adapter && sample && currentBodyObservation(sample, adapter, this.runtime.bridge.context, true)) return sample;
     } catch { /* Observation is unavailable. */ }
     return undefined;
   }
@@ -176,6 +176,10 @@ export class ControlService {
     const body = this.bodyState(snapshot, observed);
     if (adapter) {
       const cells = observed?.cells;
+      // Inventory is only the frame's own frozen sample, and it is announced as unavailable
+      // (an omitted field) when the frame is not current or has no complete sample.
+      const sample = observed ? observationInventory(observed) : undefined;
+      const inventory = sample?.status === 'complete' ? sample.count : undefined;
       return {
         ...base,
         body,
@@ -184,8 +188,9 @@ export class ControlService {
         // legacy planar map. The web shows an explicit empty/unknown map instead.
         context: { ...this.runtime.bridge.context },
         position: undefined,
-        inventory: observed?.freshness === 'current' && !observed.gap
-          && typeof adapter.inventory === 'number' && Number.isInteger(adapter.inventory) && adapter.inventory >= 0 ? adapter.inventory : undefined,
+        // The unversioned adapter getter is never read here: it can move between reads
+        // of one frame, so it is not evidence for this frame's inventory.
+        inventory,
         ui: undefined,
         observation: {
           source: adapter.source,
@@ -215,7 +220,7 @@ export class ControlService {
       state: this.stopping ? 'closing' : this.paused ? 'paused' : this.runtime.session.state,
       context: { ...this.runtime.bridge.context, cells: snapshot.cells },
       position: snapshot.position,
-      inventory: snapshot.inventory,
+      inventory: planarInventory(snapshot, this.runtime.bridge.context),
       ui: snapshot.ui,
       observation: {
         source: snapshot.source,

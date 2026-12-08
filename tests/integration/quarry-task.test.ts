@@ -26,10 +26,12 @@ class NoPickupAdapter extends SimulatedBodyAdapter {
     super(body, fixtureWorld, clock, { tickMs: 20, observationRadius: 16 });
   }
 
-  override async digBlock(...[pos, block]: Parameters<SimulatedBodyAdapter['digBlock']>) {
+  override async digBlock(...[pos, block, options]: Parameters<SimulatedBodyAdapter['digBlock']>) {
     const cell = this.fixtureWorld.get(pos);
     if (cell.cell !== 'blocked' || cell.block !== block) throw new Error('fixture expected a matching blocked dig target');
+    options?.beforeDispatch?.();
     this.fixtureWorld.setAir(pos);
+    this.advance(1); // A real successor tick, with no inventory gain.
     return { accepted: true, collected: 0, items: [], commandId: 'fixture-dig-without-pickup' };
   }
 }

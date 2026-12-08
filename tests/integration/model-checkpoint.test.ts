@@ -16,6 +16,12 @@ import { createControlServer } from ${JSON.stringify(new URL('../../dist/server/
 const [db, sink, stage, hash, mode, originalId] = process.argv.slice(1);
 const original = {requestId:'original', command:'message', payload:{text:'private-user-sentinel',goalId:'checkpoint-goal',goalRevision:1,checkpoint:true}};
 class Body extends FakeClientBridge {
+  snapshot(...args) {
+    const sample = super.snapshot(...args);
+    return stage==='B' && mode==='unknown-inventory'
+      ? {...sample, inventory:987654321, fields:{...sample.fields, inventory:{...sample.fields.inventory, available:false, freshness:'unknown'}}}
+      : sample;
+  }
   place(x,y) { appendFileSync(sink, x+','+y+'\\n',{flush:true}); const result=super.place(x,y); if (mode==='half-pair') process.exit(73); return mode==='ambiguous' ? {...result, ambiguous:true} : result; }
   releaseOwnedInputs() { appendFileSync(sink, 'released\\n',{flush:true}); return {released:true}; }
   async shutdown() {}
@@ -254,6 +260,22 @@ it('uses paired safe history in a new Node process, never re-dispatching a confi
       expect(readFileSync(db).includes(sentinel)).toBe(false);
     }
     expect(sink).toBe('0,1\n');
+  });
+}, 15_000);
+
+it('does not turn an unavailable fresh read into a count during cross-process v1 continuation', () => {
+  scenario('unknown-inventory', (a, b, sink, db) => {
+    expect(a.result.receipt).toMatchObject({ state: 'unknown', result: { resumeEligible: true } });
+    expect(b.result.resumed).toMatchObject({ state: 'terminal' });
+    expect(b.count).toBe(2);
+    const messages = b.messages[1];
+    const tools = messages.filter((message: { role: string }) => message.role === 'tool');
+    expect(tools[0].content).toBe('{"status":"confirmed"}'); // valid paired old write history
+    expect(JSON.parse(tools.at(-1).content)).toMatchObject({ ok: false, error: 'inventory-unavailable' });
+    expect(JSON.parse(tools.at(-1).content)).not.toHaveProperty('result');
+    expect(JSON.stringify(messages)).not.toMatch(/"count"|987654321/);
+    expect(readFileSync(db).includes('987654321')).toBe(false);
+    expect(sink).toBe('0,1\n'); // no second write was dispatched
   });
 }, 15_000);
 

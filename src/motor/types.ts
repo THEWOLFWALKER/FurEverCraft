@@ -85,7 +85,16 @@ export type NavRoute = {
  */
 export type InputPlan3D = InputPlan & { ownerToken: string; deadline: number; snapshotRevision: string; heldSet: readonly string[]; delta: { forward?: number; strafe?: number; yaw?: number; jump?: boolean } };
 export type InputReceipt = { commandId: string; accepted: boolean; reason?: string; observedRevision: string };
-export type BodyObservation = { context: BodyContext; pose: Pose3D; velocity: Vec3; supported: boolean; revision: string; source: 'simulated' | 'observed-server' | 'legacy-simulated'; gap: boolean };
+export type BodyObservation = {
+  context: BodyContext; pose: Pose3D; velocity: Vec3; supported: boolean; revision: string;
+  source: 'simulated' | 'observed-server' | 'legacy-simulated'; gap: boolean;
+  /**
+   * Inventory state sampled with this frame. Absent means the body has no
+   * inventory evidence; it is never an empty inventory. The count is the
+   * body's own item count and is not an unversioned adapter getter.
+   */
+  inventory?: { count: number; revision: string };
+};
 export type BodyCorrection = { pose: Pose3D; reason: string; revision: string };
 export type BodyReader = { read(): BodyObservation };
 export type InputGateway = { submit(plan: InputPlan3D): InputReceipt; release(ownerToken: string): void };
@@ -94,4 +103,4 @@ export type InputGateway = { submit(plan: InputPlan3D): InputReceipt; release(ow
 export type MotorDeps = { context: BodyContext; clock: Clock; reader: BodyReader; input: InputGateway };
 
 /** Asynchronous 3D contract deps used by the closed-loop controller. */
-export type MotorAsyncDeps = { context: BodyContext; clock: Clock; body: import('./contracts.js').BodyAdapter; leaseId: string; ownerToken: string; onDispatch?: () => void };
+export type MotorAsyncDeps = { context: BodyContext; clock: Clock; body: import('./contracts.js').BodyAdapter; leaseId: string; ownerToken: string; onDispatch?: () => void; deadline?: number; signal?: AbortSignal; dispatchSample?: (observation: import('./contracts.js').WorldObservation) => void; authorizeDispatch?: (observation: import('./contracts.js').WorldObservation) => void };

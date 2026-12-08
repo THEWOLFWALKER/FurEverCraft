@@ -3,7 +3,8 @@ import type { GeometryPhysicsPort, ProtocolFrame, PacketDecodeResult } from '../
 import type { ResolvedBundle } from '../../compat/registry.js';
 import type { BodyContext, Clock } from '../../contracts/index.js';
 import type { BodyAdapter, MotionPlan, ObserveOptions, ObservedCell, WorldObservation } from '../../motor/contracts.js';
-import { normalizeYaw, worldFromObservation } from '../../motor/route.js';
+import { normalizeYaw, worldFromObservationCells } from '../../motor/route.js';
+import { registerObservationProducer } from '../../motor/observation-authority.js';
 import { blockKey } from '../../motor/geometry.js';
 import type { Pose3D, Vec3 } from '../../motor/types.js';
 import type { DecodedFrame } from '../observer/framing.js';
@@ -82,6 +83,8 @@ export class ProtocolBodyProjection implements BodyAdapter {
   private pending?: PoseAnchor;
   private anchor?: PoseAnchor & { observedAt: number; evidence: NonNullable<WorldObservation['poseEvidence']> };
   private revision = 0n;
+  private worldRevision = 0n;
+  readonly #diagnosticProducer?: ReturnType<typeof registerObservationProducer>;
   private retired = false;
   private dead = false;
   private dimensionLayout?: DimensionLayout;
@@ -93,6 +96,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
     this.context = Object.freeze({ ...options.context });
     this.source = options.synthetic ? 'synthetic' : 'observed-server';
     this.clock = options.clock;
+    if (options.synthetic) this.#diagnosticProducer = registerObservationProducer(this, this.clock, 'synthetic');
     this.maxCells = options.maxCells ?? 8192;
     this.maxPoseAgeMs = options.maxPoseAgeMs ?? 1000;
     this.continuousClientFeedback = options.synthetic ? options.syntheticContinuousMotion === true
@@ -186,6 +190,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
   /** A byte gap or lifecycle boundary requires a new bound scope before projecting again. */
   invalidate(): void {
     this.retired = true;
+    this.#diagnosticProducer?.retire();
     this.clearWorld();
   }
 
@@ -196,6 +201,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
     this.volumeOrigin = undefined;
     this.playerSlots.clear();
     this.revision++;
+    this.worldRevision++;
   }
 
   playerSlotCount(slot: number): number | undefined { return this.playerSlots.get(slot); }
@@ -297,6 +303,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
         const parsed = delta.safeParse(payload);
         if (!parsed.success) return false;
         this.revision++;
+        this.worldRevision++;
         for (const { stateId, ...pos } of parsed.data.cells) {
           const layout = this.dimensionLayout;
           const key = `${Math.floor(pos.x / 16)},${Math.floor(pos.z / 16)}`;
@@ -309,6 +316,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
       case 'blocks.unload': {
         const parsed = chunk.safeParse(payload);
         if (!parsed.success) return false;
+        this.worldRevision++;
         this.clearColumn(parsed.data.x, parsed.data.z);
         this.columns.delete(`${parsed.data.x},${parsed.data.z}`);
         this.revision++;
@@ -322,6 +330,7 @@ export class ProtocolBodyProjection implements BodyAdapter {
         const key = `${x},${z}`;
         this.columns.delete(key);
         this.revision++;
+        this.worldRevision++;
         const layout = this.dimensionLayout;
         const origin = (this.anchor ?? this.pending)?.pose;
         if (!layout || sections.length !== layout.sectionCount) return true;
@@ -402,12 +411,15 @@ export class ProtocolBodyProjection implements BodyAdapter {
     if (!anchor || this.retired) throw new Error('body-pose-unavailable');
     const age = this.clock.now() - anchor.observedAt;
     const observation: WorldObservation = {
-      context: this.context, dimension: this.context.dimension, revision: String(this.revision), observedAt: anchor.observedAt,
+      context: { ...this.context }, bindingGeneration: this.context.connectionEpoch,
+      dimension: this.context.dimension, revision: String(this.revision), observedAt: anchor.observedAt,
       poseEvidence: anchor.evidence,
       pose: { ...anchor.pose }, velocity: { ...anchor.velocity }, supported: false, support: 'unknown',
       freshness: age >= 0 && age <= this.maxPoseAgeMs ? 'current' : 'stale', gap: false,
       source: this.source, threeDimensional: true, coordinateMapping: 'world-xyz',
       cells: new Map([...this.cells].map(([key, cell]) => [key, { ...cell, pos: { ...cell.pos } }])),
+      worldRevision: String(this.worldRevision),
+      inventoryEvidence: { evidence: 'missing', reason: 'inventory-complete-baseline-unavailable' },
     };
     const nearFeet = new Map<string, ObservedCell>();
     const { x, y, z } = anchor.pose;
@@ -420,10 +432,12 @@ export class ProtocolBodyProjection implements BodyAdapter {
         }
       }
     }
-    const support = worldFromObservation({ ...observation, cells: nearFeet }).supportAtFeet(observation.pose).status;
+    // Geometry only: this projection may be the explicitly synthetic candidate replay, which is
+    // never a planner authority. The strict conversion stays in the control path.
+    const support = worldFromObservationCells({ ...observation, cells: nearFeet }).supportAtFeet(observation.pose).status;
     observation.support = support === 'blocked' ? 'supported' : support === 'clear' ? 'unsupported' : 'unknown';
     observation.supported = observation.support === 'supported';
-    return observation;
+    return this.#diagnosticProducer?.sample(this.#diagnosticProducer.bind(this), observation) ?? observation;
   }
 
   async observe(options?: ObserveOptions): Promise<WorldObservation> {

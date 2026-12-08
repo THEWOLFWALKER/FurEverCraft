@@ -170,16 +170,8 @@ describe('P23 Motor stall and disconnect', () => {
   it('bounds a stall, releases input, and keeps a disconnected route from reviving its lease', async () => {
     const stalled = makeBody();
     // The frozen adapter accepts input but never advances the body: a genuine no-progress stall.
-    const frozen: BodyAdapter = {
-      context: stalled.adapter.context,
-      capabilities: stalled.adapter.capabilities,
-      source: 'simulated',
-      observe: () => stalled.adapter.observe(),
-      submit: plan => stalled.adapter.submit(plan),
-      release: owner => stalled.adapter.release(owner),
-      advance: () => undefined,
-    };
-    const stalledController = new MotionController(frozen, stalled.clock, {
+    stalled.adapter.advance = () => undefined;
+    const stalledController = new MotionController(stalled.adapter, stalled.clock, {
       budget: { maxTicks: 60, maxTicksPerStep: 8, stallTicks: 3, maxReplans: 1, maxWallClockMs: 60_000, observationMaxAgeMs: 500, yawToleranceDegrees: 8 },
     });
     const stalledResult = await stalledController.run({ target: { x: 3, y: 0, z: 0 }, leaseId: 'stall-lease', ownerToken: 'stall-owner' });
@@ -197,31 +189,24 @@ describe('P23 Motor stall and disconnect', () => {
     let advances = 0;
     let submittedAfterRelease = 0;
     let released = false;
-    const hooked: BodyAdapter = {
-      context: disconnected.adapter.context,
-      capabilities: disconnected.adapter.capabilities,
-      source: 'simulated',
-      observe: () => disconnected.adapter.observe(),
-      advance: ticks => {
-        disconnected.adapter.advance(ticks);
-        advances += 1;
-        if (advances === 1) controller.onDisconnect();
-      },
-      submit: async plan => {
-        // A terminal stop may follow release as the safety action; no motion input may.
-        if (released && plan.intent.kind !== 'stop') submittedAfterRelease += 1;
-        return disconnected.adapter.submit(plan);
-      },
-      release: async owner => {
-        released = true;
-        await disconnected.adapter.release(owner);
-      },
+    const { adapter } = disconnected;
+    const advance = adapter.advance.bind(adapter);
+    const submit = adapter.submit.bind(adapter);
+    const release = adapter.release.bind(adapter);
+    adapter.advance = ticks => {
+      advance(ticks);
+      if (++advances === 1) controller.onDisconnect();
     };
-    controller = new MotionController(hooked, disconnected.clock, {
+    adapter.submit = async (plan, dispatch) => {
+      if (released && plan.intent.kind !== 'stop') submittedAfterRelease += 1;
+      return submit(plan, dispatch);
+    };
+    adapter.release = async owner => { released = true; await release(owner); };
+    controller = new MotionController(adapter, disconnected.clock, {
       budget: { maxTicks: 60, maxTicksPerStep: 40, stallTicks: 8, maxReplans: 2, maxWallClockMs: 60_000, observationMaxAgeMs: 500, yawToleranceDegrees: 8 },
     });
     const disconnectedResult = await controller.run({ target: { x: 4, y: 0, z: 0 }, leaseId: 'old-lease', ownerToken: 'old-owner' });
-    expect(disconnectedResult.status).toBe('failed');
+    expect(disconnectedResult.outcome).toBe('ambiguous');
     expect(disconnectedResult.reason).toBe('disconnected');
     expect(disconnectedResult.released).toBe(true);
     expect(disconnected.body.ownerToken).toBeUndefined();

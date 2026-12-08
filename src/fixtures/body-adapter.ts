@@ -1,14 +1,26 @@
 import { nextId, type BodyContext, type Clock, type InputPlan, type WorldSnapshot } from '../contracts/index.js';
-import type { BodyAdapter, BodyCapabilities, GatherResult, MotionPlan, ObserveOptions, WorldObservation } from '../motor/contracts.js';
+import type { BodyAdapter, BodyCapabilities, GatherResult, InventoryObservation, MotionPlan, ObserveOptions, WorldObservation } from '../motor/contracts.js';
 import { LEGACY_2D_CAPABILITIES, SIMULATED_BODY_CAPABILITIES, FULL_BODY_HEIGHT } from '../motor/contracts.js';
 import type { BlockPos, InputPlan3D, InputReceipt } from '../motor/types.js';
 import { yawDelta } from '../motor/route.js';
 import { SparseVoxelWorld, blockKey } from '../motor/geometry.js';
+import { registerObservationProducer, type Binding } from '../motor/observation-authority.js';
 import { SimulatedBody } from './simulated-body.js';
 
 export type SimulatedBodyAdapterOptions = {
   /** Virtual milliseconds advanced per body tick (20 Hz by default). */
   tickMs?: number;
+  /**
+   * Items granted to the simulated body's own inventory per successful dig.
+   * The default is 1. `0` models a destroyed block whose drop never reaches
+   * this body, which must not be confirmable as a harvest.
+   */
+  inventoryPerDig?: number;
+  /**
+   * Set to `missing` to produce frames without inventory evidence at all
+   * (unknown inventory), never an empty one.
+   */
+  inventoryEvidence?: 'complete' | 'missing';
   /** Report observations as if they were taken this many ms in the past. */
   observationLagMs?: number;
   /** Local observation radius in blocks; cells outside stay unknown to the consumer. */
@@ -23,15 +35,23 @@ export class SimulatedBodyAdapter implements BodyAdapter {
   readonly capabilities: BodyCapabilities = { ...SIMULATED_BODY_CAPABILITIES };
   readonly source = 'simulated' as const;
   readonly context: BodyContext;
-  inventory = 0;
+  /** Legacy unversioned read of the simulator's item count; never frame evidence. */
+  get inventory(): number { return this.body.inventory; }
   private readonly places = new Map<string, BlockPos>();
   private readonly options: Required<Pick<SimulatedBodyAdapterOptions, 'tickMs' | 'observationLagMs' | 'observationRadius' | 'gap'>> & { freshness: 'current' | 'stale' | 'unknown' };
+  private readonly inventoryPerDig: number;
+  private readonly inventoryCoverage: 'complete' | 'missing';
+  readonly #producer: ReturnType<typeof registerObservationProducer>;
+  #sampleMetadata?: { binding: Binding; revision: string; observedAt: number };
+  #sequence = 0n;
   private override?: Partial<SimulatedBodyAdapterOptions>;
   /** Observability for tests: every accepted/rejected submission and release is counted. */
   readonly counters = { submitted: 0, accepted: 0, rejected: 0, releases: 0 };
 
   constructor(readonly body: SimulatedBody, readonly world: SparseVoxelWorld, readonly clock: Clock, options: SimulatedBodyAdapterOptions = {}) {
     this.context = body.context;
+    this.#producer = registerObservationProducer(this, clock, 'simulated');
+    world.bindFixtureClock(() => clock.now());
     this.options = {
       tickMs: Math.max(1, options.tickMs ?? 20),
       observationLagMs: Math.max(0, options.observationLagMs ?? 0),
@@ -39,6 +59,8 @@ export class SimulatedBodyAdapter implements BodyAdapter {
       freshness: options.freshness ?? 'current',
       gap: options.gap ?? false,
     };
+    this.inventoryPerDig = Number.isSafeInteger(options.inventoryPerDig) && (options.inventoryPerDig ?? 1) >= 0 ? options.inventoryPerDig! : 1;
+    this.inventoryCoverage = options.inventoryEvidence ?? 'complete';
   }
 
   /** Inject a bounded observation defect for stale/gap/dimension tests. */
@@ -57,6 +79,10 @@ export class SimulatedBodyAdapter implements BodyAdapter {
   private readObservation(): WorldObservation {
     const observation = this.body.read();
     const snapshot = this.world.snapshot();
+    // Inventory is copied at the same synchronous boundary as pose/cells. It is
+    // never read again later for the same observation, and an absent or invalid
+    // count stays missing/unknown instead of becoming zero.
+    const inventory = readSimulatedInventory(observation, this.inventoryCoverage);
     const pose = observation.pose;
     const radius = this.override?.observationRadius ?? this.options.observationRadius;
     const cells = new Map<string, { pos: BlockPos; cell: 'free' | 'blocked' | 'unknown' | 'unsupported'; shape: 'full_cube' | 'lower_slab' | 'upper_slab' | 'air' | 'unsupported'; block?: string; revision: string }>();
@@ -65,12 +91,19 @@ export class SimulatedBodyAdapter implements BodyAdapter {
       cells.set(key, { pos: { ...block.pos }, cell: block.cell, shape: block.shape, ...(block.block ? { block: block.block } : {}), revision: block.revision });
     }
     const lag = this.override?.observationLagMs ?? this.options.observationLagMs;
-    return {
+    const binding = this.#producer.bind(this.world);
+    const state = `${observation.revision}:${snapshot.revision}:${observation.inventory?.revision ?? ''}`;
+    // Re-reading the same state does not refresh its sequence or sampling age.
+    if (this.#sampleMetadata?.binding !== binding || this.#sampleMetadata.revision !== state) {
+      this.#sampleMetadata = { binding, revision: state, observedAt: Math.max(this.body.observedAt, this.world.fixtureObservedAt ?? 0) };
+      this.#sequence++;
+    }
+    return this.#producer.sample(binding, {
       context: this.context,
       dimension: this.context.dimension,
-      revision: `${observation.revision}:${snapshot.revision}`,
+      revision: String(this.#sequence),
       worldRevision: snapshot.revision,
-      observedAt: this.clock.now() - lag,
+      observedAt: this.#sampleMetadata.observedAt - lag,
       pose: { ...observation.pose },
       velocity: { ...observation.velocity },
       supported: observation.supported,
@@ -81,7 +114,8 @@ export class SimulatedBodyAdapter implements BodyAdapter {
       threeDimensional: true,
       coordinateMapping: 'world-xyz',
       cells,
-    };
+      inventoryEvidence: inventory,
+    });
   }
 
   readonly reportsMotionDispatch = true;
@@ -131,9 +165,11 @@ export class SimulatedBodyAdapter implements BodyAdapter {
   /** Advance virtual time and body physics together; never a direct position write. */
   advance(ticks: number): void {
     const step = this.override?.tickMs ?? this.options.tickMs;
-    for (let index = 0; index < ticks; index++) this.body.tick();
     const clock = this.clock as Clock & { advance?: (ms: number) => void };
-    if (typeof clock.advance === 'function') clock.advance(step * ticks);
+    for (let index = 0; index < ticks; index++) {
+      if (typeof clock.advance === 'function') clock.advance(step);
+      this.body.tick();
+    }
   }
 
   async findPlace(placeId: string): Promise<BlockPos | undefined> { const place = this.places.get(placeId); return place ? { ...place } : undefined; }
@@ -147,14 +183,29 @@ export class SimulatedBodyAdapter implements BodyAdapter {
     return undefined;
   }
 
-  async digBlock(pos: BlockPos, block: string): Promise<GatherResult> {
+  async digBlock(pos: BlockPos, block: string, options?: import('../motor/contracts.js').DigOptions): Promise<GatherResult> {
     const observed = this.world.get(pos);
     if (observed.cell !== 'blocked') return { accepted: false, collected: 0, items: [], ambiguous: true };
     if (observed.block && observed.block !== block) return { accepted: false, collected: 0, items: [] };
+    options?.beforeDispatch?.();
     this.world.setAir(pos);
-    this.inventory += 1;
+    // The item reaches this body's own sampled inventory (records, not a getter).
+    this.body.collect(this.inventoryPerDig);
+    this.advance(1); // The next fixture tick samples the applied break and pickup.
     return { accepted: true, collected: 1, items: [block], commandId: nextId('dig') };
   }
+}
+
+/**
+ * Copy the inventory sampled by the simulator with the same frame. Missing
+ * sample or an adapter configured without inventory coverage stays `missing`;
+ * a non-integer/negative count is `unknown`. Neither is ever 0.
+ */
+function readSimulatedInventory(observation: { inventory?: { count: number } }, coverage: 'complete' | 'missing'): InventoryObservation {
+  if (coverage === 'missing' || observation.inventory === undefined) return { evidence: 'missing', reason: 'simulated-inventory-absent' };
+  const count: unknown = observation.inventory.count;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return { evidence: 'unknown', reason: 'inventory-count-invalid' };
+  return { evidence: 'complete', count };
 }
 
 function baseInputPlan(context: BodyContext, plan: MotionPlan, observationRef: string): Omit<InputPlan3D, 'delta'> & { delta: InputPlan3D['delta'] } {
@@ -255,7 +306,7 @@ export class Legacy2DBodyAdapter implements BodyAdapter {
     const target = this.bridge.adjacentBlock?.(block);
     return target ? { x: target.x, y: 0, z: target.y } : undefined;
   }
-  async digBlock(pos: BlockPos, block: string): Promise<GatherResult> {
+  async digBlock(pos: BlockPos, block: string, options?: import('../motor/contracts.js').DigOptions): Promise<GatherResult> {
     if (!this.bridge.digBlock) return { accepted: false, collected: 0, items: [] };
     try {
       const result = this.bridge.digBlock(pos.x, pos.z, block);

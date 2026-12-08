@@ -66,12 +66,16 @@ export class SimulatedBody implements InputGateway, BodyReader {
   private readonly options: Required<Pick<SimulatedBodyOptions, 'seed' | 'latencyTicks' | 'disturbanceEvery'>> & { disturbance: { x: number; z: number; yaw: number } };
   private readonly random: () => number;
   private tickCount = 0;
+  private sampledAt: number;
+  private inventoryCount = 0;
+  private inventoryRevision = 0;
   private jumpsAccepted = 0;
   private jumpsBlocked = 0;
   /** Last accepted/blocked action, observable so tests can verify capability limits. */
   lastAction: 'idle' | 'walk' | 'turn' | 'jump' | 'jump-blocked' | 'stop' = 'idle';
 
   constructor(readonly context: BodyContext, readonly world: SparseVoxelWorld, readonly clock: Clock, options: SimulatedBodyOptions = {}) {
+    this.sampledAt = clock.now();
     this.pose = { x: 0.5, y: 1, z: 0.5, yaw: 0, pitch: 0, ...options.start };
     this.options = {
       seed: options.seed ?? 1,
@@ -93,6 +97,7 @@ export class SimulatedBody implements InputGateway, BodyReader {
     }
     if (now > plan.deadline || now - plan.generatedAt > plan.maxAge) return { commandId: plan.commandId, accepted: false, reason: 'input-expired', observedRevision: String(this.revision) };
     if (this.owner && this.owner !== plan.ownerToken) return { commandId: plan.commandId, accepted: false, reason: 'old-owner', observedRevision: String(this.revision) };
+    onDispatch?.();
     this.owner = plan.ownerToken;
     // Store a private copy: held-input bookkeeping (one-shot jump consumption) must
     // never mutate the caller's plan object.
@@ -102,7 +107,6 @@ export class SimulatedBody implements InputGateway, BodyReader {
     this.pending = this.pending.filter(entry => entry.plan.ownerToken !== plan.ownerToken);
     if (this.options.latencyTicks > 0) this.pending.push({ due: this.tickCount + this.options.latencyTicks, plan: stored });
     else this.active.set(stored.commandId, stored);
-    onDispatch?.();
     return { commandId: plan.commandId, accepted: true, observedRevision: String(this.revision) };
   }
 
@@ -130,7 +134,21 @@ export class SimulatedBody implements InputGateway, BodyReader {
 
   /** Server-style correction. This is an observation input, not controller execution. */
   injectCorrection(correction: BodyCorrection): void { this.correction = correction; }
+  get observedAt() { return this.sampledAt; }
   get ticks() { return this.tickCount; }
+  /**
+   * Legacy unversioned inventory read. It is deliberately not the source the
+   * frame sample uses: adapters must copy `read().inventory`, so a reader of
+   * this getter cannot manufacture a harvest delta.
+   */
+  get inventory(): number { return this.inventoryCount; }
+  /** Fixture-side item gain, applied to the body's sampled inventory. */
+  collect(count: number): void {
+    if (!Number.isSafeInteger(count) || count <= 0) return;
+    this.inventoryCount += count;
+    this.inventoryRevision += 1;
+    this.sampledAt = this.clock.now();
+  }
   get jumpStats() { return { accepted: this.jumpsAccepted, blocked: this.jumpsBlocked }; }
   get ownerToken() { return this.owner; }
   get activePlanCount() { return this.active.size; }
@@ -192,6 +210,7 @@ export class SimulatedBody implements InputGateway, BodyReader {
     this.supported = floor.status === 'blocked' && this.velocity.y <= 0;
     if (this.supported) this.velocity.y = 0;
     this.revision++;
+    this.sampledAt = this.clock.now();
     return this.read();
   }
 
@@ -253,5 +272,12 @@ export class SimulatedBody implements InputGateway, BodyReader {
     this.pose = { ...this.pose, ...candidate, yaw: (this.pose.yaw + dyaw) % 360 };
   }
 
-  read(): BodyObservation { return { context: this.context, pose: { ...this.pose }, velocity: { ...this.velocity }, supported: this.supported, revision: String(this.revision), source: 'simulated', gap: false }; }
+  read(): BodyObservation {
+    return {
+      context: { ...this.context },
+      pose: { ...this.pose }, velocity: { ...this.velocity }, supported: this.supported,
+      revision: String(this.revision), source: 'simulated', gap: false,
+      inventory: { count: this.inventoryCount, revision: String(this.inventoryRevision) },
+    };
+  }
 }

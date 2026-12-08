@@ -1,15 +1,35 @@
 import type { BodyContext } from '../contracts/index.js';
 import { bodyContextKey } from '../contracts/context.js';
-import type { BodySource, WorldObservation } from './contracts.js';
-import { FULL_BODY_HEIGHT } from './contracts.js';
+import type { BodyPort, BodySource, WorldObservation } from './contracts.js';
+import { FULL_BODY_HEIGHT, isReal3DObservation } from './contracts.js';
 import { SparseVoxelWorld, blockKey } from './geometry.js';
 import type { BlockPos, NavRoute, Pose3D, RouteStep, ShapeKind } from './types.js';
 
+import { observationAgeIssue, observationBinding, observationTime } from './observation-authority.js';
+
+export type ObservationConversionIssue = 'not-3d' | 'source-not-authoritative' | 'not-current' | 'observation-gap' | 'stale-or-invalid-clock';
+
 /**
- * Build a planner world strictly from what the body observed. Cells missing
- * from the observation stay unknown; they are never promoted to air.
+ * Whether one observation may become a planner world. Planning may only
+ * consume complete, same-source 3D observations: a planar/legacy sample, a
+ * candidate projection, a stale frame or a gapped frame are refused rather
+ * than converted with invented cells.
  */
-export function worldFromObservation(observation: WorldObservation, now: () => number = () => observation.observedAt): SparseVoxelWorld {
+export function observationConversionIssue(observation: WorldObservation): ObservationConversionIssue | undefined {
+  if (!isReal3DObservation(observation)) return 'not-3d';
+  if (observation.freshness !== 'current') return 'not-current';
+  if (observation.gap) return 'observation-gap';
+  if (!observationBinding(observation)) return 'source-not-authoritative';
+  if (observationAgeIssue(observation, observationTime(observation))) return 'stale-or-invalid-clock';
+  return undefined;
+}
+
+/**
+ * Copy the cells of one observation into a planner world without asserting
+ * anything about freshness. Callers that make control decisions must use
+ * `worldFromObservation`, which refuses an unusable frame.
+ */
+export function worldFromObservationCells(observation: WorldObservation, now: () => number = () => observation.observedAt): SparseVoxelWorld {
   const source = observation.source === 'legacy-simulated' || observation.source === 'synthetic' ? 'fixture' : observation.source;
   const world = new SparseVoxelWorld(observation.context, {
     id: `body-observation:${observation.source}`,
@@ -26,12 +46,25 @@ export function worldFromObservation(observation: WorldObservation, now: () => n
   return world;
 }
 
-export function observationUsable(observation: WorldObservation, options: { maxAgeMs: number; now: number; context?: BodyContext }): { ok: boolean; reason?: string } {
+/**
+ * Build a planner world strictly from one complete, same-source 3D
+ * observation. Cells missing from the observation stay unknown; they are never
+ * promoted to air, and a frame that cannot stand for the body is refused with
+ * `observation-<issue>` instead of being converted.
+ */
+export function worldFromObservation(observation: WorldObservation, now: () => number = () => observation.observedAt): SparseVoxelWorld {
+  const issue = observationConversionIssue(observation);
+  if (issue) throw new Error(`observation-${issue}`);
+  return worldFromObservationCells(observation, now);
+}
+
+export function observationUsable(observation: WorldObservation, options: { maxAgeMs: number; now: number; context?: BodyContext; body?: BodyPort }): { ok: boolean; reason?: string } {
   if (observation.freshness !== 'current') return { ok: false, reason: `observation-${observation.freshness}` };
   if (observation.gap) return { ok: false, reason: 'observation-gap' };
   if (options.context && bodyContextKey(observation.context) !== bodyContextKey(options.context)) return { ok: false, reason: 'observation-context-mismatch' };
-  if (!Number.isFinite(observation.observedAt) || options.now < observation.observedAt) return { ok: false, reason: 'observation-clock-invalid' };
-  if (options.now - observation.observedAt > options.maxAgeMs) return { ok: false, reason: 'observation-stale' };
+  const age = observationAgeIssue(observation, options.now, options.maxAgeMs);
+  if (age) return { ok: false, reason: age };
+  if (!observationBinding(observation, options.body, options.context)) return { ok: false, reason: 'observation-binding-unavailable' };
   return { ok: true };
 }
 

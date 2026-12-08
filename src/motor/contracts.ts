@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import type { BodyContext } from '../contracts/index.js';
+import type { BodyContext, WorldSnapshot } from '../contracts/index.js';
 import { bodyContextKey } from '../contracts/context.js';
+import { observationAgeIssue, observationBinding, observationTime } from './observation-authority.js';
 import type { BlockPos, CellKnowledge, InputReceipt, Pose3D, ShapeKind, Vec3 } from './types.js';
 
 /**
@@ -39,6 +40,21 @@ export type ObservedCell = { pos: BlockPos; cell: CellKnowledge; shape: ShapeKin
  */
 export type SupportState = 'supported' | 'unsupported' | 'unknown';
 
+/**
+ * Inventory as copied out of the same synchronous sampling boundary as the
+ * pose/cells of one observation.
+ *
+ * `complete` is the only value that may stand for "this body's inventory at
+ * observation revision R": it carries a non-negative item count. `missing`
+ * says the adapter has no inventory evidence for this sample. `unknown` says
+ * the source exists but could not be trusted at the boundary (for example a
+ * read between two different connection epochs). Missing/unknown are never
+ * collapsed to `0` (an empty inventory) or to a grown count.
+ */
+export type InventoryObservation =
+  | { evidence: 'complete'; count: number }
+  | { evidence: 'missing' | 'unknown'; reason?: string };
+
 export type WorldObservation = {
   context: BodyContext;
   /** Dimension is explicit and never derived from a 2D coordinate. */
@@ -59,7 +75,35 @@ export type WorldObservation = {
   coordinateMapping: CoordinateMapping;
   cells: ReadonlyMap<string, ObservedCell>;
   worldRevision?: string;
+  /**
+   * Inventory sampled inside the same synchronization boundary as `pose`,
+   * `cells`, `context`, `revision` and `observedAt`. Absent means the adapter
+   * supplies no inventory evidence for this frame; consumers then report
+   * inventory as unavailable, never as zero.
+   */
+  inventoryEvidence?: InventoryObservation;
+  /**
+   * Which binding generation produced this frame (a reconnect or a new
+   * simulated body produces a new value). Two frames with different
+   * generations are never compared as before/after evidence for one effect.
+   */
+  bindingGeneration?: string;
 };
+
+/** Resolve the inventory evidence of one observation, or report why none is usable. */
+export function observationInventory(observation: WorldObservation): { status: 'complete'; count: number } | { status: 'missing' | 'unknown'; reason: string } {
+  // A frozen sample only means something on a frame that is itself current and ungapped.
+  if (observation.freshness !== 'current') return { status: 'unknown', reason: `observation-${observation.freshness}` };
+  if (observation.gap) return { status: 'unknown', reason: 'observation-gap' };
+  if (!observationBinding(observation) || observationAgeIssue(observation, observationTime(observation))) {
+    return { status: 'unknown', reason: 'inventory-observation-untrusted' };
+  }
+  const evidence = observation.inventoryEvidence;
+  if (!evidence) return { status: 'missing', reason: 'inventory-evidence-absent' };
+  if (evidence.evidence !== 'complete') return { status: evidence.evidence === 'unknown' ? 'unknown' : 'missing', reason: evidence.reason ?? `inventory-evidence-${evidence.evidence}` };
+  if (!Number.isSafeInteger(evidence.count) || evidence.count < 0) return { status: 'unknown', reason: 'inventory-count-invalid' };
+  return { status: 'complete', count: evidence.count };
+}
 
 /** Resolve the tri-state support without upgrading `unknown` to a boolean guess. */
 export function observationSupport(observation: Pick<WorldObservation, 'supported' | 'support'>): SupportState {
@@ -72,6 +116,7 @@ export function observationSupport(observation: Pick<WorldObservation, 'supporte
  * races the promise so a non-cooperative adapter cannot stall the control loop.
  */
 export type ObserveOptions = { signal?: AbortSignal; deadline?: number };
+export type DigOptions = ObserveOptions & { beforeDispatch?: () => void };
 
 export type MotionDirection = { x: number; y: number; z: number };
 /**
@@ -118,9 +163,10 @@ export interface BodyPort {
   readonly capabilities: BodyCapabilities;
   readonly source: BodySource;
   /**
-   * Current inventory count when the adapter has evidence for it. Real
-   * adapters omit this until an inventory projection exists; tools must then
-   * report inventory as unavailable instead of reading the legacy bridge.
+   * Legacy unversioned inventory count. It is NOT frame evidence: it can move
+   * between two reads of the same frozen observation, so effect confirmation
+   * must use `WorldObservation.inventoryEvidence` instead. Read-only tools may
+   * still surface it while labelling it as unversioned.
    */
   readonly inventory?: number;
   /**
@@ -148,7 +194,7 @@ export interface BodyPort {
  * consumers can be type-checked without a write capability.
  */
 export interface BodyWritePort extends InputSink {
-  digBlock?(pos: BlockPos, block: string, options?: ObserveOptions): Promise<GatherResult>;
+  digBlock?(pos: BlockPos, block: string, options?: DigOptions): Promise<GatherResult>;
   collectNearby?(): Promise<{ accepted: boolean; collected: number; items: string[] }>;
 }
 
@@ -172,10 +218,23 @@ export function isReal3DObservation(observation: WorldObservation): boolean {
 }
 
 export function matchesBodyObservation(observation: WorldObservation, body: BodyPort, context: BodyContext): boolean {
-  const key = bodyContextKey(context);
-  return bodyContextKey(body.context) === key && bodyContextKey(observation.context) === key
-    && observation.dimension === context.dimension && observation.source === body.source
-    && (!body.capabilities.threeDimensional || isReal3DObservation(observation));
+  return Boolean(observationBinding(observation, body, context, true));
+}
+
+/** Bound and current; a synthetic publisher is display-only, never inventory or model evidence. */
+export function currentBodyObservation(observation: WorldObservation, body: BodyPort, context: BodyContext, diagnostic = false): boolean {
+  return observation.freshness === 'current' && !observation.gap && isReal3DObservation(observation)
+    && Boolean(observationBinding(observation, body, context, diagnostic))
+    && !observationAgeIssue(observation, observationTime(observation));
+}
+
+/** Preserve the existing planar wire shape, but require current, available field evidence. */
+export function planarInventory(snapshot: WorldSnapshot, context: BodyContext): number | undefined {
+  const field = snapshot.fields.inventory;
+  return snapshot.source === 'simulated' && snapshot.freshness === 'current' && !snapshot.gap
+    && bodyContextKey(snapshot.context) === bodyContextKey(context)
+    && field?.available === true && field.freshness === 'current' && field.source === 'simulated'
+    && Number.isSafeInteger(snapshot.inventory) && snapshot.inventory >= 0 ? snapshot.inventory : undefined;
 }
 
 /**
@@ -237,7 +296,7 @@ export function bodyStateFromObservation(observation: WorldObservation): BodySta
 /** Synchronous state when the adapter exposes `peek`; never blocks or guesses. */
 export function bodyStateView(adapter: BodyAdapter | undefined, context?: BodyContext): BodyStateView | undefined {
   const observation = adapter?.peek?.();
-  return adapter && observation && matchesBodyObservation(observation, adapter, context ?? adapter.context)
+  return adapter && observation && currentBodyObservation(observation, adapter, context ?? adapter.context, true)
     ? bodyStateFromObservation(observation) : undefined;
 }
 

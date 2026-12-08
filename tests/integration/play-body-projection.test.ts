@@ -71,6 +71,7 @@ describe('Java 26.3 candidate PLAY → 3D body projection offline', () => {
     anchor(projection);
     expect(projection.accept(packet('6e 00 02 01 00 00'), '2').status).toBe('decoded');
     expect(projection.playerSlotCount(0)).toBe(2);
+    expect(projection.peek().inventoryEvidence?.evidence).not.toBe('complete');
     projection.accept(packet('6e 00 01 01 01'), '3');
     expect(projection.playerSlotCount(0)).toBeUndefined();
   });

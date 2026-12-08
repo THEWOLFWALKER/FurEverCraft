@@ -225,5 +225,6 @@ export class Executor {
     this.store.updateExecutionStatus?.(execution.executionId, status, undefined, outcome);
     return outcome;
   }
-  private assertLive(executionId: string) { const active = this.active.get(executionId); if (!active || active.canceled) throw new Error('execution-canceled'); this.arbiter.validate(active.lease.leaseId, executionId); }
+  /** Recheck the active owner and arbiter generation at the sink, not just on progress. */
+  assertLive(executionId: string) { const active = this.active.get(executionId); if (!active || active.canceled) throw new Error('execution-canceled'); this.arbiter.validate(active.lease.leaseId, executionId); }
 }

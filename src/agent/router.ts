@@ -18,7 +18,7 @@ import type { EventHub } from '../diagnostics/events.js';
 import { redactError } from '../diagnostics/redaction.js';
 import { MemoryService, createPlaceResolver, normalizeMemoryScope, scopeKey, type MemoryScope, type PlaceObservation } from '../autonomous/memory.js';
 import { KnowledgeService, knowledgeToolDefinitions } from '../autonomous/knowledge.js';
-import { getAttachedBodyAdapter, bodyStateFromObservation, matchesBodyObservation, type BodyPort, type BodySource } from '../motor/contracts.js';
+import { getAttachedBodyAdapter, bodyStateFromObservation, matchesBodyObservation, currentBodyObservation, observationInventory, planarInventory, type BodyPort, type BodySource } from '../motor/contracts.js';
 import type { MotorFactory } from '../motor/controller.js';
 import type { SkillLifecycle } from '../skills/lifecycle.js';
 import { syntheticCapture } from '../autonomous/bounds.js';
@@ -170,16 +170,18 @@ export class ToolRouter {
       return true;
     });
   }
-  private async observeBody(body: BodyPort, signal?: AbortSignal) {
+  private async observeBody(body: BodyPort, signal?: AbortSignal, diagnostic = false) {
     const epoch = leaseContextEpoch(this.bridge.context);
     signal?.throwIfAborted();
     const read = body.observe({ signal });
     const observation = await (signal ? raceAbort(read, signal) : read);
     signal?.throwIfAborted();
     if (!this.observationAvailable()) throw new Error('observation-unavailable');
-    if (epoch !== leaseContextEpoch(this.bridge.context) || !matchesBodyObservation(observation, body, this.bridge.context)) {
+    if (getAttachedBodyAdapter(this.bridge) !== body || epoch !== leaseContextEpoch(this.bridge.context)
+      || !matchesBodyObservation(observation, body, this.bridge.context)) {
       throw new Error('observation-context-changed');
     }
+    if (!currentBodyObservation(observation, body, this.bridge.context, diagnostic)) throw new Error('observation-unavailable');
     return observation;
   }
   /** Separate formal consultation path. A normal invoke cannot enter the private handler. */
@@ -225,7 +227,7 @@ export class ToolRouter {
       const schema = argsByTool[call.name]; if (!schema) return { callId: call.id, name: call.name, ok: false, error: 'unknown-tool' };
       const parsed = schema.safeParse(raw); if (!parsed.success) return { callId: call.id, name: call.name, ok: false, error: 'invalid-tool-arguments' };
       if (observationTools.has(call.name) && !this.observationAvailable()) {
-        return { callId: call.id, name: call.name, ok: false, error: 'observation-unavailable' };
+        return { callId: call.id, name: call.name, ok: false, error: call.name === 'get_inventory' ? 'inventory-unavailable' : 'observation-unavailable' };
       }
       const args = parsed.data as Record<string, unknown>;
       let result: unknown;
@@ -235,7 +237,7 @@ export class ToolRouter {
           if (body) {
             // An attached 3D body is authoritative. Never fall back to the planar snapshot when
             // observation fails: an unavailable 3D read must not look like a 2D body.
-            try { result = bodyStateFromObservation(await this.observeBody(body, admissionContext.signal)); }
+            try { result = bodyStateFromObservation(await this.observeBody(body, admissionContext.signal, true)); }
             catch (error) { return { callId: call.id, name: call.name, ok: false, error: redactError(error) }; }
             break;
           }
@@ -243,27 +245,32 @@ export class ToolRouter {
           result = {
             mode: 'legacy-2d', threeDimensional: false, legacy2d: true,
             source: snapshot.source, freshness: snapshot.freshness, revision: snapshot.revision,
-            gap: snapshot.gap, position: { ...snapshot.position }, inventory: snapshot.inventory, ui: snapshot.ui,
+            gap: snapshot.gap, position: { ...snapshot.position }, inventory: planarInventory(snapshot, this.bridge.context), ui: snapshot.ui,
           };
           break;
         }
         case 'get_inventory': {
           const body = getAttachedBodyAdapter(this.bridge);
           if (body) {
-            // The adapter owns 3D-body inventory evidence. A legacy bridge read here
-            // would silently answer from a different (planar) body.
-            if (typeof body.inventory !== 'number' || !Number.isInteger(body.inventory) || body.inventory < 0) {
+            // Inventory must come from the same frame as the observation: the unversioned
+            // adapter getter is not evidence and a legacy bridge read is a different body.
+            const observation = await this.observeBody(body, admissionContext.signal).catch(() => {
+              admissionContext.signal?.throwIfAborted();
+              return undefined;
+            });
+            if (!observation) return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
+            const inventory = observationInventory(observation);
+            if (observation.freshness !== 'current' || observation.gap || inventory.status !== 'complete') {
               return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
             }
-            const observation = await this.observeBody(body, admissionContext.signal);
-            if (observation.freshness !== 'current' || observation.gap) {
-              return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
-            }
-            result = { count: body.inventory, source: body.source, revision: observation.revision, freshness: observation.freshness };
+            result = { count: inventory.count, source: body.source, revision: observation.revision, freshness: observation.freshness, evidence: 'observation-frame' };
             break;
           }
-          const snapshot = this.bridge.snapshot();
-          result = { count: snapshot.inventory, source: snapshot.source, revision: snapshot.revision, freshness: snapshot.freshness };
+          let snapshot;
+          try { snapshot = this.bridge.snapshot(); } catch { /* No planar inventory evidence. */ }
+          const count = snapshot && planarInventory(snapshot, this.bridge.context);
+          if (!snapshot || count === undefined) return { callId: call.id, name: call.name, ok: false, error: 'inventory-unavailable' };
+          result = { count, source: snapshot.source, revision: snapshot.revision, freshness: snapshot.freshness };
           break;
         }
         case 'query_local_world': {
@@ -532,10 +539,11 @@ export class ToolRouter {
     const admittedContext = { ...this.currentContext() };
     const admittedEpoch = leaseContextEpoch(admittedContext);
     const admittedGeneration = this.controlGeneration?.();
+    const admittedBody = getAttachedBodyAdapter(this.bridge);
     const watch = (signal: AbortSignal) => {
       if (signal.aborted || admissionContext.signal?.aborted) return 'action-canceled';
       if (this.controlGeneration?.() !== admittedGeneration) return 'control-generation-changed';
-      if (leaseContextEpoch(this.currentContext()) !== admittedEpoch) return 'action-context-changed';
+      if (getAttachedBodyAdapter(this.bridge) !== admittedBody || leaseContextEpoch(this.currentContext()) !== admittedEpoch) return 'action-context-changed';
       const admission = this.checkAdmission(skill, { ...admissionContext, signal }, admittedContext);
       return admission && !admission.ok ? admission.code : undefined;
     };
@@ -567,7 +575,14 @@ export class ToolRouter {
       throw new Error(`effect-prepare-${prepared.status}`);
     };
     const execution = await this.executor.start(admissionContext.goalId ?? 'agent', skill, args, async (lease, report, signal) => {
-      const early = watch(signal);
+      const watchLease = (abortSignal: AbortSignal) => {
+        const refusal = watch(abortSignal);
+        if (refusal) return refusal;
+        try { this.executor!.assertLive(lease.owner); }
+        catch (error) { return error instanceof Error ? error.message : 'lease-invalid'; }
+        return undefined;
+      };
+      const early = watchLease(signal);
       if (early) return { ok: false, outcome: 'failed', reason: early };
       if (sideEffect && !perDig && !singlePrepared) prepareEffectOnce(lease.owner, 0);
       // Real, non-blocking prerequisite evaluation (FEC-36). A demonstrably unmet prerequisite
@@ -582,7 +597,7 @@ export class ToolRouter {
       let digOrdinal = 0;
       let settleSingle: ReturnType<BeginSkillEffect> | undefined;
       const beginEffect = (abortSignal: AbortSignal): BeginSkillEffect => position => {
-        const refusal = watch(abortSignal);
+        const refusal = watchLease(abortSignal);
         if (refusal) throw new Error(refusal);
         const effect = perDig ? prepareEffectOnce(lease.owner, digOrdinal++, position) : effects[0]!;
         if (effect.status !== 'prepared') throw new Error('effect-already-dispatched');
@@ -617,7 +632,7 @@ export class ToolRouter {
         const abortSignal = lifeSignal && typeof AbortSignal.any === 'function' ? AbortSignal.any([signal, lifeSignal]) : lifeSignal ?? signal;
         // Short body input reports through the skill's motion sink, independently of world effects.
         const result = await (implementation as (ctx: Parameters<typeof implementation>[0], arg: any) => SkillResult | Promise<SkillResult>)(
-          { bridge: this.bridge, lease, report, watch: () => watch(abortSignal), onDispatch: admissionContext.markMutation, ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
+          { bridge: this.bridge, lease, report, watch: () => watchLease(abortSignal), onDispatch: admissionContext.markMutation, ...(sideEffect ? { beginEffect: beginEffect(abortSignal) } : {}), isCanceled: current, signal: abortSignal, ...(lifeSignal ? { isPaused: current } : {}), ...(resolvePlace ? { resolvePlace } : {}), ...(this.nav ? { nav: this.nav } : {}), ...(this.motor ? { motor: this.motor } : {}), clock: skillClock },
           executeArgs,
         );
         if (settleSingle) {

@@ -64,13 +64,45 @@ export class Motor3D {
       const { body, onDispatch } = this.deps;
       const plan = this.plan(intent, observation);
       // Old adapters cannot distinguish a refusal from a lost acknowledgment.
-      if (!body.reportsMotionDispatch) onDispatch?.();
-      const receipt = await body.submit(plan, onDispatch);
+      const submission = new AbortController();
+      const dispatch = () => {
+        if (submission.signal.aborted) throw new Error('motion-dispatch-expired');
+        this.deps.authorizeDispatch?.(observation);
+        onDispatch?.();
+        this.deps.dispatchSample?.(observation);
+      };
+      this.deps.authorizeDispatch?.(observation);
+      const remaining = plan.deadline - this.deps.clock.now();
+      if (this.deps.signal?.aborted || remaining <= 0) throw new Error('motion-dispatch-expired');
+      if (!body.reportsMotionDispatch) dispatch();
+      const receipt = await this.awaitSubmission(
+        body.submit(plan, body.reportsMotionDispatch ? dispatch : undefined), plan.deadline, remaining, submission,
+      );
       return receipt.accepted
         ? { status: 'accepted', phase: 'run', receipt }
         : { status: 'rejected', phase: 'failed', reason: receipt.reason ?? 'input-rejected', receipt };
     } catch (error) {
       return { status: 'rejected', phase: 'failed', reason: error instanceof Error ? error.message : String(error), receipt: { commandId: 'unissued', accepted: false, observedRevision: observation.revision, reason: 'submit-failed' } };
+    }
+  }
+
+  private async awaitSubmission(operation: Promise<InputReceipt>, deadline: number, remaining: number, submission: AbortController): Promise<InputReceipt> {
+    const { clock, signal } = this.deps;
+    let timer: string | undefined;
+    let wall: ReturnType<typeof setTimeout> | undefined;
+    let abort = () => {};
+    const interrupted = new Promise<never>((_, reject) => {
+      abort = () => { submission.abort(); reject(new Error('motion-dispatch-interrupted')); };
+      if (signal?.aborted) { abort(); return; }
+      signal?.addEventListener('abort', abort, { once: true });
+      timer = clock.schedule(deadline, abort);
+      wall = setTimeout(abort, remaining);
+    });
+    try { return await Promise.race([operation, interrupted]); }
+    finally {
+      if (timer !== undefined) clock.cancel(timer);
+      if (wall !== undefined) clearTimeout(wall);
+      signal?.removeEventListener('abort', abort);
     }
   }
 
@@ -81,9 +113,9 @@ export class Motor3D {
       ownerToken: this.deps.ownerToken,
       leaseId: this.deps.leaseId,
       issuedAt: now,
-      deadline: now + this.maxAge,
+      deadline: observation ? Math.min(this.deps.deadline ?? Infinity, observation.observedAt + this.maxAge, now + this.maxAge) : now + this.maxAge,
       maxAge: this.maxAge,
-      context: this.deps.context,
+      context: { ...(observation?.context ?? this.deps.context) },
       observationRef: observation?.revision ?? 'unobserved',
       ...(observation?.worldRevision !== undefined ? { worldRevision: observation.worldRevision } : {}),
       intent,

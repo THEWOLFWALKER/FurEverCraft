@@ -5,11 +5,20 @@ const clone=<T>(v:T):T=>structuredClone(v);
 export const DEFAULT_VALIDATION: ValidationProfile={id:'fixture-v1',registryVersion:'fixture-registry-1',source:'fixture',approximate:false};
 export class SparseVoxelWorld {
  private readonly blocks=new Map<string,BlockObservation>(); private revision=0;
+ private latestMutation?: number;
+ private fixtureNow?: () => number;
+ bindFixtureClock(now: () => number): void {
+   this.fixtureNow ??= now;
+   this.latestMutation ??= now();
+ }
+ forgetFixtureCell(pos: BlockPos): void { if (this.blocks.delete(key(pos))) this.advanceRevision(); }
+ get fixtureObservedAt(): number | undefined { return this.latestMutation; }
+ private advanceRevision(): void { this.revision++; if (this.fixtureNow) this.latestMutation = this.fixtureNow(); }
  constructor(readonly context:BodyContext, readonly validation:ValidationProfile=DEFAULT_VALIDATION, private readonly now=()=>Date.now()) {}
- setBlock(pos:BlockPos, shape:Exclude<ShapeKind,'air'|'unsupported'>='full_cube', block?:string):void { this.revision++; this.blocks.set(key(pos),{pos:clone(pos),cell:'blocked',shape,...(block?{block}:{}),source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
- setAir(pos:BlockPos):void { this.revision++; this.blocks.set(key(pos),{pos:clone(pos),cell:'free',shape:'air',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
- setUnknown(pos:BlockPos):void { this.revision++; this.blocks.set(key(pos),{pos:clone(pos),cell:'unknown',shape:'unsupported',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
- setUnsupported(pos:BlockPos):void { this.revision++; this.blocks.set(key(pos),{pos:clone(pos),cell:'unsupported',shape:'unsupported',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
+ setBlock(pos:BlockPos, shape:Exclude<ShapeKind,'air'|'unsupported'>='full_cube', block?:string):void { this.advanceRevision(); this.blocks.set(key(pos),{pos:clone(pos),cell:'blocked',shape,...(block?{block}:{}),source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
+ setAir(pos:BlockPos):void { this.advanceRevision(); this.blocks.set(key(pos),{pos:clone(pos),cell:'free',shape:'air',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
+ setUnknown(pos:BlockPos):void { this.advanceRevision(); this.blocks.set(key(pos),{pos:clone(pos),cell:'unknown',shape:'unsupported',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
+ setUnsupported(pos:BlockPos):void { this.advanceRevision(); this.blocks.set(key(pos),{pos:clone(pos),cell:'unsupported',shape:'unsupported',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
  get(pos:BlockPos):BlockObservation { return clone(this.blocks.get(key(pos))??{pos:clone(pos),cell:'unknown',shape:'unsupported',source:this.validation.source,observedAt:this.now(),revision:String(this.revision),validation:this.validation}); }
  snapshot():VoxelSnapshot { return {context:this.context,revision:String(this.revision),blocks:new Map([...this.blocks].map(([k,v])=>[k,clone(v)])),source:this.validation.source,freshness:'current'}; }
  queryAabb(aabb:Aabb):GeometryResult { const deps:string[]=[]; const minX=Math.floor(aabb.minX),maxX=Math.ceil(aabb.maxX)-1,minY=Math.floor(aabb.minY),maxY=Math.ceil(aabb.maxY)-1,minZ=Math.floor(aabb.minZ),maxZ=Math.ceil(aabb.maxZ)-1; for(let x=minX;x<=maxX;x++)for(let y=minY;y<=maxY;y++)for(let z=minZ;z<=maxZ;z++){const b=this.get({x,y,z});deps.push(key({x,y,z}));if(b.cell==='unknown')return{status:'unknown',dependencies:deps};if(b.cell==='unsupported')return{status:'unsupported',dependencies:deps};if(b.cell==='blocked'&&this.overlaps(b,aabb))return{status:'blocked',dependencies:deps,reason:`collision:${key({x,y,z})}`};}return{status:'clear',dependencies:deps}; }
@@ -38,6 +47,6 @@ export class SparseVoxelWorld {
   }
   return highest;
  }
- invalidate(pos:BlockPos):void { this.revision++; const b=this.get(pos); this.blocks.set(key(pos),{...b,cell:'unknown',shape:'unsupported',revision:String(this.revision)}); }
+ invalidate(pos:BlockPos):void { this.advanceRevision(); const b=this.get(pos); this.blocks.set(key(pos),{...b,cell:'unknown',shape:'unsupported',revision:String(this.revision)}); }
 }
 export const blockKey=key;
