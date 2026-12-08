@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · MC 本地声明知识适配器：可信导入阶段校验并按额度建立不可变授权视图，未准备不查询；词法搜索、整槽 ID 点查和 UTF-8 分块，按实际响应字节限额，定长认证游标绑定视图/代；只针对既有 18/30 文件、3332 facts 的离线研究子集。实施方 Node22 定向 74/74、build/typecheck；独立最终 26 个定向通过（含实际长 ID、跨 scope/代、整槽、有界准备和失败原子性），未跑最终全仓，S04 同失效独立见于无适配器基线。**not-done** · 无生产接线、Harness 注册、远程或向量；**blocked-external** · 完整 26.3 材料/再分发权未审结。[模块合同](docs/knowledge/mc-knowledge-source-adapter.md) · [独立复审](docs/superpowers/evidence/mc-knowledge-source-adapter-review.md)
+
 - **done-limited** · 独立 Harness A：Node22 本地 CLI/回环 HTTP、配对、作用域回执与目标世代、SSE、单 owner 接管、按轮类别和持久请求额度授权的 compatible provider。首答只在普通首次响应；持久回执不含 prompt/答复，刻意持久化的只有目标文本。停机受理与终态分开，SQLite 释放错误仍关库、返回固定失败码及非零退出。实施方定向 10 文件 47/47、fresh typecheck/build；独立本轮定向 6/6（真实 DB trigger、关库、正常 idle、接管、新 owner 不受历史重放影响）。只验证本机/注入或回环模型，无实网模型、Windows 或联合全套验证。**not-done** · 真实 workspace 隔离底座 B、独立知识 `search → read`、上下文权限/版本/预算/去重/引用及全部向量模式均未交付；`exec` 明确不可用。[入口和验证](docs/harness/independent-agent-handoff.md) · [独立复审](docs/superpowers/evidence/independent-agent-a-review.md)
 
 - **done-limited** · MC 局部快照、路线和收获反馈：只用受信本地 fixture 的绑定帧；移动提交点与停止/释放后都要求实时见证，仅能异步观测的端口仍可读但不授权移动或确认到站。Paired HTTP/SQLite 对照同源整帧库存增长可确认、TCP 单槽仅 partial、迟到/丢证已派发为 ambiguous 且不重派；合法 checkpoint v1 保留只读续轮，未知库存不写成计数。Node 22 隔离基线叠加冻结 30 文件：实施方 typecheck/build、15 文件 221/221；独立复核 30 文件哈希及 5 个定向用例。未运行并树矩阵、实机、游戏或真实输入。**blocked-external** · 实际 26.3 PLAY 权威 codec、完整观察和真实动作反馈仍缺证。[复审与实跑 RED](docs/superpowers/evidence/mc-snapshot-navigation-feedback-review.md) · [冻结验证](docs/superpowers/evidence/mc-snapshot-navigation-feedback-fix.md)
