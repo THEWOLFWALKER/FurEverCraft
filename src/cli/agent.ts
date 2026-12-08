@@ -94,18 +94,37 @@ program.command('serve')
   .option('--host <host>', 'loopback host', '127.0.0.1')
   .option('--port <port>', 'port (0 announces one)', value => Number(value), 0)
   .option('--provider-config <file>')
+  .option('--minecraft-knowledge-config <file>', 'explicitly enable the optional Minecraft declared-knowledge source')
   .option('--operator <id>', 'operator id', 'operator_local')
   .option('--owner-stale-ms <ms>', 'owner heartbeat takeover window', value => Number(value), 15_000)
   .option('--session-ttl-ms <ms>', 'paired credential lifetime', value => Number(value), 12 * 60 * 60_000)
   .option('--drain-timeout-ms <ms>', 'bounded shutdown drain', value => Number(value), 5_000)
-  .action(async (options: { workspace: string; stateDir: string; pairCodeFile: string; profile: string; host: string; port: number; providerConfig?: string; operator: string; ownerStaleMs: number; sessionTtlMs: number; drainTimeoutMs: number }) => {
+  .action(async (options: { workspace: string; stateDir: string; pairCodeFile: string; profile: string; host: string; port: number; providerConfig?: string; minecraftKnowledgeConfig?: string; operator: string; ownerStaleMs: number; sessionTtlMs: number; drainTimeoutMs: number }) => {
     if (options.profile !== 'standalone') return fail(new Error('invalid-profile'));
     if (!loopback.has(options.host)) return fail(new HarnessError('invalid-request'));
     try {
       const pairCode = readCode(options.pairCodeFile);
+      // The optional MC adapter is loaded only for an explicit operator flag, and only through a
+      // runtime-computed specifier so the default harness import graph never includes MC modules.
+      let preparedKnowledge: import('../harness/core/runtime.js').RuntimeKnowledgeOptions | undefined;
+      if (options.minecraftKnowledgeConfig) {
+        try {
+          const adapterPath = ['..', 'adapters', 'minecraft', 'knowledge-adapter.js'].join('/');
+          const adapter = await import(adapterPath) as {
+            prepareMinecraftKnowledgeSource: (input: { configFile: string; workspaceId: string }) =>
+              Promise<{ knowledge: import('../harness/core/runtime.js').RuntimeKnowledgeOptions }>;
+          };
+          const prepared = await adapter.prepareMinecraftKnowledgeSource({
+            configFile: options.minecraftKnowledgeConfig,
+            workspaceId: options.workspace,
+          });
+          preparedKnowledge = prepared.knowledge;
+        } catch { throw new HarnessError('mc-knowledge-unavailable'); }
+      }
       const harness = openHarness({
         stateDir: options.stateDir, workspaceId: options.workspace, operatorId: options.operator,
         ...(options.providerConfig ? { providerConfigPath: options.providerConfig } : {}),
+        ...(preparedKnowledge ? { knowledge: preparedKnowledge } : {}),
         ...(Number.isSafeInteger(options.ownerStaleMs) && options.ownerStaleMs > 0 ? { ownerStaleMs: options.ownerStaleMs } : {}),
       });
       let terminalExiting = false;

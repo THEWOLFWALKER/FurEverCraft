@@ -1,8 +1,10 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 可选 MC 声明知识接独立 Harness：默认不加载 MC 模块，需显式受信配置、许可及固定 release ID/version；仅授权 scope/namespace 影响检索和来源计数。搜索、读取、引用及注入保留证据等级，缺证或 `none` 的 reference 不宣称验证。独立 Node22 干净树全量 TypeScript 检查、构建、定向 28/28；另外修改独立夹具以显式 `none` 重跑两个正式 CLI 回环对照，2/2（非另计覆盖）。仅关键词、无实时世界或真实模型调用，未验证真实发行数据或许可。[操作说明](docs/harness/mc-knowledge-adapter.md) · [独立复审](docs/superpowers/evidence/harness-mc-knowledge-independent-review.md)
+
 - **done-limited** · Windows 离线 launcher：合成 3D smoke 要求有效且严格推进的后继帧、库存 `0→1`、已确认执行与效果，先记录 `STOP_OK` 再报 `SMOKE_OK`；独立 slot-only TCP 回环仅证明真实本机转发及 `partial`/未知总库存。独立 Node22 定向 7/7、固定源码构建及实际 staging 布局反例通过（版本缺失/无效/不前进、关闭或停止报告失败均不报成功）；随包说明已核对。作者的 1188 通过/14 跳过、E2E 5/5、Python 3/3 属于前 R3 候选。vendor 已核固定摘要，本轮未组装/上传 ZIP、无 Windows 或真实游戏运行。**not-done** · 以合入 SHA 另跑合并树 typecheck/build、单 worker 全套离线及串行 E2E/Python。[证据与交接](docs/harness/packaging-smoke-3cfcdb4.md)
 
-- **done-limited** · 独立 Harness R3 显式本地向量/混合检索：默认词面、零 embedding 请求；仅数字回环、拒绝重定向，按授权分区正文摘要和向量快照绑定索引与游标。撤权/到期/取消不返回迟到正文或降级正文；真实故障降级按词面阈值，完整 JSON 含降级字段按预算分页。独立 Node22 在 `3cfcdb4` 仅叠 R3 的干净树运行全量 TypeScript 检查、构建和定向 26/26（含 1638 B 分页、503 注入阈值）。**blocked-external** · 真实本地模型质量未验，需已有许可的模型；fixture recall 不是模型指标。**not-done** · 远端 embedding、ANN、MC 源接线。[配置与限制](docs/harness/r3-knowledge-semantic.md) · [独立复审](docs/superpowers/evidence/harness-r3-independent-review.md)
+- **done-limited** · 独立 Harness R3 显式本地向量/混合检索：默认词面、零 embedding 请求；仅数字回环、拒绝重定向，按授权分区正文摘要和向量快照绑定索引与游标。撤权/到期/取消不返回迟到正文或降级正文；真实故障降级按词面阈值，完整 JSON 含降级字段按预算分页。独立 Node22 在 `3cfcdb4` 仅叠 R3 的干净树运行全量 TypeScript 检查、构建和定向 26/26（含 1638 B 分页、503 注入阈值）。**blocked-external** · 真实本地模型质量未验，需已有许可的模型；fixture recall 不是模型指标。**not-done** · 远端 embedding、ANN；本地 MC 适配器是下述独立的 lexical-only 链路，不接 R3 向量。[配置与限制](docs/harness/r3-knowledge-semantic.md) · [独立复审](docs/superpowers/evidence/harness-r3-independent-review.md)
 
 - **done-limited** · 独立 Harness R1/R2：可信本地语料的 4 MiB 单 fd 限额、分区关键词 search/read、逐轮 `knowledge` 授权与整轮派生 history 控制。自动注入默认关，授权时可主动检索；不连接 MC 源。独立 Node22 定向 13/13（正式 CLI 静态 grant 与同进程可变测试 grant 的回环字节分开）；作者定向 38、回归 48（有交叠，不累加），build/typecheck。未验证真实模型、全仓或 R3 向量。[配置与范围](docs/harness/r1-r2-knowledge-retrieval.md) · [独立复审](docs/superpowers/evidence/harness-r1-r2-independent-review.md)
 

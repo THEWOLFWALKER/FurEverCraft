@@ -76,3 +76,16 @@ describe('knowledge context assembly R2', () => {
     expect(first.text).toContain('first body');
   });
 });
+
+describe('knowledge context labels', () => {
+  it('keeps candidate/class evidence labels in text and citations within budget', () => {
+    const context = assembleKnowledgeContext({
+      items: [{ ...hit('note-candidate', 'Recipe plank', '{"n":2}', 9, 'k1_aaaaaaaaaaaaaaaa'), evidence: 'candidate-inherited-unverified', knowledgeClass: 'rule' }],
+      maxBytes: 2048, maxTokens: 512, minScore: 1,
+    });
+    expect(context.text).toContain('class=rule');
+    expect(context.text).toContain('evidence=candidate-inherited-unverified');
+    expect(context.citations[0]).toMatchObject({ evidence: 'candidate-inherited-unverified', knowledgeClass: 'rule' });
+    expect(Buffer.byteLength(context.text, 'utf8')).toBeLessThanOrEqual(2048);
+  });
+});

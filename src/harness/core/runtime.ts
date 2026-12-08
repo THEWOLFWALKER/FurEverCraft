@@ -54,8 +54,23 @@ type HistoryRecord = { goalId: string; revision: number; generation: number; uni
  * Trusted-host knowledge wiring. The model never supplies workspace/version/namespace, and
  * automatic injection is opt-in; tools remain available when auto-injection is off.
  */
+export type RuntimeKnowledgeProvenance = {
+  readonly kind: string;
+  readonly authority: 'declared-knowledge';
+  readonly liveObservation: false;
+  readonly hybrid?: 'not-supported';
+  readonly releaseId?: string;
+  readonly releaseVersion?: string;
+  readonly namespace?: string;
+  readonly permission?: 'local-only';
+  readonly sourceCount?: number;
+  readonly unverifiedSourceCount?: number;
+};
+
 export type RuntimeKnowledgeOptions = {
   source: KnowledgeSource;
+  /** Declared-source provenance for capabilities; never a live-world observation. */
+  provenance?: RuntimeKnowledgeProvenance;
   autoInject: boolean;
   maxResults: number;
   injectMaxBytes: number;
@@ -201,6 +216,7 @@ export class HarnessRuntime {
           available: this.#knowledge.source.available().ok,
           retrieval: this.#knowledge.source.semanticSummary().configured ? this.#knowledge.source.semanticSummary().mode : 'lexical',
           semantic: this.#knowledge.source.semanticSummary(),
+          ...(this.#knowledge.provenance ? { source: this.#knowledge.provenance } : {}),
         }
         : { enabled: false, reason: 'knowledge-not-configured' as const },
       control: 'loopback',

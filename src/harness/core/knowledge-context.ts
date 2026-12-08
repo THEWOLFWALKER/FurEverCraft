@@ -25,6 +25,8 @@ export type KnowledgeContextCitation = {
   readonly id: string;
   readonly version: string;
   readonly source: string;
+  readonly evidence?: 'verified' | 'candidate-inherited-unverified' | 'unverified';
+  readonly knowledgeClass?: 'rule' | 'reference' | 'example';
 };
 
 export type KnowledgeContext = {
@@ -64,7 +66,12 @@ export function assembleKnowledgeContext(options: KnowledgeContextOptions): Know
   for (const item of eligible) {
     const contentKey = `${item.citationId}\u0000${item.title}\u0000${item.snippet}`;
     if (seen.has(contentKey)) { dropped++; continue; }
-    const block = `[${item.citationId}] ${item.title} (version=${item.version}; source=${item.source})\n${item.snippet}`;
+    const labels = [
+      `version=${item.version}`, `source=${item.source}`,
+      ...(item.knowledgeClass !== undefined ? [`class=${item.knowledgeClass}`] : []),
+      ...(item.evidence !== undefined ? [`evidence=${item.evidence}`] : []),
+    ].join('; ');
+    const block = `[${item.citationId}] ${item.title} (${labels})\n${item.snippet}`;
     const blockBytes = bytes(block) + 1;
     const blockTokens = tokens(block) + 1;
     if (usedBytes + blockBytes > maxBytes || usedTokens + blockTokens > maxTokens) {
@@ -73,7 +80,11 @@ export function assembleKnowledgeContext(options: KnowledgeContextOptions): Know
     }
     seen.add(contentKey);
     blocks.push(block);
-    citations.push({ citationId: item.citationId, id: item.id, version: item.version, source: item.source });
+    citations.push({
+      citationId: item.citationId, id: item.id, version: item.version, source: item.source,
+      ...(item.evidence !== undefined ? { evidence: item.evidence } : {}),
+      ...(item.knowledgeClass !== undefined ? { knowledgeClass: item.knowledgeClass } : {}),
+    });
     usedBytes += blockBytes;
     usedTokens += blockTokens;
   }

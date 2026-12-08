@@ -45,6 +45,8 @@ export type OpenHarnessOptions = {
   operatorId: string;
   providerConfigPath?: string;
   ownerStaleMs?: number;
+  /** Optional prepared knowledge source (for example the explicit Minecraft adapter). */
+  knowledge?: import('./core/runtime.js').RuntimeKnowledgeOptions;
 };
 
 /** Composition is the only place allowed to choose concrete provider/storage. */
@@ -69,7 +71,7 @@ export function openHarness(options: OpenHarnessOptions): {
     throw error;
   }
   let provider: CompatibleProvider | undefined;
-  let knowledge: RuntimeKnowledgeOptions | undefined;
+  let knowledge: RuntimeKnowledgeOptions | undefined = options.knowledge;
   try {
     if (options.providerConfigPath) {
       const loaded = loadProviderConfig(options.providerConfigPath);
@@ -92,7 +94,10 @@ export function openHarness(options: OpenHarnessOptions): {
         throw error;
       }
       provider = new CompatibleProvider(loaded, { budget: store, bootId });
-      if (loaded.knowledge?.enabled) {
+      if (options.knowledge && loaded.knowledge?.enabled) {
+        throw new HarnessError('invalid-request');
+      }
+      if (!options.knowledge && loaded.knowledge?.enabled) {
         try {
           const partition = loadLocalKnowledgeIndex({
             file: loaded.knowledge.indexPath,

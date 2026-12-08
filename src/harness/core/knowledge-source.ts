@@ -23,6 +23,8 @@ export type KnowledgeBinding = {
   readonly maxEntries: number;
 };
 
+export type KnowledgeEvidence = 'verified' | 'candidate-inherited-unverified' | 'unverified';
+
 export type KnowledgeEntry = {
   readonly id: string;
   readonly title?: string;
@@ -31,6 +33,10 @@ export type KnowledgeEntry = {
   readonly version: string;
   readonly namespace: string;
   readonly workspaceId: string;
+  /** Declared evidence level; absent means the source did not provide a label. */
+  readonly evidence?: KnowledgeEvidence;
+  /** Declared knowledge class; absent means the source did not provide a label. */
+  readonly knowledgeClass?: 'rule' | 'reference' | 'example';
 };
 
 /**
@@ -227,6 +233,8 @@ export type KnowledgeSearchHit = {
   readonly namespace: string;
   readonly source: string;
   readonly score: number;
+  readonly evidence?: KnowledgeEvidence;
+  readonly knowledgeClass?: 'rule' | 'reference' | 'example';
 };
 
 export type KnowledgeSemanticSummary = {
@@ -290,6 +298,8 @@ export type KnowledgeReadResult =
     readonly id: string;
     readonly title: string;
     readonly source: string;
+    readonly evidence?: KnowledgeEvidence;
+    readonly knowledgeClass?: 'rule' | 'reference' | 'example';
     readonly text: string;
     readonly offset: number;
     readonly nextOffset?: number;
@@ -425,6 +435,8 @@ export class KnowledgeSource {
         namespace: item.entry.namespace,
         source: item.entry.source,
         score: item.score,
+        ...(item.entry.evidence !== undefined ? { evidence: item.entry.evidence } : {}),
+        ...(item.entry.knowledgeClass !== undefined ? { knowledgeClass: item.entry.knowledgeClass } : {}),
       }));
       const more = offset + packed.length < ranked.length;
       return {
@@ -601,6 +613,8 @@ export class KnowledgeSource {
         namespace: item.entry.namespace,
         source: item.entry.source,
         score: Number(item.score.toFixed(6)),
+        ...(item.entry.evidence !== undefined ? { evidence: item.entry.evidence } : {}),
+        ...(item.entry.knowledgeClass !== undefined ? { knowledgeClass: item.entry.knowledgeClass } : {}),
       }));
       const more = offset + packed.length < candidates.length;
       return {
@@ -692,6 +706,8 @@ export class KnowledgeSource {
       id: entry.id,
       title: entry.title ?? entry.id,
       source: entry.source,
+      ...(entry.evidence !== undefined ? { evidence: entry.evidence } : {}),
+      ...(entry.knowledgeClass !== undefined ? { knowledgeClass: entry.knowledgeClass } : {}),
       text: chunk.text,
       offset: start,
       ...(chunk.nextOffset < totalBytes ? {

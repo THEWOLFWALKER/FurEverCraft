@@ -34,6 +34,7 @@ export const HARNESS_ERROR_CODES = [
   'shutdown-drain-timeout',
   'shutdown-settle-failed',
   'shutdown-close-failed',
+  'mc-knowledge-unavailable',
   'internal',
 ] as const;
 
