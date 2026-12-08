@@ -11,6 +11,7 @@ import { RelayObserverMonitor } from './service/entry.js';
 import { BridgeService } from './service/orchestrator.js';
 import { ProcessSupervisor } from './supervisor.js';
 import { createWindowsDryRunMonitor } from './windows/dry-run-monitor.js';
+import { projectMinecraftReadiness, type MinecraftCandidateReadiness } from './minecraft/readiness.js';
 
 function unavailable(): never { throw new Error('verified-client-body-unavailable'); }
 
@@ -72,7 +73,8 @@ class CandidateObservation {
     const connection = this.connection;
     let freshness: 'current' | 'stale' | 'unknown' = 'unknown';
     try { freshness = this.projection?.peek().freshness ?? 'unknown'; } catch { /* no anchor */ }
-    const state = connection?.retired ? 'gap' : freshness === 'current' ? 'candidate-anchor' : this.projection ? 'awaiting-anchor' : 'awaiting-play';
+    const state: MinecraftCandidateReadiness['state'] = connection?.retired ? 'gap' : freshness === 'current'
+      ? 'candidate-anchor' : this.projection ? 'awaiting-anchor' : 'awaiting-play';
     // Publish evidence metadata only. Candidate bytes do not establish stable
     // identity or a trustworthy pose, and cannot fill the top-level body fields.
     return {
@@ -113,6 +115,12 @@ export function createClientOfflineBridge(config?: ProfileConfig) {
       observer: { enabled: true, candidatePlay: candidateEnabled },
     }),
   }) : undefined;
+  const candidateStatus = () => candidate?.status() ?? { state: 'disabled' as const };
+  const readinessFor = (status: ReturnType<typeof candidateStatus>) => projectMinecraftReadiness({
+    state: status.state,
+    sessionPresent: 'generation' in status && status.generation !== undefined,
+    freshness: 'anchorEvidence' in status ? status.anchorEvidence?.freshness ?? 'unknown' : 'unknown',
+  });
   let service!: BridgeService;
   const monitor = relay && new RelayObserverMonitor(
     event => service.publishObserver(event),
@@ -132,7 +140,11 @@ export function createClientOfflineBridge(config?: ProfileConfig) {
       start: () => monitor?.start(),
       async stop() { await monitor?.stop(); },
       onFailure: listener => monitor?.onFailure(listener) ?? (() => undefined),
-      state: () => ({ listenPort: relay?.state === 'running' ? monitor?.localPort() : undefined, transport: monitor?.state(), candidate: candidate?.status() ?? { state: 'disabled' } }),
+      state: () => {
+        const status = candidateStatus();
+        return { listenPort: relay?.state === 'running' ? monitor?.localPort() : undefined,
+          transport: monitor?.state(), candidate: status, minecraft: readinessFor(status) };
+      },
     },
     controlReadiness: () => ({ ready: false, reasons }),
     onEvent(event) {
@@ -145,5 +157,6 @@ export function createClientOfflineBridge(config?: ProfileConfig) {
     snapshot: unavailable, cell: () => 'unknown', walk: unavailable, place: unavailable, setUi: unavailable,
     async shutdown() { unsubscribe?.(); candidate?.reset(); },
   };
-  return { body, clock, bridgeService: { service }, observationReady: () => false, inputsEnabled: false };
+  return { body, clock, bridgeService: { service }, observationReady: () => false, inputsEnabled: false,
+    inspectReadiness: () => readinessFor(candidateStatus()) };
 }

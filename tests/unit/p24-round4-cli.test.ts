@@ -268,6 +268,9 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
       throw new Error('client-offline-status-timeout: ' + JSON.stringify(status));
     }
     const ready = await stateWhere(status => Number.isInteger(status.bridgeStatus?.observer?.listenPort));
+    const report = (status: any) => status.bridgeStatus.observer.minecraft;
+    const unknownDomains = { pose: 'unknown', inventory: 'unknown', world: 'unknown', ui: 'unknown' };
+    expect(report(ready)).toMatchObject({ actual: { state: 'unknown', reason: 'no-candidate-session' }, observation: unknownDomains });
     const incoming = once(upstream, 'connection');
     const client = net.connect(ready.bridgeStatus.observer.listenPort, '127.0.0.1');
     sockets.push(client);
@@ -313,6 +316,13 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
     });
     expect(candidate.bridgeStatus.observer.candidate.generation).toEqual(awaitingCandidate.generation);
     expect(candidate.bridgeStatus.observer.candidate.anchorEvidence).toEqual({ source: 'synthetic', freshness: 'current' });
+    const candidateReport = report(candidate);
+    expect(candidateReport).toMatchObject({
+      expected: { release: '26.3' }, actual: { state: 'unknown', reason: 'no-trusted-version-evidence' },
+      candidate: { state: 'candidate-anchor', freshness: 'current', source: 'synthetic' },
+      observation: unknownDomains, effect: { state: 'unavailable', controlEligible: false },
+    });
+    expect(candidateReport.candidate).not.toHaveProperty('generation');
     expect(candidate.body).toBeUndefined();
     expect(candidate.position).toBeUndefined();
     expect(candidate.inventory).toBeUndefined();
@@ -323,12 +333,27 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
     const text = Buffer.from('this could be an echoed password');
     await transfer(server, client, Buffer.concat([Buffer.from([text.length + 5, 0x7c, 8, 0, text.length]), text, Buffer.from([0])]));
     expect(JSON.stringify(await stateWhere(status => status.state === 'read-only'))).not.toContain(text.toString());
+    const stale = await stateWhere(status => report(status)?.candidate.freshness === 'stale');
+    expect(report(stale)).toMatchObject({ candidate: { state: 'awaiting-anchor', freshness: 'stale' }, observation: unknownDomains });
     client.destroy(); server.destroy();
     const disconnected = await stateWhere(status => status.bridgeStatus.observer.candidate.state === 'awaiting-play');
     expect(disconnected.bridgeStatus.observer.candidate).toMatchObject({ scope: { status: 'unresolved' }, source: 'synthetic', controlEligible: false });
     expect(disconnected.bridgeStatus.observer.candidate).not.toHaveProperty('generation');
     expect(disconnected.bridgeStatus.observer.candidate).not.toHaveProperty('anchorEvidence');
     expect(disconnected).toMatchObject({ observation: { fields: unknownFields }, gameInput: { allowed: false } });
+    expect(report(disconnected)).toMatchObject({ actual: { reason: 'no-candidate-session' }, candidate: { freshness: 'unknown' }, observation: unknownDomains });
+    const nextIncoming = once(upstream, 'connection');
+    const nextClient = net.connect(ready.bridgeStatus.observer.listenPort, '127.0.0.1');
+    sockets.push(nextClient);
+    const [nextServer] = await nextIncoming as [net.Socket];
+    sockets.push(nextServer);
+    await transfer(nextClient, nextServer, hello);
+    const next = await stateWhere(status => Boolean(status.bridgeStatus.observer.candidate.generation));
+    expect(next.bridgeStatus.observer.candidate.generation.sessionEpoch).not.toBe(awaitingCandidate.generation.sessionEpoch);
+    expect(report(next)).toMatchObject({ actual: { reason: 'no-trusted-version-evidence' }, candidate: { state: 'awaiting-play', freshness: 'unknown' }, observation: unknownDomains });
+    await transfer(nextServer, nextClient, Buffer.from('0101', 'hex')); // Fixture encryption request: relay forwards it, candidate gaps.
+    const encrypted = await stateWhere(status => report(status)?.candidate.state === 'gap');
+    expect(report(encrypted)).toMatchObject({ actual: { state: 'unknown' }, candidate: { freshness: 'unknown' }, observation: unknownDomains, effect: { controlEligible: false } });
     expect(serving.stderr()).not.toContain(text.toString());
   } finally {
     sockets.forEach(socket => socket.destroy());
@@ -336,6 +361,62 @@ it('runs the client-offline serve relay and fences the candidate body across IPC
     await closeServer(upstream);
   }
 }, 20_000);
+
+it('reports no candidate session while a raw relay with candidate observation disabled forwards bytes', async () => {
+  const config = join(tempDir(), 'raw.json');
+  const upstream = net.createServer();
+  await listen(upstream);
+  const sockets: net.Socket[] = [];
+  const token = 'raw-fixture-bearer';
+  writeFileSync(config, JSON.stringify({ profile: 'client-offline', targetHost: '127.0.0.1',
+    targetPort: (upstream.address() as AddressInfo).port, listenPort: 0, allowMinecraftUpstream: true, observeCandidate: false }));
+  const serving = startServe([], ['--config', config, '--db', ':memory:', '--port', '0'], {
+    MINECRAFT_AGENT_PAIRING_CODE: 'raw-fixture-pairing', MINECRAFT_AGENT_CLI_TOKEN: token,
+  });
+  try {
+    const { listening: url } = await serving.ready;
+    const readObserver = async () => {
+      const response = await fetch(url + '/api/v1/status', { headers: { authorization: `Bearer ${token}` } });
+      expect(response.ok).toBe(true);
+      return (await response.json()).bridgeStatus?.observer;
+    };
+    let observer = await readObserver();
+    const deadline = Date.now() + 4_000;
+    while (!Number.isInteger(observer?.listenPort) && Date.now() < deadline) {
+      await delay(20);
+      observer = await readObserver();
+    }
+    expect(Number.isInteger(observer?.listenPort)).toBe(true);
+    const incoming = once(upstream, 'connection');
+    const client = net.connect(observer.listenPort, '127.0.0.1');
+    sockets.push(client);
+    const [server] = await incoming as [net.Socket];
+    sockets.push(server);
+    const bytes = Buffer.from('08008906017863dd02', 'hex');
+    const received = (async () => {
+      const chunks: Buffer[] = [];
+      let length = 0;
+      while (length < bytes.length) {
+        const [chunk] = await once(server, 'data') as [Buffer];
+        chunks.push(chunk);
+        length += chunk.length;
+      }
+      return Buffer.concat(chunks);
+    })();
+    client.write(bytes);
+    expect(await received).toEqual(bytes);
+    expect((await readObserver()).minecraft).toMatchObject({
+      actual: { state: 'unknown', reason: 'no-candidate-session' },
+      candidate: { state: 'disabled', source: 'none', freshness: 'unknown' },
+      observation: { pose: 'unknown', inventory: 'unknown', world: 'unknown', ui: 'unknown' },
+      effect: { state: 'unavailable', controlEligible: false },
+    });
+  } finally {
+    sockets.forEach(socket => socket.destroy());
+    await stopChild(serving.child);
+    await closeServer(upstream);
+  }
+}, 15_000);
 
 describe('offline protocol player through the public serve entry point', () => {
   it('restores a saved goal from SQLite and plans against a fresh body after restarting serve', async () => {
