@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Harness B0 本地 `agent doctor`：仅检查操作者选定的 Linux 受信声明；16 KiB 上限及单非阻塞 fd，拒绝 FIFO、链接、不可信祖先和原始 `..`，仅返回固定脱敏字段。独立 Node22 三种真实 CLI 路径对照通过；作者定向 58/58、build/typecheck，非全仓。只反映声明，不证明内核能力。B1 受限托管卷、B2 固定 canary 已分别落地；完整 G1/G2、通用项目 worker 与 `exec` 仍 `not-done`。[用法与限制](docs/harness/b0-isolation-capability-probe.md) · [独立复审](docs/superpowers/evidence/harness-b0-independent-review.md)
+
 - **done-limited** · Harness B2 固定 Linux canary：普通 UID 的真实 namespace 内运行源码构建的固定程序；只读工具、隔离合成宿主/兄弟/控制路径与 env/FD、拒绝网络和有界私有暂存，另有 host 对象 lease、严格帧序和不可用 admission。独立 Node22 定向 4/4；作者定向 17/17，非全仓。无可信 cgroup v2 委派时项目派发为零；标称已配置也未接 worker。**not-done** · 任意项目 worker、真实 B1 锁内桥接、合格 cgroup/整树回收、G1/G2、持久效果以及 `exec`。[实际范围](docs/harness/b2-fixed-canary.md) · [下一包（不等 cgroup 的卷桥及 R1/R2）](docs/superpowers/plans/2026-12-08-harness-b2-worker-slice.md#next-offline-packages-not-gated-on-cgroup-availability)
 
 - **done-limited** · Harness B1 本地托管卷：Node22 operator 专用入口 + 预装 C17/Linux UAPI 工具链构建的 native broker，仅可信同 UID 父路径与支持的同一根挂载本地 ext（验收 ext4）。隔离 inode lease、no-replace 导出、私有带标记代提升和原子指针；独立实际 SIGKILL crash 定向 6/6（标记前、指针前后、接管与未知 inode/字节保留），作者定向 15/15 + build/typecheck；无全仓、断电/device/bind 或恶意同 UID 安全证明。**not-done** · B2 只接可信授权卷身份并另证 G1/G2、整树回收；不开放 `exec`，不声称 C 发布闸或共享 CLI 已集成。[入口、工具链与 B2 交接](docs/harness/b1-managed-volume.md) · [独立复审](docs/superpowers/evidence/harness-b1-managed-volume-review.md)

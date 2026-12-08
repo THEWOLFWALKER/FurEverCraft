@@ -6,15 +6,19 @@ import { join } from 'node:path';
 export const CLI = join(process.cwd(), 'dist', 'cli', 'agent.js');
 
 export function tempDir(prefix: string) { return mkdtempSync(join(tmpdir(), prefix)); }
+/** A trusted-style local test directory under the repo (ancestors are not group/other writable). */
+export function trustedTempDir(prefix: string) { return mkdtempSync(join(process.cwd(), `.${prefix}`)); }
 
-export function runCli(args: string[], env: NodeJS.ProcessEnv = {}): Promise<{ code: number | null; stdout: string; stderr: string }> {
+export function runCli(args: string[], env: NodeJS.ProcessEnv = {}, timeoutMs = 0): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [CLI, ...args], { cwd: process.cwd(), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = ''; let stderr = '';
     child.stdout.on('data', chunk => { stdout += String(chunk); });
     child.stderr.on('data', chunk => { stderr += String(chunk); });
-    child.on('error', reject);
-    child.on('exit', code => resolve({ code, stdout, stderr }));
+    let timer: NodeJS.Timeout | undefined;
+    if (timeoutMs > 0) timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.on('error', error => { if (timer) clearTimeout(timer); reject(error); });
+    child.on('exit', code => { if (timer) clearTimeout(timer); resolve({ code, stdout, stderr }); });
   });
 }
 

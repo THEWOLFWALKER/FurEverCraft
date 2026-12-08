@@ -9,6 +9,7 @@ Integration status: `done-limited` for the standalone local control plane and au
 | Create workspace | `node dist/cli/agent.js workspace create --state-dir <private-dir>` → `{"ok":true,"workspaceId":"ws_<24hex>","stateDir":...}` |
 | Serve (loopback, standalone) | `node dist/cli/agent.js serve --profile standalone --workspace <id> --state-dir <dir> --host 127.0.0.1 --port 0 --pair-code-file <file> [--provider-config <file>]` → announces `{"event":"listening","url":"http://127.0.0.1:<port>"}` |
 | Attach (pair + command) | `node dist/cli/agent.js attach --url <url> --pair-code-file <file> [--goal <text>] [--message <text>] [--exit]` |
+| Read-only isolation self-check | `node dist/cli/agent.js doctor [--isolation-config <trusted-local-file>]` |
 | npm script | `npm run agent -- <subcommand>…` |
 
 Operator security settings: `--owner-stale-ms` (heartbeat takeover window, default 15000),
@@ -28,6 +29,34 @@ Credential kinds are bound at issuance:
   secret cannot authenticate as cookie. Malformed cookies are a stable 401.
 - `GET /operations/:requestId` without a session is `409 operation-ambiguous` when the same ID
   exists in more than one session; `?sessionId=` selects one.
+
+## B0 · read-only Linux isolation capability probe
+
+`src/adapters/workspace/linux-capabilities.ts` adds `probeLinuxIsolation()` and the `agent doctor`
+self-check. It reads only an operator-provided trusted declaration; it never spawns a project or
+host command, imports project code, opens sockets, installs/downloads, modifies the host, writes
+state or registers a tool. Required checks cover Linux platform, trusted config, isolation
+primitives, read-only/immutable toolchain, closed communication, resource limits and whole-tree
+reclamation.
+
+The probe keeps dependency evidence separate from proof:
+
+- `prerequisites-present` = declaration lists every required primitive;
+- `proof: none`, `verification.g1/g2: not-run` always;
+- `exec.registered/available: false` always, reason `isolation-backend-unavailable`.
+
+The CLI output contains no config path, env values, host names or raw errors. Missing/invalid
+config is a stable unavailable report, not a clean/available claim. The trusted loader is
+fail-closed: Linux-only, one `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` fd, fstat regular/permission/size
+check, 16 KiB byte cap with limit+1 read, raw `..` rejection before normalization, open of the
+validated normalized path, no symlink ancestors, no group/other-writable or untrusted-UID
+ancestors, and fixed `isolation-config-invalid` for FIFO/device/directory/symlink/growth/untrusted
+paths. See
+[b0-isolation-capability-probe.md](b0-isolation-capability-probe.md).
+
+`tests/harness/isolation-fixtures.ts` is the reusable B1/B2 sentinel fixture: per-run temporary
+host/sibling/control/env canaries, `assertNoSentinel`, and deterministic temp cleanup. Its contract
+is [b1-b2-acceptance-fixture.md](b1-b2-acceptance-fixture.md). [B1](b1-managed-volume.md) has a limited local managed volume; [B2](b2-fixed-canary.md) has a fixed trusted canary and admission-only protocol. Full isolation and general `exec` remain unimplemented.
 
 ## Command persistence and receipts
 
@@ -162,6 +191,11 @@ re-running green:
 - terminal result always `clean: true` → unclean drain/settle tests failed
 - swallowed `releaseOwner` failure → real DB-trigger release test failed (clean instead of settle-failed)
 - unguarded/unbound release → takeover lease-preservation test failed
+- B0 probe claimed exec availability with prerequisites → capability test failed
+- B0 doctor emitted the config path → doctor leakage test failed
+- removed the 16 KiB/sentinel read gate → real-CLI over-limit test failed
+- followed symlinks/ancestors → real-CLI final/ancestor symlink tests failed
+- allowed raw `..` before normalization → real-CLI symlink+`..` control test failed
 
 The final suite below is green; the mutations are not present in the tree.
 
@@ -174,18 +208,20 @@ npx tsc --noEmit -p tsconfig.json
 npx vitest run --config vitest.config.ts --maxWorkers=1 --minWorkers=1 \
   tests/unit/harness-tool-registry.test.ts tests/unit/harness-dependencies.test.ts \
   tests/unit/harness-provider.test.ts tests/unit/harness-runtime-unknown.test.ts \
-  tests/unit/harness-grant-store.test.ts \
+  tests/unit/harness-grant-store.test.ts tests/unit/harness-linux-capabilities.test.ts \
+  tests/unit/harness-isolation-fixtures.test.ts \
   tests/integration/harness-core-cli.test.ts tests/integration/harness-compatible-http.test.ts \
   tests/integration/harness-owner-fence.test.ts tests/integration/harness-grant-budget.test.ts \
-  tests/integration/harness-shutdown-terminal.test.ts
+  tests/integration/harness-shutdown-terminal.test.ts tests/integration/harness-isolation-doctor.test.ts
 ```
 
-Current local result: **10 files, 47 tests passed**; full-repo `tsc --noEmit` and build exit 0
-(Node 22.23.4). Witnesses include built CLI child processes,
+Current local result: **13 files, 58 tests passed**; full-repo `tsc --noEmit` exits 0 and
+`npm run build` exits 0 (Node 22.23.4). Witnesses include built CLI child processes,
 a second `serve` process on the same DB, SIGSTOP/SIGCONT fencing of only the recorded test child,
 independent read-only SQLite/WAL inspection, loopback provider request counters/holds, SSE bytes,
 credential-kind probes, shutdown-with-stalled-provider evidence, a real SQLite release trigger,
-normal lease release, and takeover lease preservation.
+normal lease release, takeover lease preservation, and read-only doctor output with no env/path
+leakage. B0 probe pass is explicitly not G1/G2 acceptance and exec remains unregistered.
 
 ## Not done / limitations
 

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { createWorkspace, openHarness } from '../harness/composition.js';
 import { createAgentServer } from '../server/agent.js';
 import { HarnessError, type CommandName } from '../harness/ports.js';
+import { ISOLATION_UNAVAILABLE_REASON, loadTrustedIsolationConfig, probeLinuxIsolation } from '../adapters/workspace/linux-capabilities.js';
 
 const id = (prefix: string) => `${prefix}_${randomBytes(12).toString('hex')}`;
 const loopback = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -57,6 +58,25 @@ async function command(url: string, token: string, commandName: CommandName, pay
 
 const program = new Command();
 program.name('agent').description('Independent Agent harness control entry').version('0.1.0');
+
+program.command('doctor')
+  .description('Read-only isolation capability self-check; never spawns a project, installs or modifies the host')
+  .option('--isolation-config <file>', 'trusted local host declaration')
+  .action((options: { isolationConfig?: string }) => {
+    const loaded = options.isolationConfig ? loadTrustedIsolationConfig(options.isolationConfig) : undefined;
+    const capability = probeLinuxIsolation({
+      platform: process.platform,
+      ...(loaded?.ok ? { hostConfig: loaded.config } : {}),
+    });
+    print({
+      ok: true,
+      doctor: {
+        exec: { registered: false, available: false, reason: ISOLATION_UNAVAILABLE_REASON },
+        isolation: capability,
+        config: loaded ? { loaded: loaded.ok, ...(loaded.ok ? {} : { code: loaded.code }) } : { loaded: false },
+      },
+    });
+  });
 
 program.command('workspace')
   .command('create')
