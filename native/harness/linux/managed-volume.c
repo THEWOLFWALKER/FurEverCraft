@@ -432,8 +432,9 @@ static bool run(int argc, char **argv) {
     const char *mode=argv[1], *state_path=argv[2];
     bool create=!strcmp(mode,"create"), inspect=!strcmp(mode,"inspect"), pin=!strcmp(mode,"pin-read"),
         stage_in=!strcmp(mode,"stage-import"), stage_out=!strcmp(mode,"stage-export"),
-        stage=stage_in || stage_out, importing=stage_in || !strcmp(mode,"import"), exporting=stage_out || !strcmp(mode,"export");
-    if ((create && argc!=3) || (inspect && argc!=4) || ((importing || exporting) && argc!=5) ||
+        snapshot=!strcmp(mode,"job-snapshot"), stage=stage_in || stage_out, importing=stage_in || !strcmp(mode,"import"),
+        exporting=snapshot || stage_out || !strcmp(mode,"export");
+    if ((create && argc!=3) || (inspect && argc!=4) || ((importing || exporting) && argc!=(snapshot?6:5)) ||
         (pin && argc!=7) || (!create && !inspect && !pin && !importing && !exporting)) return set_error("workspace-volume-invalid-command");
     if (!create && !id_ok(argv[3])) return set_error("workspace-volume-invalid-id");
     struct endpoint state={.parent=-1,.fd=-1};
@@ -480,6 +481,7 @@ static bool run(int argc, char **argv) {
     if (!read_current(vol,old)) return false;
     if (inspect) { report(workspace,old,false); return true; }
     if (pin) return pin_read(state_path,&state,workspace,vol,old,argv[4],argv[5],argv[6]);
+    if (snapshot && (!id_ok(argv[5]) || strcmp(old,argv[5]))) return set_error("workspace-volume-pin-stale");
     struct stat volume_stat;
     if (fstat(vol,&volume_stat)) return set_error(IO);
     struct endpoint external={.parent=-1,.fd=-1};
@@ -500,12 +502,17 @@ static bool run(int argc, char **argv) {
         source=external.fd; before=external.stat;
     } else {
         if (!not_under(external.parent,&state.stat)) return false;
+        if (snapshot) {
+            struct stat parent;
+            if (fstat(external.parent,&parent) || !not_under(state.fd,&parent)) return set_error(UNSAFE);
+        }
         struct stat st;
         if (fstatat(external.parent,external.leaf,&st,AT_SYMLINK_NOFOLLOW)==0) return set_error("workspace-volume-target-exists");
         if (errno!=ENOENT) return set_error(UNSAFE);
         strcpy(generation,old); snprintf(dirname,sizeof(dirname),"g%s",generation);
         source=open_safe(vol,dirname,O_RDONLY|O_DIRECTORY);
         if (source<0 || fstat(source,&before)) return set_error(IO);
+        if (snapshot && (!trusted_dir(source,true,false) || !generation_marker(source,dirname))) return set_error(CHANGED);
         char nonce[33]; if (!random_id(nonce)) return false;
         snprintf(dirname,sizeof(dirname),"t%s",nonce);
         if (mkdirat(external.parent,dirname,0700)) return set_error(IO);
@@ -536,6 +543,12 @@ static bool run(int argc, char **argv) {
     int dest_parent=importing?vol:external.parent;
     if (!directory_at(state.fd,workspace,&still) || !same(&still,&volume_stat) ||
         !directory_at(dest_parent,dirname,&dest_name) || fstat(dest,&dest_stat) || !same(&dest_stat,&dest_name)) return set_error(CHANGED);
+    if (snapshot) {
+        char current[33], base_name[34];
+        snprintf(base_name,sizeof(base_name),"g%s",generation);
+        if (!read_current(vol,current) || strcmp(current,generation) || !generation_marker(source,base_name) ||
+            !directory_at(vol,base_name,&still) || !same(&still,&before)) return set_error(CHANGED);
+    }
     if (importing) {
         if (!promote_generation(vol,dirname,canonical,dest)) return false;
         strcpy(saved_stage,canonical);

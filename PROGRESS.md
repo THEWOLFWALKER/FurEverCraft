@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · B2 私有 job 暂存：锁内复制绑定的 B1 代，单进程内有界读写，完成时仅返回绑定原代的待验证差异元数据；原树和后继代不变。异常 authority 固定码脱敏，撤销/到期/关闭拒绝迟到结果，重绑定不清理替换目录。独立 Node22 隔离树 typecheck/build、35/35，另跑精确配额、排队写、关闭竞态及清理身份对照。无提权、项目启动或发布；通用 worker、G1/G2/G3 和 C 发布闸仍 `not-done`。[合同与复审](docs/harness/b2-job-stage.md)
+
 - **done-limited** · MC 采石跨目标验收：脚本经正式模型工具采集、记录已验证锚点并离开；新 runtime、目标及 body epoch 下用同一 SQLite 锚点实际返回，封堵则不确认。独立 Node22 隔离树三文件 9/9，撤销封堵的负对照按预期失败。仅锚点/执行效果记录持久化，世界、位姿和库存由夹具重建；不验证真实模型、游戏连续运行或 Windows。[验收说明](docs/minecraft/mc-quarry-cross-goal-acceptance.md)
 
 - **done-limited** · MC 模型变化摘要：受信绑定帧的目标相关变化有界发送；按真实会话、目标修订及 body 身份分区，确认凭证绑定实际请求条目，失败/取消/迟到不误消费，正常确认后同帧不重复。续轮独立分区，不重放确认动作。独立 Node22 仅叠冻结 MC 包的隔离树 typecheck/build、46/46；作者同一冻结摘要的共享树全套 139 文件、1253 通过、14 个 Windows 条件跳过。仅 synthetic/fixture；无真实 26.3、外部模型或 Windows 证据，不涉及打包。[摘要说明](docs/minecraft/mc-change-summary.md) · [独立复审](docs/superpowers/evidence/mc-change-summary-independent-review.md#独立终审按实际请求确认)
