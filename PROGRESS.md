@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Windows RC3 用户实跑（核对基线 `9cc233a`）：四份报告中一份环境自检、三份完整合成回环，验证用户机器上的 Windows x64 便携 Node/SQLite、诊断、模拟采石和正常退出；不证明 Minecraft 版本/真实动作、断网状态、Defender/组织策略，不含独立菜单 `2` 记录。下方 RC3 未实测表述指打包时的验证范围。**blocked-external / not-done** · 可信 26.3 游戏只读观测并非仅缺包装；raw relay 不能解读加密登录后的 PLAY，候选数据不是可信 body，普通单人整合服不经过外置 relay。不必启动游戏、开 LAN 或改安全配置。[源码与回报证据](docs/superpowers/evidence/windows-rc3-user-readonly-readiness-9cc233a.md) · [Windows 用户说明](docs/user-testing/windows-rc3-user-followup-9cc233a.md)
+
 - **done-limited** · 当前交付说明包（`4249c1e`）：新增 [current-delivery-4249c1e.md](docs/user-testing/current-delivery-4249c1e.md)，汇总 Linux source 与 Windows RC3 分界、RC3 SHA/不含 workspace note、默认端口/DB、pairing、稳定 scope/body/provider/gates、accepted/confirmed/unknown/ambiguous/拒绝语义、workspace note Linux-only stdin/CLI/HTTP 合同、Windows 未实测、外部门槛和秘密上传禁令。未改产品或 RC3；轻量 help/diff-check 已通过。
 
 - **done-limited** · 文档/正式 workspace.consult 使用路径一致性审计（`b9d1abb`）：README、离线用户测试、Windows 离线指南均未把 workspace note 误写成普通 Web/Windows 功能，也未建议 stale command、错误参数、重启 replay 或无笔记启动；该能力保持 Linux/source-only，paired loopback、完整 scope、stdin ≤4096 bytes、固定 `explore/gather/unspecified`、CLI/HTTP consult/cancel 合同已由源码实现。Node22 build 与 `serve --help`/`attach --help` 检查通过；未改功能、未扩 Windows ZIP、RC3 不含 workspace note。[审计证据](docs/superpowers/evidence/workspace-note-docs-b9d1abb.md)
