@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · MC S04 定向回归：修正模拟挖掘 sink 遗漏 `beforeDispatch` 的夹具前提，沿真实技能/网关调用链核对超时、取消及派发异常均不会确认；SQLite 关库重开只证明待定行持久化，恢复不重放由独立 C2 用例验证。独立 Node22 复跑 S04 + C2 29/29；移除取消调用后反例因归因为超时而失败。作者定向 46/46 + typecheck；仅离线夹具，非全仓、非实机，无生产代码改动。[证据与边界](docs/harness/mc-s04-gateway-fix.md)
+
 - **done-limited** · Harness B1→B2 可信只读 pin：同卷共享 inode 锁内按租约绑定 current，消费至多一个 64 KiB 文件，FD 3 只传正文，交付前复查 owner/epoch/generation/deadline；原生 broker 死亡和关闭释放锁，不公开路径/FD/模型工具、不派发项目。独立 Node22 定向 9/9，并验证 64 KiB 边界、读后到期和在途撤销不返回字节；作者 23/23 + build/typecheck，非全仓。**not-done** · job stage、真实 worker/cgroup、完整 G1/G2/G3、C 发布闸和 `exec`。[接口与证据](docs/harness/b1-b2-pinned-read.md)
 
 - **done-limited** · Harness B0 本地 `agent doctor`：仅检查操作者选定的 Linux 受信声明；16 KiB 上限及单非阻塞 fd，拒绝 FIFO、链接、不可信祖先和原始 `..`，仅返回固定脱敏字段。独立 Node22 三种真实 CLI 路径对照通过；作者定向 58/58、build/typecheck，非全仓。只反映声明，不证明内核能力。B1 受限托管卷、B2 固定 canary 已分别落地；完整 G1/G2、通用项目 worker 与 `exec` 仍 `not-done`。[用法与限制](docs/harness/b0-isolation-capability-probe.md) · [独立复审](docs/superpowers/evidence/harness-b0-independent-review.md)

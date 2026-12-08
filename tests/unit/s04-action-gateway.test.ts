@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeClientBridge } from '../../src/bridge/fake/index.js';
 import { ManualClock, type BodyContext } from '../../src/contracts/index.js';
@@ -128,8 +131,11 @@ describe('S04 ActionGateway is the single effect write path', () => {
     const runtime = track(createRuntime({ bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
     let reachedDispatch!: () => void;
     const atDispatch = new Promise<void>(resolve => { reachedDispatch = resolve; });
-    const dig = vi.spyOn(adapter, 'digBlock').mockImplementation(() => {
+    const dig = vi.spyOn(adapter, 'digBlock').mockImplementation((_pos, _block, options) => {
       reachedDispatch();
+      // Honor the DigOptions contract: production calls beforeDispatch immediately before
+      // crossing the durable barrier, so the test sink must do the same.
+      options?.beforeDispatch?.();
       return new Promise(() => undefined);
     });
     const running = runtime.router.invoke({ id: 'timed-dig', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'coal_ore', count: 2 }) });
@@ -140,6 +146,55 @@ describe('S04 ActionGateway is the single effect write path', () => {
     expect(result.ok).toBe(false);
     expect(dig).toHaveBeenCalledTimes(1);
     expect(runtime.store.listEffects()).toMatchObject([{ status: 'ambiguous', evidence: { reason: 'dig-dispatch-timeout' } }]);
+  });
+
+  it('settles a cancelled 3D dispatch ambiguous after the barrier and never confirms it', async () => {
+    const { clock, world, adapter } = make3D();
+    world.setBlock({ x: 1, y: 0, z: 0 }, 'full_cube', 'coal_ore');
+    const runtime = track(createRuntime({ bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
+    let reachedDispatch!: () => void;
+    const atDispatch = new Promise<void>(resolve => { reachedDispatch = resolve; });
+    const dig = vi.spyOn(adapter, 'digBlock').mockImplementation((_pos, _block, options) => {
+      options?.beforeDispatch?.();
+      reachedDispatch();
+      return new Promise(() => undefined);
+    });
+    const running = runtime.router.invoke({ id: 'cancel-dig', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'coal_ore', count: 2 }) });
+    await atDispatch;
+    const effect = runtime.store.listEffects()[0]!;
+    expect(effect.status).toBe('may-have-dispatched');
+    runtime.cancelOwnedExecutions();
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<{ timeout: true }>(resolve => { timer = setTimeout(() => resolve({ timeout: true }), 1_000); });
+    const outcome = await Promise.race([running, timeout]);
+    if (timer) clearTimeout(timer);
+    expect('timeout' in outcome).toBe(false);
+    if ('timeout' in outcome) return;
+    expect(outcome.ok).toBe(false);
+    expect(dig).toHaveBeenCalledTimes(1);
+    expect(runtime.store.listEffects()).toMatchObject([{
+      status: 'ambiguous',
+      evidence: { reason: 'canceled' },
+    }]);
+    expect(runtime.store.listExecutions()).toMatchObject([{ status: 'canceled' }]);
+  });
+
+  it('settles a 3D dispatch exception ambiguous after the barrier and never confirms it', async () => {
+    const { clock, world, adapter } = make3D();
+    world.setBlock({ x: 1, y: 0, z: 0 }, 'full_cube', 'coal_ore');
+    const runtime = track(createRuntime({ bridge: new FakeClientBridge(16, { context }), clock, bodyAdapter: adapter }));
+    const dig = vi.spyOn(adapter, 'digBlock').mockImplementation((_pos, _block, options) => {
+      options?.beforeDispatch?.();
+      throw new Error('fixture-dispatch-sink-failed');
+    });
+    const result = await runtime.router.invoke({ id: 'throw-dig', name: 'start_skill', arguments: JSON.stringify({ skill: 'gather_blocks', block: 'coal_ore', count: 2 }) });
+    expect(result.ok).toBe(false);
+    expect(dig).toHaveBeenCalledTimes(1);
+    expect(runtime.store.listEffects()).toMatchObject([{
+      status: 'ambiguous',
+      evidence: { reason: 'dig-dispatch-or-verification-failed' },
+    }]);
+    expect(runtime.store.listExecutions().map(execution => execution.status)).not.toContain('succeeded');
   });
 
   it('bounds the initial 3D observation before the motion controller submits input', async () => {
@@ -159,6 +214,28 @@ describe('S04 ActionGateway is the single effect write path', () => {
     expect(result).toMatchObject({ ok: false, error: 'observation-timeout' });
     expect(submit).not.toHaveBeenCalled();
     expect(runtime.store.listEffects()).toHaveLength(0);
+  });
+
+  it('keeps a may-have-dispatched 3D dig pending across store close/reopen', () => {
+    const dir = mkdtempSync(join(tmpdir(), 's04-restart-'));
+    const file = join(dir, 'store.sqlite');
+    try {
+      const first = new SQLiteStore(file);
+      first.saveExecution({ executionId: 'exec-restart', proposalId: 'p-restart', proposalHash: 'h', goalId: 'g', skillId: 'gather_blocks', skillVersion: '1.0.0', status: 'running' });
+      const gateway = new ActionGateway(first, () => context);
+      gateway.prepareEffect({ effectId: 'dig-restart', executionId: 'exec-restart', intent: { kind: 'dig', block: 'coal_ore', ordinal: 0 }, logicalActionId: 'act-restart', actionOrdinal: 0 });
+      expect(gateway.markDispatched('dig-restart', { barrier: 'pre-dispatch' }).status).toBe('applied');
+      first.close();
+
+      const reopened = new SQLiteStore(file);
+      try {
+        // This proves persistence only; recovery/replay semantics are covered by the real C2
+        // recovery suite, not inferred from this store-level reopen.
+        expect(reopened.getEffect('dig-restart')).toMatchObject({ status: 'may-have-dispatched', intent: { kind: 'dig', block: 'coal_ore', ordinal: 0 } });
+        expect(reopened.listEffects().filter(effect => effect.status === 'confirmed')).toHaveLength(0);
+        expect(reopened.listEffects()).toHaveLength(1);
+      } finally { reopened.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('keeps a single-effect write to one effect row with ordinal 0', async () => {
