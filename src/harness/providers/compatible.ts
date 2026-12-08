@@ -21,6 +21,21 @@ const GrantSchema = z.object({
   expiresAt: z.string().min(1),
 }).strict();
 
+const KnowledgeEmbeddingSchema = z.object({
+  kind: z.literal('loopback-http'),
+  baseURL: z.string().min(1).max(512),
+  providerId: z.string().min(1).max(128).optional(),
+  modelId: z.string().min(1).max(128),
+  modelVersion: z.string().min(1).max(128),
+  dimension: z.number().int().min(1).max(4096),
+  normalizerVersion: z.string().min(1).max(128).optional(),
+  timeoutMs: z.number().int().min(100).max(30_000).optional(),
+  license: z.object({
+    basis: z.string().min(1).max(200),
+    redistribution: z.literal('local-only'),
+  }).strict(),
+}).strict();
+
 const KnowledgeSchema = z.object({
   enabled: z.boolean(),
   autoInject: z.boolean(),
@@ -32,6 +47,13 @@ const KnowledgeSchema = z.object({
   maxInjectTokens: z.number().int().min(0).max(4096).optional(),
   minScore: z.number().min(0).max(1000).optional(),
   maxReadBytes: z.number().int().min(4).max(8192).optional(),
+  /** Defaults to lexical-only; semantic modes are an explicit independent opt-in. */
+  retrieval: z.enum(['lexical', 'hybrid', 'vector']).optional(),
+  fallback: z.enum(['none', 'lexical']).optional(),
+  embedding: KnowledgeEmbeddingSchema.optional(),
+  vectorIndexRef: z.string().min(1).max(1024).optional(),
+  buildVectorIndex: z.boolean().optional(),
+  minSemanticScore: z.number().min(0).max(1).optional(),
 }).strict();
 
 const ConfigSchema = z.object({
@@ -59,6 +81,22 @@ export type LoadedKnowledgeConfig = {
   readonly maxInjectTokens?: number;
   readonly minScore?: number;
   readonly maxReadBytes?: number;
+  readonly retrieval: 'lexical' | 'hybrid' | 'vector';
+  readonly fallback: 'none' | 'lexical';
+  readonly embedding?: {
+    readonly kind: 'loopback-http';
+    readonly baseURL: string;
+    readonly providerId: string;
+    readonly modelId: string;
+    readonly modelVersion: string;
+    readonly dimension: number;
+    readonly normalizerVersion: string;
+    readonly timeoutMs: number;
+    readonly license: { readonly basis: string; readonly redistribution: 'local-only' };
+  };
+  readonly vectorIndexPath?: string;
+  readonly buildVectorIndex: boolean;
+  readonly minSemanticScore?: number;
 };
 
 export type LoadedProviderConfig = {
@@ -129,7 +167,34 @@ export function loadProviderConfig(file: string): LoadedProviderConfig {
     ...(config.knowledge.maxInjectTokens !== undefined ? { maxInjectTokens: config.knowledge.maxInjectTokens } : {}),
     ...(config.knowledge.minScore !== undefined ? { minScore: config.knowledge.minScore } : {}),
     ...(config.knowledge.maxReadBytes !== undefined ? { maxReadBytes: config.knowledge.maxReadBytes } : {}),
+    retrieval: config.knowledge.retrieval ?? 'lexical',
+    fallback: config.knowledge.fallback ?? 'none',
+    ...(config.knowledge.embedding !== undefined ? {
+      embedding: {
+        kind: 'loopback-http' as const,
+        baseURL: config.knowledge.embedding.baseURL.replace(/\/+$/, ''),
+        providerId: config.knowledge.embedding.providerId ?? 'loopback-http',
+        modelId: config.knowledge.embedding.modelId,
+        modelVersion: config.knowledge.embedding.modelVersion,
+        dimension: config.knowledge.embedding.dimension,
+        normalizerVersion: config.knowledge.embedding.normalizerVersion ?? 'v1',
+        timeoutMs: config.knowledge.embedding.timeoutMs ?? 5000,
+        license: config.knowledge.embedding.license,
+      },
+    } : {}),
+    ...(config.knowledge.vectorIndexRef !== undefined ? {
+      vectorIndexPath: isAbsolute(config.knowledge.vectorIndexRef) ? config.knowledge.vectorIndexRef : resolve(dirname(file), config.knowledge.vectorIndexRef),
+    } : {}),
+    buildVectorIndex: config.knowledge.buildVectorIndex === true,
+    ...(config.knowledge.minSemanticScore !== undefined ? { minSemanticScore: config.knowledge.minSemanticScore } : {}),
   };
+  if (knowledge) {
+    if (knowledge.retrieval !== 'lexical') {
+      if (!knowledge.embedding) throw new HarnessError('provider-config-invalid');
+      if (!knowledge.vectorIndexPath && !knowledge.buildVectorIndex) throw new HarnessError('provider-config-invalid');
+    }
+    if (knowledge.vectorIndexPath !== undefined && knowledge.buildVectorIndex) throw new HarnessError('provider-config-invalid');
+  }
   return {
     baseURL: normalized,
     model: config.model,

@@ -107,7 +107,7 @@ node dist/cli/agent.js serve --profile standalone --workspace <workspace-id> --s
 node dist/cli/agent.js attach --url <announced-url> --pair-code-file /path/to/pair.txt
 ```
 
-`/quit` 只断开 attach；结束 `serve` 可用 Ctrl+C，最终 `shutdown` 诊断和退出码才表示清理是否成功。独立模型默认关闭；兼容接口的文件配置与分轮授权见[独立入口说明](docs/harness/independent-agent-handoff.md)。[R1/R2 关键词检索](docs/harness/r1-r2-knowledge-retrieval.md)可由可信宿主选择本地语料启用；自动注入默认关闭，向模型发送检索或由知识派生的历史须获 `knowledge` 披露授权。它未连接下方 Minecraft 知识库，也不做向量检索。通用文件工具、命令执行沙箱和 Windows 独立离线包仍未交付。
+`/quit` 只断开 attach；结束 `serve` 可用 Ctrl+C，最终 `shutdown` 诊断和退出码才表示清理是否成功。独立模型默认关闭；兼容接口的文件配置与分轮授权见[独立入口说明](docs/harness/independent-agent-handoff.md)。[R1/R2 关键词检索](docs/harness/r1-r2-knowledge-retrieval.md)可由可信宿主选择本地语料启用；自动注入默认关闭，向模型发送检索或由知识派生的历史须获 `knowledge` 披露授权。默认使用关键词；[R3 本地向量/混合检索](docs/harness/r3-knowledge-semantic.md)须显式配置数字回环 embedding 服务及带许可的索引，不下载模型、不调用远程 embedding。该独立链路未连接下方 Minecraft 知识库。通用文件工具、命令执行沙箱和 Windows 独立离线包仍未交付。
 
 ## 管理离线知识
 

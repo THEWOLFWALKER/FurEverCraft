@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { cosineSimilarity, type EmbeddingFingerprint, type EmbeddingProviderPort } from './embeddings.js';
 
 /**
  * Neutral, read-only knowledge contract for the independent harness (rev20 R1).
@@ -100,6 +101,22 @@ function codePointLength(value: string): number {
   return Array.from(value).length;
 }
 
+/**
+ * Canonical digest of the authorized partition content. It binds index snapshots and cursors to
+ * the actual rows that may affect ranking (embedding input), returned text and citation identity.
+ * Rows outside this binding must not change it.
+ */
+export function knowledgePartitionDigest(binding: KnowledgeBinding, entries: readonly KnowledgeEntry[]): string {
+  const rows = entries
+    .filter(entry => entry.workspaceId === binding.workspaceId && entry.version === binding.version && entry.namespace === binding.namespace)
+    .map(entry => JSON.stringify([entry.id, entry.title ?? null, entry.text, entry.source, entry.version, entry.namespace, entry.workspaceId]))
+    .sort();
+  return sha256(JSON.stringify([
+    binding.corpusId, binding.workspaceId, binding.version, binding.namespace,
+    binding.expiresAt ?? null, rows,
+  ]));
+}
+
 function clampInteger(value: number | undefined, minimum: number, maximum: number, fallback: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.min(maximum, Math.max(minimum, Math.trunc(value)));
@@ -145,11 +162,27 @@ function codePointSlice(value: string, start: number, limit: number): string {
   return Array.from(value).slice(start, start + limit).join('');
 }
 
+function semanticSnippet(text: string): string {
+  const normalized = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const points = Array.from(normalized);
+  if (points.length <= 160) return normalized;
+  return `${points.slice(0, 159).join('')}…`;
+}
+
 function termsOf(query: string): string[] {
   const lowered = query.toLowerCase();
   const words = lowered.split(/[\s,，。；;、]+/).filter(Boolean);
   return [...new Set([lowered, ...words])];
 }
+
+type CursorReason = 'embedding-unavailable' | 'vector-index-invalidated';
+const CURSOR_REASONS: ReadonlySet<string> = new Set(['embedding-unavailable', 'vector-index-invalidated']);
+
+type LexicalExtras = {
+  readonly degraded?: 'lexical-fallback';
+  readonly reason?: KnowledgeSearchResult['reason'];
+  readonly retrieval?: 'hybrid' | 'vector';
+};
 
 type SearchCursor = { v: 1; f: string; o: number };
 type ReadCursor = { v: 1; f: string; o: number };
@@ -196,6 +229,41 @@ export type KnowledgeSearchHit = {
   readonly score: number;
 };
 
+export type KnowledgeSemanticSummary = {
+  readonly configured: boolean;
+  readonly mode?: 'hybrid' | 'vector';
+  readonly fallback?: 'none' | 'lexical';
+  readonly index?: 'pending' | 'loaded' | 'invalidated' | 'unavailable';
+  readonly fingerprint?: EmbeddingFingerprint;
+  readonly generation?: string;
+};
+
+export type KnowledgeVectorIndexResult =
+  | {
+    readonly ok: true;
+    readonly fingerprint: EmbeddingFingerprint;
+    readonly vectors: ReadonlyMap<string, Float32Array>;
+    /** Bound to the authorized partition digest, vectors snapshot and model fingerprint. */
+    readonly generation: string;
+  }
+  | { readonly ok: false; readonly reason: 'vector-index-invalidated' | 'vector-index-unavailable' };
+
+export type KnowledgeSemanticDispatch = {
+  /** Re-check current scope/session/owner/goal/grant before any dispatch and after every await. */
+  readonly authorize?: () => boolean;
+  readonly signal?: AbortSignal;
+};
+
+export type KnowledgeSemanticOptions = {
+  readonly mode: 'hybrid' | 'vector';
+  readonly fallback: 'none' | 'lexical';
+  readonly embedder: EmbeddingProviderPort;
+  /** Lazy so startup can stay bounded when the local backend or index is unavailable. */
+  readonly index: (dispatch: KnowledgeSemanticDispatch) => Promise<KnowledgeVectorIndexResult>;
+  /** Cosine floor for vector-only candidates (and non-lexical hybrid additions). */
+  readonly minSemanticScore?: number;
+};
+
 export type KnowledgeSearchResult = {
   readonly status: 'ok' | 'no_matches' | 'unavailable';
   readonly corpusId: string;
@@ -204,7 +272,12 @@ export type KnowledgeSearchResult = {
   readonly nextCursor?: string;
   readonly truncated: boolean;
   readonly limits: { readonly maxResults: number; readonly maxBytes: number };
-  readonly reason?: 'knowledge-expired' | 'knowledge-unavailable';
+  readonly reason?: 'knowledge-expired' | 'knowledge-unavailable' | 'embedding-unavailable' | 'vector-index-invalidated' | 'knowledge-unauthorized' | 'operation-canceled';
+  /** Explicit retrieval mode; absent only in the legacy lexical result shape. */
+  readonly retrieval?: 'hybrid' | 'vector';
+  /** Present only when an explicitly requested semantic mode degraded to lexical. */
+  readonly degraded?: 'lexical-fallback';
+  readonly semantic?: { readonly providerId: string; readonly modelId: string; readonly modelVersion: string; readonly dimension: number };
 };
 
 export type KnowledgeReadResult =
@@ -256,6 +329,7 @@ export type KnowledgeSourceOptions = {
   maxResponseBytes?: number;
   maxReadBytes?: number;
   maxReadResponseBytes?: number;
+  semantic?: KnowledgeSemanticOptions;
 };
 
 /**
@@ -270,6 +344,11 @@ export class KnowledgeSource {
   readonly #maxResponseBytes: number;
   readonly #maxReadBytes: number;
   readonly #maxReadResponseBytes: number;
+  readonly #semantic: KnowledgeSemanticOptions | undefined;
+  readonly #minSemanticScore: number;
+  #semanticIndexPromise?: Promise<KnowledgeVectorIndexResult>;
+  #semanticGeneration?: string;
+  #semanticSummary: KnowledgeSemanticSummary;
 
   constructor(options: KnowledgeSourceOptions) {
     this.#partition = options.partition;
@@ -278,7 +357,15 @@ export class KnowledgeSource {
     this.#maxResponseBytes = clampInteger(options.maxResponseBytes, 1024, KNOWLEDGE_MAX_RESPONSE_BYTES, 16 * 1024);
     this.#maxReadBytes = clampInteger(options.maxReadBytes, 4, KNOWLEDGE_MAX_READ_BYTES, 2048);
     this.#maxReadResponseBytes = clampInteger(options.maxReadResponseBytes, 1024, KNOWLEDGE_MAX_READ_RESPONSE_BYTES, 16 * 1024);
+    this.#semantic = options.semantic;
+    this.#minSemanticScore = options.semantic?.minSemanticScore === undefined
+      ? 0.25 : Math.min(1, Math.max(-1, options.semantic.minSemanticScore));
+    this.#semanticSummary = options.semantic
+      ? { configured: true, mode: options.semantic.mode, fallback: options.semantic.fallback, index: 'pending' }
+      : { configured: false };
   }
+
+  semanticSummary(): KnowledgeSemanticSummary { return this.#semanticSummary; }
 
   binding(): KnowledgeBinding { return this.#partition.binding(); }
 
@@ -295,16 +382,22 @@ export class KnowledgeSource {
   }
 
   search(input: KnowledgeSearchInput): KnowledgeSearchResult {
+    return this.#lexicalSearch(input);
+  }
+
+  /** Shared lexical packer so fallback metadata is measured in the same envelope as content. */
+  #lexicalSearch(input: KnowledgeSearchInput, extras: LexicalExtras = {}): KnowledgeSearchResult {
     const binding = this.#partition.binding();
     if (typeof input?.query !== 'string') fail('knowledge/invalid-query');
     const query = input.query.trim();
     if (!query || codePointLength(query) > KNOWLEDGE_MAX_QUERY_CODE_POINTS) fail('knowledge/invalid-query');
     const availability = this.available();
     if (!availability.ok) {
-      return { status: 'unavailable', corpusId: binding.corpusId, version: binding.version, items: [], truncated: false, limits: this.#searchLimits(), reason: availability.reason };
+      return { status: 'unavailable', corpusId: binding.corpusId, version: binding.version, items: [], truncated: false, limits: this.#searchLimits(), reason: availability.reason, ...extras };
     }
     const limit = clampInteger(input.limit, 1, this.#maxResults, this.#maxResults);
-    const fingerprint = sha256(JSON.stringify([binding.corpusId, binding.workspaceId, binding.version, binding.namespace, query]));
+    const snapshotEntries = this.#partition.entries();
+    const fingerprint = this.#lexicalFingerprint(binding, snapshotEntries, query);
     let offset = 0;
     if (input.cursor !== undefined) {
       const cursor = decodeCursor(input.cursor);
@@ -314,7 +407,7 @@ export class KnowledgeSource {
     }
     const terms = termsOf(query);
     const ranked: Array<{ entry: KnowledgeEntry; score: number; snippet: string }> = [];
-    for (const entry of this.#partition.entries()) {
+    for (const entry of snapshotEntries) {
       if (entry.workspaceId !== binding.workspaceId || entry.version !== binding.version || entry.namespace !== binding.namespace) continue;
       if (entry.text === undefined) continue;
       const rank = rankOf(entry, terms, query.toLowerCase());
@@ -339,9 +432,10 @@ export class KnowledgeSource {
         corpusId: binding.corpusId,
         version: binding.version,
         items: packed,
-        ...(more ? { nextCursor: encodeCursor({ v: 1, f: fingerprint, o: offset + packed.length }) } : {}),
+        ...(more ? { nextCursor: encodeCursor({ v: 1, f: fingerprint, o: offset + packed.length, ...(extras.degraded ? { r: extras.reason } : {}) }) } : {}),
         truncated: more,
         limits: this.#searchLimits(),
+        ...extras,
       };
     };
     let count = Math.min(limit, Math.max(0, ranked.length - offset));
@@ -353,6 +447,202 @@ export class KnowledgeSource {
     if (Buffer.byteLength(JSON.stringify(result), 'utf8') > this.#maxResponseBytes) fail('knowledge/response-budget-exceeded');
     if (count === 0 && ranked.length > offset) fail('knowledge/response-budget-exceeded');
     return result;
+  }
+
+  /**
+   * Hybrid/vector search over the same authorized partition. Default remains `search()` (lexical).
+   * A missing backend/index degrades only when explicitly configured, and is reported as such.
+   */
+  async searchSemantic(input: KnowledgeSearchInput, dispatch: KnowledgeSemanticDispatch = {}): Promise<KnowledgeSearchResult> {
+    if (!this.#semantic) return this.search(input);
+    const binding = this.#partition.binding();
+    if (typeof input?.query !== 'string') fail('knowledge/invalid-query');
+    const query = input.query.trim();
+    if (!query || codePointLength(query) > KNOWLEDGE_MAX_QUERY_CODE_POINTS) fail('knowledge/invalid-query');
+    const availability = this.available();
+    if (!availability.ok) {
+      return { status: 'unavailable', corpusId: binding.corpusId, version: binding.version, items: [], truncated: false, limits: this.#searchLimits(), reason: availability.reason, retrieval: this.#semantic.mode };
+    }
+    const limit = clampInteger(input.limit, 1, this.#maxResults, this.#maxResults);
+    const authorize = (): 'ok' | 'knowledge-unauthorized' | 'operation-canceled' => {
+      if (dispatch.signal?.aborted) return 'operation-canceled';
+      const auth = dispatch.authorize?.();
+      if (auth === false) return 'knowledge-unauthorized';
+      if (!this.available().ok) return 'knowledge-unauthorized';
+      return 'ok';
+    };
+    const stop = (reason: 'knowledge-unauthorized' | 'operation-canceled'): KnowledgeSearchResult => ({
+      status: 'unavailable', corpusId: binding.corpusId, version: binding.version, items: [],
+      truncated: false, limits: this.#searchLimits(), reason: this.#semantic!.mode === 'hybrid' || this.#semantic!.mode === 'vector' ? reason : reason,
+      retrieval: this.#semantic!.mode,
+    });
+    const degrade = (reason: 'embedding-unavailable' | 'vector-index-invalidated'): KnowledgeSearchResult => {
+      // Authorization and cancellation are not backend failures: never leak lexical content then.
+      const state = authorize();
+      if (state !== 'ok') return stop(state);
+      if (this.#semantic!.fallback === 'lexical') {
+        // Metadata is part of every page's serialized envelope; the shared packer shrinks pages
+        // and regenerates the continuation cursor instead of appending fields after measuring.
+        return this.#lexicalSearch(input, { degraded: 'lexical-fallback', reason, retrieval: this.#semantic!.mode });
+      }
+      return {
+        status: 'unavailable', corpusId: binding.corpusId, version: binding.version, items: [],
+        truncated: false, limits: this.#searchLimits(), reason, retrieval: this.#semantic!.mode,
+      };
+    };
+
+    let state = authorize();
+    if (state !== 'ok') return stop(state);
+    let fingerprint: EmbeddingFingerprint;
+    try { fingerprint = this.#semantic.embedder.fingerprint(); } catch { return degrade('embedding-unavailable'); }
+    const snapshotEntries = this.#partition.entries();
+    const partitionDigest = knowledgePartitionDigest(binding, snapshotEntries);
+    const lexicalFingerprint = this.#lexicalFingerprint(binding, snapshotEntries, query);
+
+    // A cursor is a statement about one concrete page source. Validate it before any index build
+    // or query embedding can run. A fallback page cursor continues as lexical fallback; a
+    // semantic cursor is only valid against the already-loaded generation.
+    let cursorPayload: { o: number } | undefined;
+    let fallbackContinuation: LexicalExtras | undefined;
+    if (input.cursor !== undefined) {
+      const cursor = decodeCursor(input.cursor);
+      if (cursor.v !== 1 || typeof cursor.f !== 'string') fail('knowledge/invalid-cursor');
+      if (typeof cursor.o !== 'number' || !Number.isInteger(cursor.o) || cursor.o < 0) fail('knowledge/invalid-cursor');
+      if (cursor.f === lexicalFingerprint) {
+        if (this.#semantic!.fallback !== 'lexical') fail('knowledge/invalid-cursor');
+        const reason: CursorReason = typeof cursor.r === 'string' && CURSOR_REASONS.has(cursor.r)
+          ? cursor.r as CursorReason : 'embedding-unavailable';
+        const continuationState = authorize();
+        if (continuationState !== 'ok') return stop(continuationState);
+        return this.#lexicalSearch(input, { degraded: 'lexical-fallback', reason, retrieval: this.#semantic!.mode });
+      }
+      if (!this.#semanticGeneration) fail('knowledge/invalid-cursor');
+      cursorPayload = { o: cursor.o };
+    }
+
+    if (!this.#semanticIndexPromise) this.#semanticIndexPromise = this.#loadSemanticIndex(fingerprint, dispatch);
+    const index = await this.#semanticIndexPromise;
+    state = authorize();
+    if (state !== 'ok') return stop(state);
+    if (!index.ok) return degrade(index.reason === 'vector-index-invalidated' ? 'vector-index-invalidated' : 'embedding-unavailable');
+    if (index.fingerprint.providerId !== fingerprint.providerId || index.fingerprint.modelId !== fingerprint.modelId
+      || index.fingerprint.modelVersion !== fingerprint.modelVersion || index.fingerprint.dimension !== fingerprint.dimension
+      || index.fingerprint.normalizerVersion !== fingerprint.normalizerVersion) {
+      return degrade('vector-index-invalidated');
+    }
+
+    const fingerprintKey = sha256(JSON.stringify([
+      binding.corpusId, binding.workspaceId, binding.version, binding.namespace,
+      partitionDigest, index.generation, query,
+      this.#semantic.mode, fingerprint.providerId, fingerprint.modelId, fingerprint.modelVersion, fingerprint.dimension, fingerprint.normalizerVersion,
+    ]));
+    let offset = 0;
+    if (input.cursor !== undefined) {
+      const cursor = decodeCursor(input.cursor);
+      if (cursor.v !== 1 || cursor.f !== fingerprintKey) fail('knowledge/invalid-cursor');
+      if (cursorPayload === undefined) fail('knowledge/invalid-cursor');
+      offset = cursorPayload.o;
+    }
+
+    state = authorize();
+    if (state !== 'ok') return stop(state);
+    let queryVector: Float32Array;
+    try {
+      const embedded = await this.#semantic.embedder.embed([query], { ...(dispatch.signal ? { signal: dispatch.signal } : {}) });
+      state = authorize();
+      if (state !== 'ok') return stop(state); // late response is never consumed
+      if (!Array.isArray(embedded) || embedded.length !== 1) return degrade('embedding-unavailable');
+      const vector = embedded[0]!;
+      if (!Array.isArray(vector) || vector.length !== fingerprint.dimension) return degrade('embedding-unavailable');
+      queryVector = Float32Array.from(vector.map(value => {
+        if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error('invalid');
+        return value;
+      }));
+    } catch { return degrade('embedding-unavailable'); }
+    const terms = termsOf(query);
+    const lexicalScores = new Map<string, number>();
+    const snippets = new Map<string, string>();
+    const candidates: Array<{ entry: KnowledgeEntry; score: number; snippet: string }> = [];
+    let maxLexical = 0;
+    for (const entry of snapshotEntries) {
+      if (entry.workspaceId !== binding.workspaceId || entry.version !== binding.version || entry.namespace !== binding.namespace) continue;
+      if (entry.text === undefined) continue;
+      const rank = rankOf(entry, terms, query.toLowerCase());
+      const lexical = rank.matched ? rank.score : 0;
+      if (lexical > maxLexical) maxLexical = lexical;
+      lexicalScores.set(entry.id, lexical);
+      if (rank.matched) snippets.set(entry.id, rank.snippet);
+    }
+    for (const entry of snapshotEntries) {
+      if (entry.workspaceId !== binding.workspaceId || entry.version !== binding.version || entry.namespace !== binding.namespace) continue;
+      if (entry.text === undefined) continue;
+      const vector = index.vectors.get(entry.id);
+      if (!vector) continue;
+      const similarity = cosineSimilarity(queryVector, vector);
+      const lexical = lexicalScores.get(entry.id) ?? 0;
+      const lexicalNorm = maxLexical > 0 ? lexical / maxLexical : 0;
+      if (this.#semantic.mode === 'vector') {
+        if (similarity < this.#minSemanticScore) continue;
+        candidates.push({ entry, score: similarity, snippet: snippets.get(entry.id) ?? semanticSnippet(entry.text) });
+        continue;
+      }
+      if (lexical === 0 && similarity < this.#minSemanticScore) continue;
+      const hybrid = 0.5 * lexicalNorm + 0.5 * Math.max(0, similarity);
+      candidates.push({ entry, score: hybrid, snippet: snippets.get(entry.id) ?? semanticSnippet(entry.text) });
+    }
+    candidates.sort((left, right) => right.score - left.score || (left.entry.id < right.entry.id ? -1 : left.entry.id > right.entry.id ? 1 : 0));
+    const build = (count: number): KnowledgeSearchResult => {
+      const packed = candidates.slice(offset, offset + count).map(item => ({
+        citationId: knowledgeCitationId(binding, item.entry.id),
+        id: item.entry.id,
+        title: item.entry.title ?? item.entry.id,
+        snippet: item.snippet,
+        version: item.entry.version,
+        namespace: item.entry.namespace,
+        source: item.entry.source,
+        score: Number(item.score.toFixed(6)),
+      }));
+      const more = offset + packed.length < candidates.length;
+      return {
+        status: packed.length ? 'ok' : 'no_matches',
+        corpusId: binding.corpusId,
+        version: binding.version,
+        items: packed,
+        ...(more ? { nextCursor: encodeCursor({ v: 1, f: fingerprintKey, o: offset + packed.length }) } : {}),
+        truncated: more,
+        limits: this.#searchLimits(),
+        retrieval: this.#semantic!.mode,
+        semantic: {
+          providerId: fingerprint.providerId, modelId: fingerprint.modelId,
+          modelVersion: fingerprint.modelVersion, dimension: fingerprint.dimension,
+        },
+      };
+    };
+    let count = Math.min(limit, Math.max(0, candidates.length - offset));
+    let result = build(count);
+    while (count > 0 && Buffer.byteLength(JSON.stringify(result), 'utf8') > this.#maxResponseBytes) {
+      count--;
+      result = build(count);
+    }
+    if (Buffer.byteLength(JSON.stringify(result), 'utf8') > this.#maxResponseBytes) fail('knowledge/response-budget-exceeded');
+    if (count === 0 && candidates.length > offset) fail('knowledge/response-budget-exceeded');
+    return result;
+  }
+
+  async #loadSemanticIndex(fingerprint: EmbeddingFingerprint, dispatch: KnowledgeSemanticDispatch): Promise<KnowledgeVectorIndexResult> {
+    try {
+      const result = await this.#semantic!.index(dispatch);
+      if (result.ok) this.#semanticGeneration = result.generation;
+      this.#semanticSummary = {
+        ...this.#semanticSummary,
+        index: result.ok ? 'loaded' : (result.reason === 'vector-index-invalidated' ? 'invalidated' : 'unavailable'),
+        ...(result.ok ? { fingerprint, generation: result.generation } : {}),
+      };
+      return result;
+    } catch {
+      this.#semanticSummary = { ...this.#semanticSummary, index: 'unavailable' };
+      return { ok: false, reason: 'vector-index-unavailable' };
+    }
   }
 
   read(input: KnowledgeReadInput): KnowledgeReadResult {
@@ -416,6 +706,13 @@ export class KnowledgeSource {
     };
     if (Buffer.byteLength(JSON.stringify(response), 'utf8') > this.#maxReadResponseBytes) fail('knowledge/response-budget-exceeded');
     return response;
+  }
+
+  #lexicalFingerprint(binding: KnowledgeBinding, entries: readonly KnowledgeEntry[], query: string): string {
+    return sha256(JSON.stringify([
+      binding.corpusId, binding.workspaceId, binding.version, binding.namespace,
+      knowledgePartitionDigest(binding, entries), query,
+    ]));
   }
 
   #searchLimits() { return { maxResults: this.#maxResults, maxBytes: this.#maxResponseBytes }; }

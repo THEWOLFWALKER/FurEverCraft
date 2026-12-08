@@ -199,6 +199,8 @@ export class HarnessRuntime {
           corpusId: this.#knowledge.source.binding().corpusId,
           granted: Boolean(this.#provider?.categories.includes('knowledge')),
           available: this.#knowledge.source.available().ok,
+          retrieval: this.#knowledge.source.semanticSummary().configured ? this.#knowledge.source.semanticSummary().mode : 'lexical',
+          semantic: this.#knowledge.source.semanticSummary(),
         }
         : { enabled: false, reason: 'knowledge-not-configured' as const },
       control: 'loopback',
@@ -427,8 +429,21 @@ export class HarnessRuntime {
       const priorUnits = storedPrior.filter(unit => knowledgeGranted || !unit.knowledgeDerived);
       const replayedKnowledge = priorUnits.some(unit => unit.knowledgeDerived);
       const prior = priorUnits.map(unit => unit.messages);
-      const injection = knowledgeGranted && this.#knowledge!.autoInject
-        ? this.#assembleInjection(goal, userText) : undefined;
+      const authorizeKnowledge = (): boolean => {
+        if (controller.signal.aborted) return false;
+        try {
+          // Corpus expiry is re-checked inside the knowledge source before every dispatch; this
+          // callback covers session/goal/owner/cancel so an expired corpus still reports its
+          // explicit `knowledge-expired` state instead of a generic authorization loss.
+          this.#assertCurrent(goalId, goal.revision, goal.generation);
+          return true;
+        } catch { return false; }
+      };
+      let injection = knowledgeGranted && this.#knowledge!.autoInject
+        ? await this.#assembleInjection(goal, userText, authorizeKnowledge, controller.signal) : undefined;
+      // If authorization/expiry changed while assembling, drop the optional disclosure rather than
+      // sending it; the ordinary message still proceeds without knowledge content.
+      if (injection && !authorizeKnowledge()) injection = undefined;
       const injectionHasContent = Boolean(injection && injection.citations.length > 0);
       // Conservative per-round provenance: injection, prior derived history, or any knowledge tool
       // call makes the entire exchange (all args/results/final answer) knowledge-derived.
@@ -466,8 +481,12 @@ export class HarnessRuntime {
             else {
               const validation = this.#registry.validate(call.name, parsed);
               outcome = validation.ok
-                ? await this.#dispatchKnowledge(call.name, validation.input, controller.signal)
+                ? await this.#dispatchKnowledge(call.name, validation.input, controller.signal, authorizeKnowledge)
                 : { ok: false, code: validation.code };
+              // Never forward a late knowledge result after revocation, expiry, pause or cancel.
+              if (!authorizeKnowledge()) {
+                outcome = { ok: false, code: controller.signal.aborted ? 'dispatch/aborted' : 'knowledge/authorization-lost' };
+              }
               // Even an empty/failed knowledge call is treated as derived: its arguments may
               // already contain previously disclosed content.
               messageKnowledgeDerived = true;
@@ -530,33 +549,42 @@ export class HarnessRuntime {
   }
 
   /** Automatic disclosure is opt-in, grant-gated and never allowed to fail the message. */
-  #assembleInjection(goal: GoalRecord, userText: string): KnowledgeContext | undefined {
-    if (!this.#knowledge) return undefined;
+  async #assembleInjection(goal: GoalRecord, userText: string, authorize: () => boolean, signal: AbortSignal): Promise<KnowledgeContext | undefined> {
+    if (!this.#knowledge || !authorize()) return undefined;
     const query = `${goal.text} ${userText}`.replace(/\s+/g, ' ').trim().slice(0, 400);
     if (!query) return undefined;
     try {
-      const result = this.#knowledge.source.search({ query, limit: this.#knowledge.maxResults });
+      const result = await this.#knowledge.source.searchSemantic(
+        { query, limit: this.#knowledge.maxResults },
+        { authorize, signal },
+      );
+      // A late embedding/index result is discarded once authorization or the turn is gone.
+      if (!authorize() || signal.aborted) return undefined;
       if (result.status !== 'ok') return undefined;
       return assembleKnowledgeContext({
         items: result.items,
         maxBytes: this.#knowledge.injectMaxBytes,
         maxTokens: this.#knowledge.injectMaxTokens,
-        minScore: this.#knowledge.minScore,
+        // The configured lexical floor applies whenever the effective scoring is lexical —
+        // including an explicit lexical fallback from a failed semantic backend. Only genuine
+        // semantic scores (cosine/fused, 0..1) use the semantic threshold instead.
+        minScore: result.retrieval === undefined || result.degraded === 'lexical-fallback' ? this.#knowledge.minScore : 0,
       });
     } catch { return undefined; }
   }
 
-  async #dispatchKnowledge(wireName: string, input: Record<string, unknown>, signal: AbortSignal): Promise<{ ok: true; result: unknown } | { ok: false; code: string }> {
+  async #dispatchKnowledge(wireName: string, input: Record<string, unknown>, signal: AbortSignal, authorize: () => boolean): Promise<{ ok: true; result: unknown } | { ok: false; code: string }> {
     if (signal.aborted) return { ok: false, code: 'dispatch/aborted' };
     if (!this.#knowledge) return { ok: false, code: 'knowledge/not-configured' };
+    if (!authorize()) return { ok: false, code: 'knowledge/not-authorized' };
     try {
       const source = this.#knowledge.source;
       const result: KnowledgeSearchResult | unknown = wireName === 'knowledge_search'
-        ? source.search({
+        ? await source.searchSemantic({
           query: input.query as string,
           ...(input.limit !== undefined ? { limit: input.limit as number } : {}),
           ...(input.cursor !== undefined ? { cursor: input.cursor as string } : {}),
-        })
+        }, { authorize, signal })
         : source.read({
           id: input.id as string,
           ...(input.version !== undefined ? { version: input.version as string } : {}),
@@ -566,6 +594,7 @@ export class HarnessRuntime {
           ...(input.maxBytes !== undefined ? { maxBytes: input.maxBytes as number } : {}),
         });
       if (signal.aborted) return { ok: false, code: 'dispatch/aborted' };
+      if (!authorize()) return { ok: false, code: 'knowledge/authorization-lost' };
       return { ok: true, result };
     } catch (error) {
       if (error instanceof KnowledgeSourceError) return { ok: false, code: error.code };

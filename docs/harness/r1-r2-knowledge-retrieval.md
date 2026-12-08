@@ -1,6 +1,6 @@
 # Harness R1/R2：中性知识检索与按轮披露（rev20）
 
-基线：`067eeb6`；实现时工作区已由其他人推进到 `9153543`（B1 托管卷只读），本包没有再改 B0/B1 的 doctor、config、fixtures、隔离或卷文件。范围：独立 Agent Harness 的 R1（中性 `knowledge source/search/read` + 有限非空工具 schema + 关键词召回开关）与 R2（隔离的 `knowledge-context`、per-round `knowledge` 披露、预算/去重/引用、默认关自动注入）。R3 向量检索不在本包，未实现也未宣称。
+基线：`067eeb6`（R3 可选本地语义检索见 [r3-knowledge-semantic.md](r3-knowledge-semantic.md)，默认仍为 lexical）；实现时工作区已由其他人推进到 `9153543`（B1 托管卷只读），本包没有再改 B0/B1 的 doctor、config、fixtures、隔离或卷文件。范围：独立 Agent Harness 的 R1（中性 `knowledge source/search/read` + 有限非空工具 schema + 关键词召回开关）与 R2（隔离的 `knowledge-context`、per-round `knowledge` 披露、预算/去重/引用、默认关自动注入）。R3 向量检索不在原 R1/R2 包；后续仅为显式配置的本地能力，见上方链接。
 
 ## 1. 新增与最小改动
 
@@ -166,7 +166,7 @@ $ npx vitest run --config vitest.config.ts --maxWorkers=1 --minWorkers=1 \
 
 补充边界：
 
-- 只验证本地 protocol 回环夹具，不证明远端模型行为；索引是 operator 提供的本地 JSON（有显式 permission basis），未实现索引构建流水线、远程 embedding、vector/hybrid（R3，`not-done`）。
+- 只验证本地 protocol 回环夹具，不证明远端模型行为；索引是 operator 提供的本地 JSON（有显式 permission basis），R1/R2 自身不构建向量索引；可选本地 vector/hybrid 见 [R3](r3-knowledge-semantic.md)，远程 embedding 仍 `not-done`。
 - 关键词检索为简单子串/词项打分，不声称语义相关度。
 - 未改 B0/B1 的 doctor/config/fixtures、托管卷、隔离或 Windows 打包；未提交、未推送、未派子代理；未改 `PROGRESS.md` 或 git index。
 - 工作区存在其他 owner 的并行改动（`tests/unit/s04-action-gateway.test.ts` 等），不属于本包。

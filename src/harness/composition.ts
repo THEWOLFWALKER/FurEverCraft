@@ -4,8 +4,10 @@ import { join, resolve } from 'node:path';
 import { HarnessStore } from './storage/operations.js';
 import { CompatibleProvider, loadProviderConfig } from './providers/compatible.js';
 import { HarnessRuntime, type RuntimeKnowledgeOptions } from './core/runtime.js';
-import { KnowledgeSource, KnowledgeSourceError } from './core/knowledge-source.js';
+import { KnowledgeSource, KnowledgeSourceError, type KnowledgeVectorIndexResult } from './core/knowledge-source.js';
 import { loadLocalKnowledgeIndex } from './knowledge/local-corpus.js';
+import { LocalLoopbackEmbeddingProvider } from './knowledge/local-embedding-provider.js';
+import { buildVectorIndex, loadVectorIndex, type KnowledgeVectorIndexResult as LoadedVectorIndexResult } from './knowledge/vector-index.js';
 import { HarnessError } from './ports.js';
 
 export const WORKSPACE_ID_PATTERN = /^ws_[a-f0-9]{24}$/;
@@ -98,10 +100,49 @@ export function openHarness(options: OpenHarnessOptions): {
             expectedVersion: loaded.knowledge.version,
             expectedNamespace: loaded.knowledge.namespace,
           });
+          const semantic = loaded.knowledge.retrieval === 'lexical' || !loaded.knowledge.embedding
+            ? undefined
+            : (() => {
+              const embedder = new LocalLoopbackEmbeddingProvider(loaded.knowledge.embedding);
+              const adapt = (result: LoadedVectorIndexResult): KnowledgeVectorIndexResult => result.ok
+                ? { ok: true, fingerprint: result.index.fingerprint, vectors: result.index.vectors, generation: result.index.generation }
+                : { ok: false, reason: result.reason };
+              const index = loaded.knowledge.vectorIndexPath
+                ? (dispatch: { authorize?: () => boolean; signal?: AbortSignal }) => {
+                  if (dispatch.signal?.aborted || (dispatch.authorize && !dispatch.authorize())) {
+                    return Promise.resolve({ ok: false as const, reason: 'vector-index-unavailable' as const });
+                  }
+                  const result = adapt(loadVectorIndex({
+                    file: loaded.knowledge!.vectorIndexPath!,
+                    binding: partition.binding(),
+                    entries: partition.entries(),
+                    expectedFingerprint: embedder.fingerprint(),
+                  }));
+                  if (dispatch.signal?.aborted || (dispatch.authorize && !dispatch.authorize())) {
+                    return Promise.resolve({ ok: false as const, reason: 'vector-index-unavailable' as const });
+                  }
+                  return Promise.resolve(result);
+                }
+                : loaded.knowledge.buildVectorIndex
+                  ? (dispatch: { authorize?: () => boolean; signal?: AbortSignal }) => buildVectorIndex({
+                    entries: partition.entries(), binding: partition.binding(), provider: embedder,
+                    ...(dispatch.signal ? { signal: dispatch.signal } : {}),
+                    ...(dispatch.authorize ? { checkAuthorized: dispatch.authorize } : {}),
+                  }).then(adapt)
+                  : () => Promise.resolve({ ok: false as const, reason: 'vector-index-unavailable' as const });
+              return {
+                mode: loaded.knowledge.retrieval as 'hybrid' | 'vector',
+                fallback: loaded.knowledge.fallback,
+                embedder,
+                index,
+                ...(loaded.knowledge.minSemanticScore !== undefined ? { minSemanticScore: loaded.knowledge.minSemanticScore } : {}),
+              };
+            })();
           const source = new KnowledgeSource({
             partition,
             maxResults: loaded.knowledge.maxResults ?? 5,
             maxReadBytes: loaded.knowledge.maxReadBytes ?? 2048,
+            ...(semantic ? { semantic } : {}),
           });
           knowledge = {
             source,
