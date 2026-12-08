@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, closeSync, lstatSync, mkdirSync, openSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
@@ -91,7 +91,7 @@ function deadline(promise, ms) {
 }
 
 export function fixtureIo(root, log, preflight = () => verifyRuntime(root), {
-  startupMs = 15000, httpMs = 10000, gracefulMs = 15000, terminateMs = 2000,
+  startupMs = 15000, httpMs = 10000, gracefulMs = 15000, terminateMs = 2000, cwd = root,
 } = {}) {
   let child, url, exited;
   let didExit = false;
@@ -109,8 +109,8 @@ export function fixtureIo(root, log, preflight = () => verifyRuntime(root), {
     async start() {
       // Only preserve standard Windows execution/temp directories; no tokens, profiles, or NODE_OPTIONS.
       const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(SystemRoot|windir|ComSpec|TEMP|TMP|TMPDIR)$/i.test(key)));
-      child = spawn(process.execPath, ['dist/cli/main.js', 'serve', '--host', '127.0.0.1', '--port', '0', '--db', ':memory:', '--loopback-player', '--no-pairing'], {
-        cwd: root, env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+      child = spawn(process.execPath, [join(root, 'dist', 'cli', 'main.js'), 'serve', '--host', '127.0.0.1', '--port', '0', '--db', ':memory:', '--loopback-player', '--no-pairing'], {
+        cwd, env, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
       });
       exited = new Promise(resolve => {
         // A failed spawn has no PID; an error during kill is not an exit observation.
@@ -212,31 +212,48 @@ async function main() {
   } finally { tty.close(); }
   const mode = choice === '1' ? 'smoke' : choice === '2' ? 'doctor' : choice === '3' && zh ? 'preflight' : undefined;
   if (!mode) return;
-  const logs = join(root, 'logs');
-  const report = join('logs', `${randomUUID()}.log`);
-  const logfile = join(root, report);
+  const runs = join(root, 'runs');
+  const id = randomUUID();
+  const runDir = join(runs, id);
+  const report = join('runs', id, 'report.log');
   const lineFor = code => {
     if (!Object.hasOwn(guidance, code)) throw new Error();
     return `${new Date().toISOString()} ${code} ${guidance[code]}`;
   };
   let reportFailed = false;
+  let reportFd;
   try {
-    mkdirSync(logs, { recursive: true });
-    appendFileSync(logfile, 'Windows x64 offline fixture; target Node v22.23.4 / ABI 127 / SQLite addon 11.8.1\n', { flag: 'wx' });
+    mkdirSync(runs, { recursive: true });
+    if (!lstatSync(runs).isDirectory()) throw new Error();
+    mkdirSync(runDir); // Exclusive: never reuse a pre-existing directory, even if empty.
+    reportFd = openSync(join(runDir, 'report.log'), 'wx', 0o600);
+    appendFileSync(reportFd, 'Windows x64 offline fixture; target Node v22.23.4 / ABI 127 / SQLite addon 11.8.1\n');
   } catch { reportFailed = true; }
   const log = code => {
     if (reportFailed) throw new Error();
     const line = lineFor(code);
-    appendFileSync(logfile, line + '\n');
+    appendFileSync(reportFd, line + '\n');
     console.log(zh ? `${code} ${chinese[code]}` : line);
   };
   let explained = false;
-  const fallback = code => {
+  const explainReportFailure = () => {
     reportFailed = true;
     if (!explained) { console.log(zh ? `REPORT_WRITE_FAILED ${chinese.REPORT_WRITE_FAILED}` : lineFor('REPORT_WRITE_FAILED')); explained = true; }
+  };
+  const fallback = code => {
+    explainReportFailure();
     console.log(zh ? `${code} ${chinese[code]}` : lineFor(code));
   };
-  process.exitCode = await runChecks(mode, fixtureIo(root, log), fallback) ? 0 : 1;
+  let passed = false;
+  try {
+    if (reportFailed) explainReportFailure(); // No child without an owned directory and report.
+    else passed = await runChecks(mode, fixtureIo(root, log, undefined, { cwd: runDir }), fallback);
+  } finally {
+    if (reportFd !== undefined) {
+      try { closeSync(reportFd); } catch { explainReportFailure(); }
+    }
+  }
+  process.exitCode = passed && !reportFailed ? 0 : 1;
   console.log(zh
     ? (reportFailed ? '报告不可用或不完整；请记录固定阶段码。' : `报告：${report}（相对解压目录）`)
     : (reportFailed ? 'Report unavailable or incomplete; use the console stage codes.' : `Report: ${report} (relative to the extracted folder)`));

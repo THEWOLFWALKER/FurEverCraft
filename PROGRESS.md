@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · Windows 离线启动器每次有效选择独占 `runs/<UUID>/`，只输出本次 `report.log`（基线 `efd0903`）。无效输入不创建；路径冲突或报告创建失败不覆盖、不回退、不启动子进程；运行中的报告故障不改变子进程清理语义。Linux Node 22 验证中文/空格、同目录重复、跨解压目录、冲突和实际合成 CLI；未运行新版 Windows CMD。本次只改源码，RC3 仍为 `logs/<UUID>.log`、无需用户重测。[证据](docs/superpowers/evidence/windows-offline-run-directory-efd0903.md)
+
 - **done-limited** · Windows RC3 用户实跑（核对基线 `9cc233a`）：四份报告中一份环境自检、三份完整合成回环，验证用户机器上的 Windows x64 便携 Node/SQLite、诊断、模拟采石和正常退出；不证明 Minecraft 版本/真实动作、断网状态、Defender/组织策略，不含独立菜单 `2` 记录。下方 RC3 未实测表述指打包时的验证范围。**blocked-external / not-done** · 可信 26.3 游戏只读观测并非仅缺包装；raw relay 不能解读加密登录后的 PLAY，候选数据不是可信 body，普通单人整合服不经过外置 relay。不必启动游戏、开 LAN 或改安全配置。[源码与回报证据](docs/superpowers/evidence/windows-rc3-user-readonly-readiness-9cc233a.md) · [Windows 用户说明](docs/user-testing/windows-rc3-user-followup-9cc233a.md)
 
 - **done-limited** · 当前交付说明包（`4249c1e`）：新增 [current-delivery-4249c1e.md](docs/user-testing/current-delivery-4249c1e.md)，汇总 Linux source 与 Windows RC3 分界、RC3 SHA/不含 workspace note、默认端口/DB、pairing、稳定 scope/body/provider/gates、accepted/confirmed/unknown/ambiguous/拒绝语义、workspace note Linux-only stdin/CLI/HTTP 合同、Windows 未实测、外部门槛和秘密上传禁令。未改产品或 RC3；轻量 help/diff-check 已通过。

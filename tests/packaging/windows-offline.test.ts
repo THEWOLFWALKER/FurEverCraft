@@ -1,11 +1,21 @@
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { fixtureIo, ownedLoopbackUrl, runChecks } from '../../packaging/windows-offline/launcher.mjs';
 
 describe('Windows offline launcher', () => {
   it('drives the actual locally built CLI fixture and confirms orderly shutdown', async () => {
-    const events: string[] = [];
-    expect(await runChecks('smoke', fixtureIo(process.cwd(), (code: string) => events.push(code), () => {}))).toBe(true);
-    expect(events).toEqual(['PREFLIGHT_OK', 'START_OK', 'DOCTOR_OK', 'SMOKE_OK', 'STOP_OK']);
+    const cwd = mkdtempSync(join(tmpdir(), 'fec 子运行 '));
+    try {
+      const events: string[] = [];
+      expect(await runChecks('smoke', fixtureIo(process.cwd(), (code: string) => events.push(code), () => {}, { cwd }))).toBe(true);
+      expect(events).toEqual(['PREFLIGHT_OK', 'START_OK', 'DOCTOR_OK', 'SMOKE_OK', 'STOP_OK']);
+      expect(readdirSync(cwd)).toEqual([]);
+    } finally {
+      // Exact absolute temporary directory allocated above.
+      rmSync(cwd, { recursive: true, force: true });
+    }
   }, 45_000);
   it('only permits the owned CLI startup record on a numeric IPv4 loopback port', () => {
     const startup = { listening: 'http://127.0.0.1:49231', db: ':memory:', fixture: 'loopback-player', profile: 'simulated', pairing: false, cliAccess: 'loopback-open' };
