@@ -14,7 +14,7 @@ Linux x86-64，已有静态 C 编译器、Linux UAPI headers 和 util-linux `uns
 
 [集成测试](../../tests/integration/harness-linux-boundary.test.ts)用纯合成宿主、兄弟卷模拟目录、控制面模拟文件、env 和显式继承 FD 正例输入。固定程序内部验证能读 stage、写 stage、观察 tmpfs 字节和 inode 满额，不能读宿主三个路径、打开网络和 Unix socket、clone 或改写 tool；外部验证结果帧、字节未变和过量 stdin 拒绝。输出只为固定验收标签，测试有超时；**没有证明任意项目的 stdout 上限、daemon/整树退出、取消或卷效果**。没有运行宿主真实网络探针、文件凭据探针或用户项目。
 
-[主机 lease 协议](../../src/adapters/workspace/broker-protocol.ts)由可信 issuer 铸造不可序列化后重放的对象身份；首次 claim 消耗对象、复查 owner/workspace/generation/grant epoch/deadline。已 claim 控制帧只接受可信 supervisor 通道，绑定 operation、scope、deadline 和递增序号（目前仅 ready → stopped），拒绝超长/错序/多字段或失效帧。模块不提供可被项目访问的 supervisor 通道；canary 的 stdout 不进入该解析器。`stopped` 不是清理凭证，协议也不提供 ledger/persistent replay。业务侧信任绑定/读取 B1 current 仍由未来可信 composition 注入，**没有 pin B1 代或在 B1 的跨进程卷锁里复核**。
+[主机 lease 协议](../../src/adapters/workspace/broker-protocol.ts)由可信 issuer 铸造不可序列化后重放的对象身份；首次 claim 消耗对象、复查 owner/workspace/generation/grant epoch/deadline。已 claim 控制帧只接受可信 supervisor 通道，绑定 operation、scope、deadline 和递增序号（目前仅 ready → stopped），拒绝超长/错序/多字段或失效帧。模块不提供可被项目访问的 supervisor 通道；canary 的 stdout 不进入该解析器。`stopped` 不是清理凭证，协议也不提供 ledger/persistent replay。业务 owner/epoch 权威仍由可信 composition 注入；另见[本地只读 pin](b1-b2-pinned-read.md)，它可以在 B1 inode 锁下复核当前代，但尚未接到 canary 或任意项目执行。
 
 [Admission](../../src/adapters/workspace/linux-worker.ts)没有项目 spawn 路径：无可信委派配置时返回 `isolation-backend-unavailable` / `delegated-cgroup-not-configured`；有配置也仍返回 `qualified-worker-not-wired`。在当前 Linux runner，UID 996 可创建组合 namespaced 进程，cgroup v2 在 `/sys/fs/cgroup`，根为 root:root `0555`；未提供可用的委派 job subtree，未尝试改变它。这是本 runner 缺件，并非所有 Linux 都不能运行 worker。
 

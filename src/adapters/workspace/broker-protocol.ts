@@ -29,11 +29,12 @@ export function createWorkerLeaseAuthority(host: {
 }) {
   const current = host.current;
   const now = host.now;
-  const states = new WeakMap<object, { issued: WorkerLeaseRequest; state: 'issued' | 'claimed' | 'revoked' }>();
+  const states = new WeakMap<object, { issued: WorkerLeaseRequest; state: 'issued' | 'claimed' | 'revoked'; onRevoke?: () => void }>();
   function requireCurrent(req: WorkerLeaseRequest) {
     const at = now();
     if (!Number.isFinite(at) || at < 0 || at >= req.deadline) fail('worker-lease-expired');
     if (!matches(req, current(req.workspaceId))) fail('worker-lease-stale');
+    return req.deadline - at;
   }
   return Object.freeze({
     issue(request: WorkerLeaseRequest): WorkerLeaseRequest {
@@ -47,7 +48,12 @@ export function createWorkerLeaseAuthority(host: {
     },
     revoke(lease: object): void {
       const record = states.get(lease);
-      if (record) record.state = 'revoked';
+      if (record && record.state !== 'revoked') {
+        record.state = 'revoked';
+        const cancel = record.onRevoke;
+        delete record.onRevoke;
+        cancel?.();
+      }
     },
     claim(lease: unknown) {
       const record = typeof lease === 'object' && lease !== null ? states.get(lease) : undefined;
@@ -56,7 +62,20 @@ export function createWorkerLeaseAuthority(host: {
       const req = record.issued;
       requireCurrent(req);
       let sequence = 0;
+      const remainingMs = () => {
+        if (record.state !== 'claimed') return fail('worker-lease-invalid');
+        return requireCurrent(req);
+      };
       return Object.freeze({
+        /** The original frozen issuer snapshot; no caller-provided replacement after claim. */
+        request: req,
+        remainingMs,
+        onRevoke(cancel: () => void): () => void {
+          remainingMs();
+          if (record.onRevoke) return fail('worker-lease-invalid');
+          record.onRevoke = cancel;
+          return () => { if (record.onRevoke === cancel) delete record.onRevoke; };
+        },
         /** Frames from the trusted supervisor channel only; never feed project output here. */
         receive(bytes: Uint8Array): 'ready' | 'stopped' {
           if (record.state !== 'claimed') return fail('worker-lease-invalid');

@@ -365,13 +365,76 @@ static bool promote_generation(int vol, const char *temporary, const char *canon
 static void report(const char *id, const char *generation, bool stage) {
     printf("{%s\"workspaceId\":\"%s\",\"generation\":\"%s\"}\n", stage ? "\"state\":\"staged\"," : "", id, generation);
 }
+#define PIN_BYTES 65536u
+static bool pin_bound(const char *state_path, const struct endpoint *state, const char *id,
+                      const struct stat *volume, int vol, const char *name, const struct stat *generation) {
+    struct stat found;
+    return (endpoint_still(state_path,state,true,true) && directory_at(state->fd,id,&found) && same(volume,&found) &&
+        directory_at(vol,name,&found) && same(generation,&found)) || set_error(CHANGED);
+}
+static bool pin_relative(const char *path) {
+    size_t size=strnlen(path,PATH_LIMIT);
+    if (!size || size>=PATH_LIMIT) return set_error(UNSAFE);
+    unsigned depth=0;
+    for (const char *at=path;;) {
+        const char *slash=strchr(at,'/');
+        size_t len=slash ? (size_t)(slash-at) : strlen(at);
+        if (!len || len>255 || ++depth>DEPTH_LIMIT || (len==1 && at[0]=='.') ||
+            (len==2 && !memcmp(at,"..",2))) return set_error(UNSAFE);
+        if (!slash) return true;
+        at=slash+1;
+    }
+}
+static bool pin_read(const char *state_path, const struct endpoint *state, const char *id, int vol,
+                     const char *generation, const char *expected, const char *path, const char *duration) {
+    if (!id_ok(expected)) return set_error("workspace-volume-invalid-id");
+    if (strcmp(generation,expected)) return set_error("workspace-volume-pin-stale");
+    if (!pin_relative(path)) return false;
+    if (!*duration || strnlen(duration,6)>5 || strspn(duration,"0123456789")!=strlen(duration)) return set_error(UNSAFE);
+    long ms=strtol(duration,NULL,10);
+    if (ms<=0 || ms>30000) return set_error(UNSAFE);
+    char name[34]; snprintf(name,sizeof(name),"g%s",generation);
+    struct stat volume_stat, gen_stat, file_stat, observed;
+    int root=open_safe(vol,name,O_RDONLY|O_DIRECTORY);
+    if (root<0 || fstat(vol,&volume_stat) || !trusted_dir(root,true,false) || !generation_marker(root,name) ||
+        fstat(root,&gen_stat) || !pin_bound(state_path,state,id,&volume_stat,vol,name,&gen_stat)) return set_error(CHANGED);
+    int pinned=open_safe(root,path,O_PATH);
+    if (pinned<0 || fstat(pinned,&file_stat) || !S_ISREG(file_stat.st_mode) || !plain(&file_stat)) return set_error(ENTRY);
+    if ((uintmax_t)file_stat.st_size>PIN_BYTES) return set_error("workspace-volume-quota");
+    printf("{\"state\":\"pinned\",\"workspaceId\":\"%s\",\"generation\":\"%s\"}\n",id,generation);
+    if (fflush(stdout)) return set_error(IO);
+    struct pollfd wait={.fd=STDIN_FILENO,.events=POLLIN};
+    char control[2];
+    if (poll(&wait,1,(int)ms)<=0 || read(STDIN_FILENO,control,sizeof(control))!=1 || control[0]!='r') {
+        return set_error("workspace-volume-pin-aborted");
+    }
+    int data=read_pinned(pinned);
+    if (data<0 || fstat(data,&observed) || !unchanged(&file_stat,&observed)) return set_error(CHANGED);
+    unsigned char buf[PIN_BYTES];
+    size_t size=(size_t)file_stat.st_size, used=0;
+    while (used<size) {
+        ssize_t n=read(data,buf+used,size-used);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) return set_error(CHANGED);
+        used+=(size_t)n;
+    }
+    unsigned char extra;
+    char current[33];
+    int latest=open_safe(root,path,O_PATH);
+    if (read(data,&extra,1)!=0 || fstat(data,&observed) || !unchanged(&file_stat,&observed) ||
+        latest<0 || fstat(latest,&observed) || !unchanged(&file_stat,&observed) ||
+        !pin_bound(state_path,state,id,&volume_stat,vol,name,&gen_stat) ||
+        !generation_marker(root,name) || !read_current(vol,current) || strcmp(current,generation)) return set_error(CHANGED);
+    // FD 3 carries only bounded file bytes. stdout carries only static broker control.
+    return write_all(3,buf,size) || set_error(IO);
+}
 static bool run(int argc, char **argv) {
     const char *mode=argv[1], *state_path=argv[2];
-    bool create=!strcmp(mode,"create"), inspect=!strcmp(mode,"inspect"),
+    bool create=!strcmp(mode,"create"), inspect=!strcmp(mode,"inspect"), pin=!strcmp(mode,"pin-read"),
         stage_in=!strcmp(mode,"stage-import"), stage_out=!strcmp(mode,"stage-export"),
         stage=stage_in || stage_out, importing=stage_in || !strcmp(mode,"import"), exporting=stage_out || !strcmp(mode,"export");
     if ((create && argc!=3) || (inspect && argc!=4) || ((importing || exporting) && argc!=5) ||
-        (!create && !inspect && !importing && !exporting)) return set_error("workspace-volume-invalid-command");
+        (pin && argc!=7) || (!create && !inspect && !pin && !importing && !exporting)) return set_error("workspace-volume-invalid-command");
     if (!create && !id_ok(argv[3])) return set_error("workspace-volume-invalid-id");
     struct endpoint state={.parent=-1,.fd=-1};
     if (create) {
@@ -416,6 +479,7 @@ static bool run(int argc, char **argv) {
     if (!inspect && !lease(vol,importing)) return false;
     if (!read_current(vol,old)) return false;
     if (inspect) { report(workspace,old,false); return true; }
+    if (pin) return pin_read(state_path,&state,workspace,vol,old,argv[4],argv[5],argv[6]);
     struct stat volume_stat;
     if (fstat(vol,&volume_stat)) return set_error(IO);
     struct endpoint external={.parent=-1,.fd=-1};

@@ -23,7 +23,7 @@ node dist/adapters/workspace/volume.js export --state-dir "$B1_TEMP/state" --bro
 
 ## B2 交接（`not-done`）
 
-B2 只接收由可信宿主绑定的 `VolumeIdentity`（`workspaceId` + `generation`），不是模型传入的字符串、宿主路径或任意 FD/mount；broker 还必须验证该身份在 job lease 下仍为获准代。`inspect` 返回身份不授予持有该代的租约，暂存身份不授予发布或执行权限。B2 必须另证受限映射和整树取消/回收，不能让 worker 持有 B1 operator 权限或用宿主 shell 降级。
+B2 只接收由可信宿主绑定的 `VolumeIdentity`（`workspaceId` + `generation`），不是模型传入的字符串、宿主路径或任意 FD/mount；broker 还必须验证该身份在 job lease 下仍为获准代。`inspect` 返回身份不授予持有该代的租约，暂存身份不授予发布或执行权限。[本地只读 pin 桥](b1-b2-pinned-read.md)可在 B1 的跨进程 inode 锁下复核已授权当前代并读一个有界文件；它不授予 writable stage 或任意 worker/exec。B2 仍须另证受限映射和整树取消/回收，不能让 worker 持有 B1 operator 权限或用宿主 shell 降级。
 
 ## 支持范围和模型
 
