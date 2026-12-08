@@ -3,7 +3,9 @@ import { mkdirSync, chmodSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { HarnessStore } from './storage/operations.js';
 import { CompatibleProvider, loadProviderConfig } from './providers/compatible.js';
-import { HarnessRuntime } from './core/runtime.js';
+import { HarnessRuntime, type RuntimeKnowledgeOptions } from './core/runtime.js';
+import { KnowledgeSource, KnowledgeSourceError } from './core/knowledge-source.js';
+import { loadLocalKnowledgeIndex } from './knowledge/local-corpus.js';
 import { HarnessError } from './ports.js';
 
 export const WORKSPACE_ID_PATTERN = /^ws_[a-f0-9]{24}$/;
@@ -65,6 +67,7 @@ export function openHarness(options: OpenHarnessOptions): {
     throw error;
   }
   let provider: CompatibleProvider | undefined;
+  let knowledge: RuntimeKnowledgeOptions | undefined;
   try {
     if (options.providerConfigPath) {
       const loaded = loadProviderConfig(options.providerConfigPath);
@@ -87,6 +90,33 @@ export function openHarness(options: OpenHarnessOptions): {
         throw error;
       }
       provider = new CompatibleProvider(loaded, { budget: store, bootId });
+      if (loaded.knowledge?.enabled) {
+        try {
+          const partition = loadLocalKnowledgeIndex({
+            file: loaded.knowledge.indexPath,
+            workspaceId: options.workspaceId,
+            expectedVersion: loaded.knowledge.version,
+            expectedNamespace: loaded.knowledge.namespace,
+          });
+          const source = new KnowledgeSource({
+            partition,
+            maxResults: loaded.knowledge.maxResults ?? 5,
+            maxReadBytes: loaded.knowledge.maxReadBytes ?? 2048,
+          });
+          knowledge = {
+            source,
+            autoInject: loaded.knowledge.autoInject,
+            maxResults: loaded.knowledge.maxResults ?? 5,
+            injectMaxBytes: loaded.knowledge.maxInjectBytes ?? 2048,
+            injectMaxTokens: loaded.knowledge.maxInjectTokens ?? 512,
+            minScore: loaded.knowledge.minScore ?? 1,
+            maxReadBytes: loaded.knowledge.maxReadBytes ?? 2048,
+          };
+        } catch (error) {
+          if (error instanceof KnowledgeSourceError) throw new HarnessError('provider-config-invalid');
+          throw error;
+        }
+      }
     }
   } catch (error) {
     try { store.releaseOwner(options.workspaceId, bootId); } finally { store.close(); }
@@ -95,6 +125,7 @@ export function openHarness(options: OpenHarnessOptions): {
   const runtime = new HarnessRuntime({
     store, workspaceId: options.workspaceId, operatorId: options.operatorId, bootId,
     ...(provider ? { provider } : {}),
+    ...(knowledge ? { knowledge } : {}),
   });
   runtime.start();
   let closing: Promise<void> | undefined;

@@ -125,10 +125,13 @@ describe('read-only tool registry', () => {
     const unsupported: unknown[] = [
       { type: 'object', properties: {}, additionalProperties: false },
       z.object({}),
-      z.object({ x: z.string() }).strict(),
       z.object({}).passthrough(),
       z.any(),
       z.object({}).strict().refine(() => true),
+      z.object({ nested: z.object({ x: z.string() }).strict() }).strict(),
+      z.object({ list: z.array(z.string()) }).strict(),
+      z.object({ union: z.union([z.string(), z.number()]) }).strict(),
+      z.object({ mapped: z.record(z.string()) }).strict(),
     ];
     for (const inputSchema of unsupported) {
       expect(registerOne(registry, { inputSchema: inputSchema as never })).toEqual({
@@ -138,6 +141,46 @@ describe('read-only tool registry', () => {
     }
     expect(registry.definitions()).toEqual([]);
     expect(registerOne(registry)).toMatchObject({ ok: true });
+  });
+
+  it('accepts a finite non-empty strict schema and projects it into the model definition', async () => {
+    const registry = new ToolRegistry();
+    const handler = vi.fn((input: unknown) => ({ echoed: input }));
+    expect(registerOne(registry, {
+      internalId: 'knowledge.search',
+      wireName: 'knowledge_search',
+      description: 'Search declared knowledge.',
+      inputSchema: z.object({
+        query: z.string().min(1).max(200),
+        limit: z.number().int().min(1).max(10).optional(),
+        mode: z.enum(['exact', 'broad']).optional(),
+      }).strict(),
+      handler,
+    })).toMatchObject({ ok: true });
+    expect(registry.definitions()[0]).toEqual({
+      name: 'knowledge_search',
+      description: 'Search declared knowledge.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', minLength: 1, maxLength: 200 },
+          limit: { type: 'integer', minimum: 1, maximum: 10 },
+          mode: { type: 'string', enum: ['exact', 'broad'] },
+        },
+        required: ['query'],
+        additionalProperties: false,
+      },
+    });
+    await expect(registry.dispatch('knowledge_search', { query: 'quota' })).resolves.toEqual({
+      ok: true, tool: 'knowledge_search', result: { echoed: { query: 'quota' } },
+    });
+    // Required, unknown and wrong-typed arguments are rejected before the handler runs.
+    for (const args of [{}, { query: 'quota', extra: true }, { query: 5 }, { query: 'quota', limit: 0 }, { query: 'quota', mode: 'nope' }, null, []]) {
+      await expect(registry.dispatch('knowledge_search', args)).resolves.toEqual({ ok: false, code: 'dispatch/invalid-arguments' });
+    }
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(registry.validate('knowledge_search', { query: 'quota', limit: 2 })).toMatchObject({ ok: true, input: { query: 'quota', limit: 2 } });
+    expect(registry.validate('knowledge_search', { query: 5 })).toMatchObject({ ok: false, code: 'dispatch/invalid-arguments' });
   });
 
   it('rejects malformed descriptors before any registration', () => {

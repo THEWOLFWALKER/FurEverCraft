@@ -1,5 +1,7 @@
 # 当前进度与验证（唯一当前状态文件）
 
+- **done-limited** · 独立 Harness R1/R2：可信本地语料的 4 MiB 单 fd 限额、分区关键词 search/read、逐轮 `knowledge` 授权与整轮派生 history 控制。自动注入默认关，授权时可主动检索；不连接 MC 源。独立 Node22 定向 13/13（正式 CLI 静态 grant 与同进程可变测试 grant 的回环字节分开）；作者定向 38、回归 48（有交叠，不累加），build/typecheck。未验证真实模型、全仓或 R3 向量。[配置与范围](docs/harness/r1-r2-knowledge-retrieval.md) · [独立复审](docs/superpowers/evidence/harness-r1-r2-independent-review.md)
+
 - **done-limited** · MC S04 定向回归：修正模拟挖掘 sink 遗漏 `beforeDispatch` 的夹具前提，沿真实技能/网关调用链核对超时、取消及派发异常均不会确认；SQLite 关库重开只证明待定行持久化，恢复不重放由独立 C2 用例验证。独立 Node22 复跑 S04 + C2 29/29；移除取消调用后反例因归因为超时而失败。作者定向 46/46 + typecheck；仅离线夹具，非全仓、非实机，无生产代码改动。[证据与边界](docs/harness/mc-s04-gateway-fix.md)
 
 - **done-limited** · Harness B1→B2 可信只读 pin：同卷共享 inode 锁内按租约绑定 current，消费至多一个 64 KiB 文件，FD 3 只传正文，交付前复查 owner/epoch/generation/deadline；原生 broker 死亡和关闭释放锁，不公开路径/FD/模型工具、不派发项目。独立 Node22 定向 9/9，并验证 64 KiB 边界、读后到期和在途撤销不返回字节；作者 23/23 + build/typecheck，非全仓。**not-done** · job stage、真实 worker/cgroup、完整 G1/G2/G3、C 发布闸和 `exec`。[接口与证据](docs/harness/b1-b2-pinned-read.md)

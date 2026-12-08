@@ -5,9 +5,11 @@
  *   - the model-facing definition (`definitions()` -> `{ name, description, parameters }`)
  *   - execution (`dispatch(wireName, args, { signal })` -> bounded outcome)
  *
- * A-stage (read-only) scope is deliberately narrow: the only supported input schema is a
- * strict *empty* object. This module does not interpret arbitrary JSON Schema; the model schema
- * is derived from the same zod schema the validator uses, so the two cannot drift apart.
+ * A-stage (read-only) scope is deliberately narrow. Supported input schemas are strict Zod
+ * objects whose properties are a finite set of bounded strings, bounded integers/numbers,
+ * booleans or string enums (optionally optional). Arrays, nested objects, unions, records,
+ * defaults, transforms and refinements are rejected rather than interpreted. The model schema is
+ * projected from the same zod schema the validator uses, so the two cannot drift apart.
  *
  * What this registry deliberately does NOT do (those belong to layers above it):
  *   - no authorization, admission or grant checks; callers must not treat a successful
@@ -44,7 +46,7 @@ export type ToolRegistryErrorCode = (typeof TOOL_REGISTRY_ERROR_CODES)[number];
 export type ReadOnlyToolContext = { readonly signal: AbortSignal };
 
 export type ReadOnlyToolHandler = (
-  input: Readonly<Record<string, never>>,
+  input: Readonly<Record<string, unknown>>,
   context: ReadOnlyToolContext,
 ) => unknown;
 
@@ -54,10 +56,15 @@ export type ReadOnlyToolDescriptor = {
   /** Canonical dispatch name and model-visible function name, e.g. `agent_get_status`. */
   readonly wireName: string;
   readonly description: string;
-  /** Must be exactly `z.object({}).strict()`; arbitrary schemas are rejected, not interpreted. */
-  readonly inputSchema: z.ZodType<Record<string, never>, z.ZodTypeDef, unknown>;
+  /** A strict `z.object(...)` with only finite, bounded primitive properties. */
+  readonly inputSchema: z.ZodObject<z.ZodRawShape, 'strict'>;
   readonly handler: ReadOnlyToolHandler;
 };
+
+export type ToolParameterProperty =
+  | { readonly type: 'string'; readonly minLength?: number; readonly maxLength?: number; readonly enum?: readonly string[] }
+  | { readonly type: 'integer' | 'number'; readonly minimum?: number; readonly maximum?: number }
+  | { readonly type: 'boolean'; readonly enum?: readonly boolean[] };
 
 /** Model-facing tool definition. Frozen; contains no internal identity or effect claims. */
 export type ToolDefinition = {
@@ -65,7 +72,8 @@ export type ToolDefinition = {
   readonly description: string;
   readonly parameters: {
     readonly type: 'object';
-    readonly properties: Readonly<Record<string, never>>;
+    readonly properties: Readonly<Record<string, ToolParameterProperty>>;
+    readonly required?: readonly string[];
     readonly additionalProperties: false;
   };
 };
@@ -80,47 +88,134 @@ export type ToolDispatchResult =
 
 export type DispatchOptions = { readonly signal?: AbortSignal };
 
-/** The only input schema supported for A-stage tools: a strict empty object. */
+/** The empty schema remains supported for no-argument tools. */
 export function createEmptyInputSchema() {
   return z.object({}).strict();
+}
+
+/** A deliberately finite schema helper for the reviewed non-empty extension. */
+export function createFiniteInputSchema<T extends z.ZodRawShape>(shape: T) {
+  return z.object(shape).strict();
 }
 
 function unsupported(): never {
   throw Object.assign(new Error('unsupported-input-schema'), { code: 'registry/unsupported-input-schema' });
 }
 
-function isStrictEmptyObject(schema: unknown): schema is z.ZodObject<z.ZodRawShape, 'strict'> {
-  if (!(schema instanceof z.ZodObject)) return false;
+const MAX_FINITE_PROPERTIES = 16;
+
+type Projection = {
+  readonly parameters: ToolDefinition['parameters'];
+  readonly required: readonly string[];
+};
+
+type Check = { kind?: unknown; value?: unknown };
+
+function checksOf(schema: unknown): Check[] {
+  const checks = (schema as { _def?: { checks?: unknown } })._def?.checks;
+  return Array.isArray(checks) ? checks as Check[] : [];
+}
+
+function numberBound(checks: readonly Check[], kind: 'min' | 'max'): number | undefined {
+  for (const check of checks) if (check.kind === kind && typeof check.value === 'number') return check.value;
+  return undefined;
+}
+
+function isIntegerNumber(schema: unknown): boolean {
+  return checksOf(schema).some(check => check.kind === 'int');
+}
+
+function projectProperty(schema: unknown): ToolParameterProperty | undefined {
+  let inner = schema;
+  if (inner instanceof z.ZodOptional) inner = inner.unwrap();
+  if (inner instanceof z.ZodString) {
+    const checks = checksOf(inner);
+    const minLength = numberBound(checks, 'min');
+    const maxLength = numberBound(checks, 'max');
+    return {
+      type: 'string',
+      ...(minLength !== undefined ? { minLength: Math.max(0, Math.trunc(minLength)) } : {}),
+      ...(maxLength !== undefined ? { maxLength: Math.max(0, Math.trunc(maxLength)) } : {}),
+    };
+  }
+  if (inner instanceof z.ZodNumber) {
+    const checks = checksOf(inner);
+    const minimum = numberBound(checks, 'min');
+    const maximum = numberBound(checks, 'max');
+    return {
+      type: isIntegerNumber(inner) ? 'integer' : 'number',
+      ...(minimum !== undefined ? { minimum } : {}),
+      ...(maximum !== undefined ? { maximum } : {}),
+    };
+  }
+  if (inner instanceof z.ZodBoolean) return { type: 'boolean' };
+  if (inner instanceof z.ZodEnum) {
+    const options = (inner as unknown as { options?: unknown }).options;
+    if (!Array.isArray(options) || options.length === 0 || options.length > 32) return undefined;
+    if (!options.every(option => typeof option === 'string' && option.length > 0 && option.length <= 64)) return undefined;
+    return { type: 'string', enum: [...options as string[]] };
+  }
+  return undefined;
+}
+
+/**
+ * Validate and project a finite strict-object schema. Throws `unsupported` for anything the
+ * model definition could not faithfully and finitely describe.
+ */
+function projectInputSchema(schema: unknown): Projection {
+  if (!(schema instanceof z.ZodObject)) unsupported();
   const definition = (schema as unknown as { _def?: { unknownKeys?: unknown } })._def;
-  if (!definition || definition.unknownKeys !== 'strict') return false;
-  // `z.ZodObject#_def.shape` is a lazy factory in zod 3; the public `shape` getter is the object.
-  return Object.keys((schema as z.ZodObject<z.ZodRawShape>).shape).length === 0;
+  if (!definition || definition.unknownKeys !== 'strict') unsupported();
+  const shape = schema.shape;
+  const keys = Object.keys(shape);
+  if (keys.length > MAX_FINITE_PROPERTIES) unsupported();
+  const properties: Record<string, ToolParameterProperty> = {};
+  const required: string[] = [];
+  for (const key of keys) {
+    if (key.length === 0 || key.length > 64) unsupported();
+    const raw = shape[key];
+    const projection = projectProperty(raw);
+    if (!projection) unsupported();
+    properties[key] = projection;
+    if (!(raw instanceof z.ZodOptional)) required.push(key);
+  }
+  // Runtime cross-check against the exact schema used for validation.
+  const acceptsEmpty = schema.safeParse({}).success;
+  if (required.length > 0 ? acceptsEmpty : !acceptsEmpty) unsupported();
+  const rejectsUnknown = !schema.safeParse({ __probe: true }).success;
+  if (!rejectsUnknown) unsupported();
+  const rejectsArray = !schema.safeParse([]).success;
+  const rejectsNull = !schema.safeParse(null).success;
+  if (!rejectsArray || !rejectsNull) unsupported();
+  // Every projected required property must be rejected when omitted, and each declared optional
+  // property must accept its absence (already covered by acceptsEmpty for all-optional shapes).
+  for (const key of required) {
+    const probe: Record<string, unknown> = {};
+    for (const other of keys) if (other !== key) probe[other] = sampleFor(properties[other]!);
+    if (schema.safeParse(probe).success) unsupported();
+  }
+  return {
+    parameters: Object.freeze({
+      type: 'object' as const,
+      properties: Object.freeze(properties),
+      ...(required.length > 0 ? { required: Object.freeze(required) as readonly string[] } : {}),
+      additionalProperties: false as const,
+    }),
+    required,
+  };
 }
 
-function assertSupportedInputSchema(schema: unknown): asserts schema is z.ZodObject<z.ZodRawShape, 'strict'> {
-  const candidate = schema as z.ZodTypeAny | undefined;
-  // Only a strict empty ZodObject is supported. Wrappers (refine, transform, catch, default,
-  // lazy, preprocess, pipe, ...) are never ZodObject instances and are rejected rather than
-  // interpreted, even when they wrap an empty object.
-  if (!isStrictEmptyObject(candidate)) unsupported();
-  // Runtime cross-check: exactly `{}` parses and null/array/unknown-field values do not.
-  const acceptsEmpty = candidate.safeParse({}).success;
-  const rejectsUnknown = !candidate.safeParse({ __probe: true }).success;
-  const rejectsArray = !candidate.safeParse([]).success;
-  const rejectsNull = !candidate.safeParse(null).success;
-  if (!acceptsEmpty || !rejectsUnknown || !rejectsArray || !rejectsNull) unsupported();
+function sampleFor(property: ToolParameterProperty): unknown {
+  switch (property.type) {
+    case 'string': return property.enum?.[0] ?? 'x';
+    case 'integer': return Math.ceil(property.minimum ?? 0);
+    case 'number': return property.minimum ?? 0;
+    case 'boolean': return false;
+  }
 }
 
-function emptyParameters(): ToolDefinition['parameters'] {
-  return Object.freeze({
-    type: 'object' as const,
-    properties: Object.freeze({}) as Readonly<Record<string, never>>,
-    additionalProperties: false as const,
-  });
-}
-
-function frozenDefinition(wireName: string, description: string): ToolDefinition {
-  return Object.freeze({ name: wireName, description, parameters: emptyParameters() });
+function frozenDefinition(wireName: string, description: string, parameters: ToolDefinition['parameters']): ToolDefinition {
+  return Object.freeze({ name: wireName, description, parameters });
 }
 
 type Entry = {
@@ -211,6 +306,15 @@ export class ToolRegistry {
     return this.#byWireName.has(wireName);
   }
 
+  /** Validate arguments against the descriptor schema without running a handler. */
+  validate(wireName: string, args: unknown): { ok: true; input: Record<string, unknown> } | { ok: false; code: ToolRegistryErrorCode } {
+    const entry = this.#byWireName.get(wireName);
+    if (!entry) return failure('dispatch/unknown-tool');
+    const parsed = entry.schema.safeParse(args);
+    if (!parsed.success) return failure('dispatch/invalid-arguments');
+    return { ok: true, input: parsed.data as Record<string, unknown> };
+  }
+
   /**
    * Dispatch by canonical wire name only. Arguments are validated against the same schema that
    * produced the model definition before the handler runs; cancellation before the handler, or
@@ -224,10 +328,10 @@ export class ToolRegistry {
     const parsed = entry.schema.safeParse(args);
     if (!parsed.success) return failure('dispatch/invalid-arguments');
     if (signal.aborted) return failure('dispatch/aborted');
-    return this.#settle(entry, Object.freeze({ signal }), parsed.data as Record<string, never>);
+    return this.#settle(entry, Object.freeze({ signal }), parsed.data as Record<string, unknown>);
   }
 
-  async #settle(entry: Entry, context: ReadOnlyToolContext, input: Record<string, never>): Promise<ToolDispatchResult> {
+  async #settle(entry: Entry, context: ReadOnlyToolContext, input: Record<string, unknown>): Promise<ToolDispatchResult> {
     const pending = (async (): Promise<{ readonly ok: true; readonly value: unknown } | { readonly ok: false }> => {
       try {
         return { ok: true, value: await entry.handler(input, context) };
@@ -257,8 +361,9 @@ export class ToolRegistry {
     if (typeof description !== 'string' || typeof handler !== 'function') {
       return { ok: false, code: 'registry/invalid-descriptor' };
     }
+    let projection: Projection;
     try {
-      assertSupportedInputSchema(inputSchema);
+      projection = projectInputSchema(inputSchema);
     } catch {
       return { ok: false, code: 'registry/unsupported-input-schema' };
     }
@@ -271,7 +376,7 @@ export class ToolRegistry {
         description,
         schema: inputSchema,
         handler,
-        definition: frozenDefinition(wireName, description),
+        definition: frozenDefinition(wireName, description, projection.parameters),
       }),
     };
   }

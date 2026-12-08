@@ -8,7 +8,7 @@ import { utf8Bytes } from '../../providers/shared.js';
 import { HarnessError, type HarnessErrorCode } from '../ports.js';
 import { canonicalJson } from '../storage/operations.js';
 
-export const PROVIDER_CATEGORIES = ['goal', 'message', 'history', 'status'] as const;
+export const PROVIDER_CATEGORIES = ['goal', 'message', 'history', 'status', 'knowledge'] as const;
 
 const GrantSchema = z.object({
   grantId: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),
@@ -21,16 +21,45 @@ const GrantSchema = z.object({
   expiresAt: z.string().min(1),
 }).strict();
 
+const KnowledgeSchema = z.object({
+  enabled: z.boolean(),
+  autoInject: z.boolean(),
+  indexRef: z.string().min(1).max(1024),
+  version: z.string().min(1).max(64),
+  namespace: z.string().regex(/^[A-Za-z0-9._:-]{1,64}$/),
+  maxResults: z.number().int().min(1).max(10).optional(),
+  maxInjectBytes: z.number().int().min(0).max(16 * 1024).optional(),
+  maxInjectTokens: z.number().int().min(0).max(4096).optional(),
+  minScore: z.number().min(0).max(1000).optional(),
+  maxReadBytes: z.number().int().min(4).max(8192).optional(),
+}).strict();
+
 const ConfigSchema = z.object({
   baseURL: z.string().min(1),
   model: z.string().min(1).max(256),
   keyRef: z.string().min(1),
   allowModelNetwork: z.boolean(),
   disclosureGrant: GrantSchema,
+  knowledge: KnowledgeSchema.optional(),
 }).strict();
 
 export type DisclosureGrant = z.infer<typeof GrantSchema>;
 export type ProviderFileConfig = z.infer<typeof ConfigSchema>;
+export type ProviderKnowledgeConfig = z.infer<typeof KnowledgeSchema>;
+
+/** Trusted-host knowledge wiring resolved from the local config file (never from HTTP/model). */
+export type LoadedKnowledgeConfig = {
+  readonly enabled: boolean;
+  readonly autoInject: boolean;
+  readonly indexPath: string;
+  readonly version: string;
+  readonly namespace: string;
+  readonly maxResults?: number;
+  readonly maxInjectBytes?: number;
+  readonly maxInjectTokens?: number;
+  readonly minScore?: number;
+  readonly maxReadBytes?: number;
+};
 
 export type LoadedProviderConfig = {
   readonly baseURL: string;
@@ -39,6 +68,7 @@ export type LoadedProviderConfig = {
   readonly disclosureGrant: DisclosureGrant;
   readonly grantSemanticHash: string;
   readonly apiKey: string;
+  readonly knowledge?: LoadedKnowledgeConfig;
 };
 
 /** Durable, owner-conditioned dispatch budget. Production wires this to HarnessStore. */
@@ -86,6 +116,20 @@ export function loadProviderConfig(file: string): LoadedProviderConfig {
   }
   if (!key || /[\r\n\u0000]/.test(key)) throw new HarnessError('provider-config-invalid');
   const disclosureGrant = { ...config.disclosureGrant, endpoint: normalized };
+  const knowledge = config.knowledge === undefined ? undefined : {
+    enabled: config.knowledge.enabled,
+    autoInject: config.knowledge.autoInject,
+    indexPath: isAbsolute(config.knowledge.indexRef)
+      ? config.knowledge.indexRef
+      : resolve(dirname(file), config.knowledge.indexRef),
+    version: config.knowledge.version,
+    namespace: config.knowledge.namespace,
+    ...(config.knowledge.maxResults !== undefined ? { maxResults: config.knowledge.maxResults } : {}),
+    ...(config.knowledge.maxInjectBytes !== undefined ? { maxInjectBytes: config.knowledge.maxInjectBytes } : {}),
+    ...(config.knowledge.maxInjectTokens !== undefined ? { maxInjectTokens: config.knowledge.maxInjectTokens } : {}),
+    ...(config.knowledge.minScore !== undefined ? { minScore: config.knowledge.minScore } : {}),
+    ...(config.knowledge.maxReadBytes !== undefined ? { maxReadBytes: config.knowledge.maxReadBytes } : {}),
+  };
   return {
     baseURL: normalized,
     model: config.model,
@@ -93,6 +137,7 @@ export function loadProviderConfig(file: string): LoadedProviderConfig {
     disclosureGrant,
     grantSemanticHash: grantSemanticHash(disclosureGrant),
     apiKey: key,
+    ...(knowledge !== undefined ? { knowledge } : {}),
   };
 }
 
@@ -186,6 +231,8 @@ export class CompatibleProvider {
 
   get model() { return this.config.model; }
   get endpoint() { return this.config.baseURL; }
+  /** Categories actually authorized by the trusted grant; disclosure is re-checked per attempt. */
+  get categories(): readonly (typeof PROVIDER_CATEGORIES)[number][] { return this.config.disclosureGrant.dataCategories; }
   get requestsUsed() { return this.#budget.grantUsage(this.config.disclosureGrant.grantId, this.config.grantSemanticHash)?.used ?? 0; }
   get grantsRemaining() {
     const usage = this.#budget.grantUsage(this.config.disclosureGrant.grantId, this.config.grantSemanticHash);
