@@ -297,6 +297,9 @@ export default function App() {
               <div className="section-heading"><h2>Runtime status</h2><span className="tag">{status ? "Latest snapshot" : "No data yet"}</span></div>
               <div className="hero-status" role="status"><Dot tone={tone} /> {headline}</div>
               <p className="hero-explain">{activeGoal?.spec?.text ?? activeGoal?.text ?? (status ? 'No active goal. Set one in Conversation when you are ready.' : 'Waiting for a current snapshot from the service.')}</p>
+              {capabilities?.profile === 'simulated' && (
+                <p className="notice" role="status">Offline fixture · contract-ready. Real game body unavailable; real login and server connection are not claimed.</p>
+              )}
               <div className="hero-meta">
                 <span>profile {value(capabilities?.profile)}</span>
                 <span>provider {value(provider?.provider)}</span>
