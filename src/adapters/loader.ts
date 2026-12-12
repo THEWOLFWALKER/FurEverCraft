@@ -1,8 +1,9 @@
-import type { AdapterBody, AdapterRegistry } from './registry.js';
+import type { AdapterManifest, AdapterRegistry } from './registry.js';
+import type { BodyAdapter } from '../motor/contracts.js';
 
-const usableEvidence = new Set(['done-offline', 'done-limited']);
-export async function loadAdapter(registry: AdapterRegistry, id: string, version: string, options?: unknown): Promise<AdapterBody> {
+/** Synchronous local factory; external initialization is not part of this fixture path. */
+export function loadAdapter(registry: AdapterRegistry, id: string, version: string, options: Parameters<AdapterManifest['create']>[0]): BodyAdapter {
   const manifest = registry.resolve(id, version);
-  if (!usableEvidence.has(manifest.evidence)) throw new Error('adapter-unavailable');
+  if (manifest.evidence !== 'done-offline' && manifest.evidence !== 'done-limited') throw new Error('adapter-unavailable');
   return manifest.create(options);
 }

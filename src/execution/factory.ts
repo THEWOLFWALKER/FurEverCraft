@@ -9,6 +9,7 @@ import { SQLiteStore } from '../persistence/store.js';
 import { SessionRuntime } from './session.js';
 import { ToolRouter, AgentLoop, memoryScopeOf } from '../agent/router.js';
 import { CoreSeam } from '../agent/core-seam.js';
+import { AdapterRegistry as BodyRegistry, fixtureManifest } from '../adapters/registry.js';
 import { Executor, InputArbiter, leaseContextEpoch } from './runtime.js';
 import { ExecutionAdmission } from './admission.js';
 import { RuntimeOwnershipLock, type OwnershipLockOptions } from './ownership.js';
@@ -22,7 +23,7 @@ import type { ProviderSession } from '../providers/session.js';
 import { SkillLifecycle } from '../skills/lifecycle.js';
 import { registeredObservationProducer } from '../motor/observation-authority.js';
 import { attachBodyAdapter, currentBodyObservation, type BodyAdapter } from '../motor/contracts.js';
-import { createSimulatedBodyAdapter } from '../fixtures/body-adapter.js';
+import { loadAdapter } from '../adapters/loader.js';
 import type { BridgeService } from '../bridge/service/orchestrator.js';
 import type { Clock } from '../contracts/index.js';
 import { ManualClock, SystemClock } from '../contracts/index.js';
@@ -54,6 +55,7 @@ export type RuntimeDependencies = {
 
 export type RuntimeFactoryOptions = {
   adapterRegistry?: AdapterRegistry;
+  bodyRegistry?: BodyRegistry;
   gameBundleId?: string;
   /** Trusted composition may select another exact version together with its registered bundle. */
   gameVersion?: Readonly<Omit<BundleManifest['game'], 'edition'>>;
@@ -281,7 +283,12 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
   const bridge = providedBody ?? new FakeClientBridge();
   const simulatedProfile = profile === 'simulated' || profile === 'simulated-3d';
   const clock = options.clock ?? (simulatedProfile ? new ManualClock() : new SystemClock());
-  const bodyAdapter = options.bodyAdapter ?? (profile === 'simulated-3d' ? createSimulatedBodyAdapter(bridge.context, clock) : undefined);
+  let bodyAdapter = options.bodyAdapter;
+  if (!bodyAdapter && profile === 'simulated-3d') {
+    const registry = options.bodyRegistry ?? new BodyRegistry();
+    if (!options.bodyRegistry) registry.register(fixtureManifest);
+    bodyAdapter = loadAdapter(registry, 'simulated-3d', '1.0.0', { context: bridge.context, clock });
+  }
   if (bodyAdapter) {
     // A simulated/fixture adapter is never a substitute for a missing real client body.
     if (profile === 'client-offline' && bodyAdapter.source !== 'observed-server') throw new Error('client-offline-requires-real-body');
