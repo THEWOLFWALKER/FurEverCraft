@@ -14,6 +14,7 @@ describe('CUA client-window ownership seam', () => {
 
   it('rejects stale epoch and stale lease input after preemption', async () => {
     const owner = new CuaOwner();
+    owner.bindVerified({ pid: 42, hwnd: '0xabc', epoch: 'body-1' });
     const lease = owner.acquire('agent', 'body-1');
     expect(owner.acceptInput(lease, 'body-1')).toBe(true);
     owner.preempt('human');
@@ -23,10 +24,25 @@ describe('CUA client-window ownership seam', () => {
 
   it('focus loss releases the current lease and requires explicit rebind', () => {
     const owner = new CuaOwner();
+    owner.bindVerified({ pid: 42, hwnd: '0xabc', epoch: 'body-1' });
     const lease = owner.acquire('agent', 'body-1');
     owner.focusLost();
     expect(owner.acceptInput(lease, 'body-1')).toBe(false);
     expect(owner.status().reason).toBe('focus-lost');
+    expect(() => owner.rebind('body-2')).toThrow('client-window-unavailable');
+    owner.bindVerified({ pid: 42, hwnd: '0xdef', epoch: 'body-2' });
     expect(owner.rebind('body-2').epoch).toBe('body-2');
+  });
+
+  it('binds the verified window to the owner and rejects late input at the sink', async () => {
+    const seen: string[] = [];
+    const owner = new CuaOwner((_input, lease) => { seen.push(lease.leaseId); return true; });
+    const result = await bindWindow(binding, { platform: 'win32', bind: async () => true }, undefined, owner);
+    expect(result.state).toBe('bound');
+    const lease = owner.acquire('agent', 'body-1');
+    expect(owner.acceptInput(lease, 'body-1', { kind: 'click' })).toBe(true);
+    owner.focusLost();
+    expect(owner.acceptInput(lease, 'body-1', { kind: 'late' })).toBe(false);
+    expect(seen).toEqual([lease.leaseId]);
   });
 });
