@@ -8,6 +8,7 @@ import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import { SQLiteStore } from '../persistence/store.js';
 import { SessionRuntime } from './session.js';
 import { ToolRouter, AgentLoop, memoryScopeOf } from '../agent/router.js';
+import { CoreSeam } from '../agent/core-seam.js';
 import { Executor, InputArbiter, leaseContextEpoch } from './runtime.js';
 import { ExecutionAdmission } from './admission.js';
 import { RuntimeOwnershipLock, type OwnershipLockOptions } from './ownership.js';
@@ -112,6 +113,7 @@ export type RuntimeAssembly = {
   provider: ModelProvider;
   providerMetadata: ProviderMetadata;
   loop: AgentLoop;
+  core: CoreSeam;
   clock: Clock;
   control: ControlService;
   goalManager: import('../autonomous/tasks.js').GoalManager;
@@ -470,7 +472,7 @@ export function createRuntime(options: RuntimeFactoryOptions = {}): RuntimeAssem
     let startPromise: Promise<void> | undefined;
     const startBridgeService = bridgeService ? async () => { await bridgeService.start(); } : undefined;
     const assembly = {
-      runtimeProfile: profile, gameBundle, bridge, store, session, router, get provider() { return currentProvider(); }, get providerMetadata() { return providerMetadata(); }, loop, clock, control, goalManager, scheduler, sessionSupervisor,
+      runtimeProfile: profile, gameBundle, bridge, store, session, router, get provider() { return currentProvider(); }, get providerMetadata() { return providerMetadata(); }, loop, core: new CoreSeam(session.events, loop), clock, control, goalManager, scheduler, sessionSupervisor,
       memory, get memoryScope() { return memoryScopeOf(bridge.context); }, runtimeScopeKey, knowledge, lifecycle, ...(bodyAdapter ? { bodyAdapter } : {}),
       providerSession: loop.providerSession, canonicalProviderPath: loop.canonicalPath,
       modelCheckpointDurable: Boolean(ownership && loop.canonicalPath),

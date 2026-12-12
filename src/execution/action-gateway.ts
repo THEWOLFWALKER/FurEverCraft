@@ -1,4 +1,5 @@
 import type { BodyContext } from '../contracts/index.js';
+import { bodyContextKey } from '../contracts/context.js';
 import type { ClientBridgeCapabilities } from '../bridge/capabilities.js';
 import type { SQLiteStore } from '../persistence/store.js';
 import type { EventHub } from '../diagnostics/events.js';
@@ -106,6 +107,15 @@ export class ActionGateway {
    * is `ambiguous`. Never reports success for an unknown outcome.
    */
   settleEffect(effectId: string, outcome: EffectOutcome, evidence: unknown, options: { expectedRevision?: number } = {}): EffectWriteResult {
+    // A late receipt must not confirm a canceled execution or a different body.
+    if (outcome === 'confirmed') {
+      const effect = this.store.getEffect(effectId);
+      if (effect) {
+        const execution = this.store.getExecutionById(effect.executionId);
+        if (!execution || !['running', 'verifying'].includes(execution.status)) return { status: 'invalid', reason: 'execution-not-live', effect };
+        if (!effect.context || bodyContextKey(effect.context) !== bodyContextKey(this.context())) return { status: 'invalid', reason: 'effect-context-stale', effect };
+      }
+    }
     const result = this.coordinator.settle(effectId, outcome, evidence, options);
     this.sync(effectId);
     return result;

@@ -713,6 +713,8 @@ type AgentRunOptions = {
   checkpoint?: TurnCheckpointSource;
   checkpointCurrent?: () => boolean;
   continuation?: { claim: () => ModelMessage[] | undefined; current: () => boolean };
+  /** Called once after each canonical provider tool/result pair. */
+  onPairedTools?: (calls: ToolCall[], results: ReadonlyMap<string, unknown>) => void;
 };
 
 export class CheckpointTurnIncomplete extends ProviderTurnIncomplete {
@@ -726,6 +728,8 @@ export class AgentLoop {
   private pendingTurns = new AbortController();
   private readonly activeRuns = new Set<Promise<unknown>>();
   get idle(): boolean { return this.activeRuns.size === 0; }
+  /** Snapshot the interrupt generation at enqueue, not when the turn starts. */
+  get turnSignal(): AbortSignal { return this.pendingTurns.signal; }
   async whenIdle(): Promise<void> { await Promise.allSettled([...this.activeRuns]); }
   stop(): void {
     this.lifetime.abort();
@@ -902,6 +906,7 @@ export class AgentLoop {
         ...(options.goalId ? { goalId: options.goalId } : {}),
         ...(options.goalRevision !== undefined ? { expectedRevision: options.goalRevision } : {}),
         ...(options.store ? { getGoalRevision: (goalId: string) => options.store!.getGoal(goalId)?.revision } : {}),
+        ...(options.onPairedTools ? { onPairedTools: options.onPairedTools } : {}),
       });
       // `turns` is the session-wide log; the trace is only this run's responses plus the final one.
       const count = this.session!.turnCursor - turnsBefore;
