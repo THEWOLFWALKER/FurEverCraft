@@ -325,7 +325,7 @@ export class Legacy2DBodyAdapter implements BodyAdapter {
  * simulated body that supports non-zero z. This is simulated evidence only;
  * it is never a client-offline body and never proves 26.3 physics.
  */
-export function createSimulatedBodyAdapter(context: BodyContext, clock: Clock, options: SimulatedBodyAdapterOptions & { radius?: number } = {}): SimulatedBodyAdapter {
+export function createSimulatedBodyAdapter(context: BodyContext, clock: Clock, options: SimulatedBodyAdapterOptions & { radius?: number; latencyTicks?: number } = {}): SimulatedBodyAdapter {
   const radius = Math.max(2, Math.floor(options.radius ?? 10));
   const world = new SparseVoxelWorld(context, { id: 'simulated-3d-body', registryVersion: 'fixture-1', source: 'fixture', approximate: false });
   for (let x = -radius; x <= radius; x += 1) {
@@ -334,7 +334,7 @@ export function createSimulatedBodyAdapter(context: BodyContext, clock: Clock, o
       for (let y = 0; y <= 4; y += 1) world.setAir({ x, y, z });
     }
   }
-  const body = new SimulatedBody(context, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0 } });
+  const body = new SimulatedBody(context, world, clock, { start: { x: 0.5, y: 0, z: 0.5, yaw: 0, pitch: 0 }, latencyTicks: options.latencyTicks ?? 0 });
   return new SimulatedBodyAdapter(body, world, clock, { ...options, tickMs: options.tickMs ?? 20, observationRadius: options.observationRadius ?? Math.min(radius, 12) });
 }
 
