@@ -887,6 +887,8 @@ export class AgentLoop {
     let release!: () => void;
     this.canonicalQueue = new Promise<void>(resolve => { release = resolve; });
     await previous.catch(() => undefined);
+    let canonicalHistory: ReturnType<ProviderSession['history']['snapshot']> | undefined;
+    let canonicalCompaction: { omittedMessages: number; omittedToolResults: number } | undefined;
     try {
       if (signal.aborted) throw new DOMException('The operation was aborted', 'AbortError');
       if (options.continuation) return await this.runContinuation(messages.at(-1), signal, options);
@@ -901,6 +903,11 @@ export class AgentLoop {
       // Bound the canonical transcript without separating a tool call from its result.
       this.session!.history.trim(200);
       const turnsBefore = this.session!.turnCursor;
+      // Snapshot inside the canonical queue, after context fencing. An interrupted
+      // inbox turn must not contribute its input or paired insertions to a fresh turn.
+      const history = this.session!.history;
+      canonicalHistory = history.snapshot();
+      canonicalCompaction = history.compaction;
       const result = await this.session!.run(structuredClone(input), {
         ...(signal ? { signal } : {}),
         ...(options.goalId ? { goalId: options.goalId } : {}),
@@ -913,6 +920,7 @@ export class AgentLoop {
       const trace = [...(count ? result.turns.slice(-count).map(turn => turn.response) : []), result.response];
       return { response: result.response, trace };
     } catch (error) {
+      if (canonicalHistory && canonicalCompaction) this.session!.history.replace(canonicalHistory, canonicalCompaction);
       if (error instanceof Error && error.message.startsWith('goal-revision-conflict')) return { response: { stopReason: 'goal-revision-conflict', text: '' }, trace: [] as unknown[] };
       throw error;
     } finally {

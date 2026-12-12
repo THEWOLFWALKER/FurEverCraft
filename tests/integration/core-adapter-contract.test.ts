@@ -66,3 +66,28 @@ it('falls back to a fresh turn once when no next tool step exists', async () => 
     expect(requests[1]!.at(-1)).toMatchObject({ role: 'user', content: 'now' });
   } finally { await runtime.close(); }
 });
+
+it('drops a paired interrupted turn but retains earlier completed history', async () => {
+  const requests: ModelMessage[][] = [];
+  let paired!: () => void;
+  const atSecondRequest = new Promise<void>(resolve => { paired = resolve; });
+  const provider: ModelProvider = {
+    async complete(messages) {
+      requests.push(structuredClone(messages));
+      if (requests.length === 2) return { stopReason: 'tool_calls', toolCalls: [{ id: 'read', name: 'get_status', arguments: '{}' }] };
+      if (requests.length === 3) { paired(); return new Promise<ModelResponse>(() => {}); }
+      return { stopReason: 'end_turn', text: 'done' };
+    }, cancel() {},
+  };
+  const runtime = createRuntime({ profile: 'simulated-3d', providers: { scripted: provider } });
+  try {
+    await runtime.core.send('prior');
+    const canceled = Promise.allSettled([runtime.core.send('old'), runtime.core.send('cancel-this', 'next-step')]);
+    await atSecondRequest;
+    expect(requests[2]!.slice(-2)).toMatchObject([{ role: 'tool' }, { role: 'user', content: 'cancel-this' }]);
+    runtime.loop.interrupt();
+    expect((await canceled).map(result => result.status)).toEqual(['rejected', 'rejected']);
+    await runtime.core.send('fresh');
+    expect(requests[3]!.filter(message => message.role === 'user').map(message => message.content)).toEqual(['prior', 'fresh']);
+  } finally { await runtime.close(); }
+});
