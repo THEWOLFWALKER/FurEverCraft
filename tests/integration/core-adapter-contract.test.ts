@@ -91,3 +91,22 @@ it('drops a paired interrupted turn but retains earlier completed history', asyn
     expect(requests[3]!.filter(message => message.role === 'user').map(message => message.content)).toEqual(['prior', 'fresh']);
   } finally { await runtime.close(); }
 });
+
+it.each(['direct-interrupt', 'direct-error', 'inbox-error'])('preserves a completed tool pair on %s', async mode => {
+  let calls = 0;
+  const provider: ModelProvider = {
+    async complete() {
+      if (++calls === 1) return { stopReason: 'tool_calls', toolCalls: [{ id: 'read', name: 'get_status', arguments: '{}' }] };
+      if (mode === 'direct-interrupt') runtime.loop.interrupt();
+      throw new Error('offline-provider-failure');
+    }, cancel() {},
+  };
+  const runtime = createRuntime({ providers: { scripted: provider } });
+  try {
+    const run = mode === 'inbox-error' ? runtime.core.send('read') : runtime.loop.run([{ role: 'user', content: 'read' }]);
+    await expect(run).rejects.toThrow();
+    expect(runtime.providerSession!.history.snapshot().slice(-2)).toMatchObject([
+      { role: 'assistant', toolCalls: [{ id: 'read' }] }, { role: 'tool', toolResult: { toolCallId: 'read' } },
+    ]);
+  } finally { await runtime.close(); }
+});

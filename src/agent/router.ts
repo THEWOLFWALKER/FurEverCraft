@@ -906,8 +906,10 @@ export class AgentLoop {
       // Snapshot inside the canonical queue, after context fencing. An interrupted
       // inbox turn must not contribute its input or paired insertions to a fresh turn.
       const history = this.session!.history;
-      canonicalHistory = history.snapshot();
-      canonicalCompaction = history.compaction;
+      if (options.onPairedTools) {
+        canonicalHistory = history.snapshot();
+        canonicalCompaction = history.compaction;
+      }
       const result = await this.session!.run(structuredClone(input), {
         ...(signal ? { signal } : {}),
         ...(options.goalId ? { goalId: options.goalId } : {}),
@@ -920,7 +922,7 @@ export class AgentLoop {
       const trace = [...(count ? result.turns.slice(-count).map(turn => turn.response) : []), result.response];
       return { response: result.response, trace };
     } catch (error) {
-      if (canonicalHistory && canonicalCompaction) this.session!.history.replace(canonicalHistory, canonicalCompaction);
+      if (options.onPairedTools && signal.aborted && canonicalHistory && canonicalCompaction) this.session!.history.replace(canonicalHistory, canonicalCompaction);
       if (error instanceof Error && error.message.startsWith('goal-revision-conflict')) return { response: { stopReason: 'goal-revision-conflict', text: '' }, trace: [] as unknown[] };
       throw error;
     } finally {
