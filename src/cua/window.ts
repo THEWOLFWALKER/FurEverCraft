@@ -16,6 +16,7 @@ export async function bindWindow(binding: WindowBinding, platform: WindowPlatfor
   if (!platform.bind) return { state: 'blocked-external', reason: 'client-window-unavailable' };
   if (signal?.aborted) return { state: 'blocked-external', reason: 'client-window-unavailable' };
   const bound = await platform.bind(binding, signal);
+  if (signal?.aborted) return { state: 'blocked-external', reason: 'client-window-unavailable' };
   if (!bound) return { state: 'blocked-external', reason: 'client-window-unavailable' };
   const verified = { ...binding };
   owner?.bindVerified(verified);

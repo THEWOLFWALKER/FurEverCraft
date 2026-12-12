@@ -36,7 +36,8 @@ export class CuaOwner {
   acceptInput(lease: CuaLease, epoch: string, input: CuaInput = { kind: 'input' }): boolean {
     const active = this.active;
     if (!active || this.current.state !== 'available' || active.leaseId !== lease.leaseId
-      || active.generation !== lease.generation || active.owner !== lease.owner || active.epoch !== epoch
+      || active.generation !== lease.generation || active.owner !== lease.owner
+      || active.epoch !== lease.epoch || active.epoch !== epoch
       || !this.verifiedBinding || this.verifiedBinding.epoch !== epoch) return false;
     return this.sink ? this.sink(input, { ...active }) : true;
   }
@@ -49,6 +50,7 @@ export class CuaOwner {
 
   focusLost(): void {
     this.active = undefined;
+    this.verifiedBinding = undefined;
     this.generation++;
     this.current = { state: 'unavailable', reason: 'focus-lost' };
   }
